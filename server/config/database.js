@@ -1,7 +1,5 @@
+require('./env');
 const mysql = require('mysql2/promise');
-const dotenv = require('dotenv');
-
-dotenv.config();
 
 // MySQL Pool Configuration using environment variables ONLY
 const dbConfig = {

@@ -1,8 +1,6 @@
+require('./config/env');
 const express = require('express');
 const cors = require('cors');
-const dotenv = require('dotenv');
-
-dotenv.config();
 
 // Import Routes
 const healthRoutes = require('./routes/health');

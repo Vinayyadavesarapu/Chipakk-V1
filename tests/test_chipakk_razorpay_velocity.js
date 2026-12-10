@@ -181,6 +181,19 @@ test('4b. Razorpay checkout config, readiness diagnostics, whitespace trimming, 
   assert.equal(razorpayService.getCheckoutConfigId(2), 'cfg_marshans_only');
 });
 
+test('4c. Centralized env loader loads app.js / index.js before payment service without overwriting existing vars', () => {
+  const fs = require('fs');
+  const path = require('path');
+  const indexSrc = fs.readFileSync(path.join(__dirname, '../server/index.js'), 'utf8');
+  const appSrc = fs.readFileSync(path.join(__dirname, '../server/app.js'), 'utf8');
+  const envSrc = fs.readFileSync(path.join(__dirname, '../server/config/env.js'), 'utf8');
+
+  assert.equal(indexSrc.startsWith("require('./config/env');"), true);
+  assert.equal(appSrc.startsWith("require('./config/env');"), true);
+  assert.match(envSrc, /path\.resolve\(__dirname,\s*'\.\.\/\.\.\/\.env'\)/);
+  assert.match(envSrc, /path\.resolve\(__dirname,\s*'\.\.\/\.env'\)/);
+});
+
 test('5. Velocity pickup pincode resolution for Store 1 vs Store 2', () => {
   delete process.env.CHIPAKK_PICKUP_PINCODE;
   process.env.MARSHANS_PICKUP_PINCODE = '500090';

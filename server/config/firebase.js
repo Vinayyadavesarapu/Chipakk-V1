@@ -1,7 +1,5 @@
+require('./env');
 const admin = require('firebase-admin');
-const dotenv = require('dotenv');
-
-dotenv.config();
 
 let firebaseApp = null;
 
