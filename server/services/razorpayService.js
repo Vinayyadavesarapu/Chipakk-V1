@@ -26,12 +26,21 @@ const resolveStoreScope = (storeId) => {
   return sId;
 };
 
+const hasDedicatedMarshansPair = () => Boolean(
+  (process.env.MARSHANS_RAZORPAY_KEY_ID && process.env.MARSHANS_RAZORPAY_KEY_ID.trim()) ||
+  (process.env.MARSHANS_RAZORPAY_KEY_SECRET && process.env.MARSHANS_RAZORPAY_KEY_SECRET.trim())
+);
+
 const getKeyId = (storeId) => {
   const sId = resolveStoreScope(storeId);
-  // Store 2 (THE MARSHANS): Strictly requires dedicated MARSHANS credentials.
-  // NEVER silently fall back to default or Store 1 credentials.
   if (sId === 2) {
-    return (process.env.MARSHANS_RAZORPAY_KEY_ID || '').trim();
+    // Prefer dedicated MARSHANS_RAZORPAY_* when configured; otherwise restore fallback to
+    // primary RAZORPAY_KEY_ID (used when only THE MARSHANS credentials exist in RAZORPAY_*).
+    // Never read CHIPAKK_RAZORPAY_KEY_ID for Store 2.
+    if (hasDedicatedMarshansPair()) {
+      return (process.env.MARSHANS_RAZORPAY_KEY_ID || '').trim();
+    }
+    return (process.env.RAZORPAY_KEY_ID || '').trim();
   }
   if (sId !== 1) {
     return '';
@@ -44,10 +53,11 @@ const getKeyId = (storeId) => {
 
 const getKeySecret = (storeId) => {
   const sId = resolveStoreScope(storeId);
-  // Store 2 (THE MARSHANS): Strictly requires dedicated MARSHANS credentials.
-  // NEVER silently fall back to default or Store 1 credentials.
   if (sId === 2) {
-    return (process.env.MARSHANS_RAZORPAY_KEY_SECRET || '').trim();
+    if (hasDedicatedMarshansPair()) {
+      return (process.env.MARSHANS_RAZORPAY_KEY_SECRET || '').trim();
+    }
+    return (process.env.RAZORPAY_KEY_SECRET || '').trim();
   }
   if (sId !== 1) {
     return '';
@@ -60,9 +70,14 @@ const getKeySecret = (storeId) => {
 
 const getWebhookSecret = (storeId) => {
   const sId = resolveStoreScope(storeId);
-  // Store 2 (THE MARSHANS): Strictly requires dedicated MARSHANS webhook secret.
   if (sId === 2) {
-    return (process.env.MARSHANS_RAZORPAY_WEBHOOK_SECRET || '').trim();
+    if (process.env.MARSHANS_RAZORPAY_WEBHOOK_SECRET && process.env.MARSHANS_RAZORPAY_WEBHOOK_SECRET.trim()) {
+      return process.env.MARSHANS_RAZORPAY_WEBHOOK_SECRET.trim();
+    }
+    if (hasDedicatedMarshansPair()) {
+      return '';
+    }
+    return (process.env.RAZORPAY_WEBHOOK_SECRET || '').trim();
   }
   if (sId !== 1) {
     return '';
@@ -75,9 +90,14 @@ const getWebhookSecret = (storeId) => {
 
 const getCheckoutConfigId = (storeId) => {
   const sId = resolveStoreScope(storeId);
-  // Store 2 must never inherit Store 1's checkout_config_id, and vice versa.
   if (sId === 2) {
-    return (process.env.MARSHANS_RAZORPAY_CHECKOUT_CONFIG_ID || '').trim();
+    if (process.env.MARSHANS_RAZORPAY_CHECKOUT_CONFIG_ID && process.env.MARSHANS_RAZORPAY_CHECKOUT_CONFIG_ID.trim()) {
+      return process.env.MARSHANS_RAZORPAY_CHECKOUT_CONFIG_ID.trim();
+    }
+    if (hasDedicatedMarshansPair()) {
+      return '';
+    }
+    return (process.env.RAZORPAY_CHECKOUT_CONFIG_ID || '').trim();
   }
   if (sId !== 1) {
     return '';

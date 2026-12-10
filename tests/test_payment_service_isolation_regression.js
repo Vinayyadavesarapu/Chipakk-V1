@@ -322,8 +322,10 @@ async function runTests() {
     assert.equal(mockFetchCalls[0].options.headers.Authorization, expectedAuth);
   });
 
-  // 2.2 Store 2 Strict Credential Isolation (No Fallback)
-  await testCase('2.2 Store 2 rejects payment creation if MARSHANS keys missing, even if CHIPAKK keys exist', async () => {
+  // 2.2 Store 2 Credential Isolation (never falls back to CHIPAKK_RAZORPAY_*; falls back cleanly to RAZORPAY_* when MARSHANS_* unset)
+  await testCase('2.2 Store 2 rejects payment creation if MARSHANS keys missing and only CHIPAKK keys exist', async () => {
+    delete process.env.RAZORPAY_KEY_ID;
+    delete process.env.RAZORPAY_KEY_SECRET;
     delete process.env.MARSHANS_RAZORPAY_KEY_ID;
     delete process.env.MARSHANS_RAZORPAY_KEY_SECRET;
     await assert.rejects(async () => {
@@ -333,6 +335,23 @@ async function runTests() {
       assert.match(err.message, /MARSHANS_RAZORPAY_KEY_ID and MARSHANS_RAZORPAY_KEY_SECRET/);
       return true;
     });
+  });
+
+  await testCase('2.2b Store 2 falls back to primary RAZORPAY_* when MARSHANS_RAZORPAY_* is unset (production setup)', async () => {
+    mockFetchCalls.length = 0;
+    const ord2 = mockRetailOrders.find(o => o.id === 2 && o.store_id === 2);
+    ord2.payment_status = 'pending';
+    ord2.gateway_order_id = null;
+    delete process.env.MARSHANS_RAZORPAY_KEY_ID;
+    delete process.env.MARSHANS_RAZORPAY_KEY_SECRET;
+    process.env.RAZORPAY_KEY_ID = 'rzp_live_primary_marshans';
+    process.env.RAZORPAY_KEY_SECRET = 'sec_live_primary_marshans';
+
+    const res = await paymentService.createPaymentOrder(2, user2, 2);
+    assert.equal(res.key_id, 'rzp_live_primary_marshans');
+    assert.equal(mockFetchCalls.length, 1);
+    const expectedAuth = 'Basic ' + Buffer.from('rzp_live_primary_marshans:sec_live_primary_marshans').toString('base64');
+    assert.equal(mockFetchCalls[0].options.headers.Authorization, expectedAuth);
   });
 
   // 3. Custom Forge Order Disambiguation & Isolation
@@ -528,7 +547,7 @@ async function runTests() {
     assert.equal(cf.payment_status, 'paid');
   });
 
-  await testCase('2.3 Checkout config ID never leaks across stores', async () => {
+  await testCase('2.3 Checkout config ID respects dedicated Store 2 isolation when split, or primary fallback when single-account', async () => {
     const ord1 = mockRetailOrders.find(o => o.id === 1 && o.store_id === 1);
     const ord2 = mockRetailOrders.find(o => o.id === 2 && o.store_id === 2);
     ord1.payment_status = 'pending';
@@ -536,11 +555,13 @@ async function runTests() {
     ord2.gateway_order_id = null;
 
     process.env.RAZORPAY_CHECKOUT_CONFIG_ID = 'cfg_chipakk_111';
+    delete process.env.CHIPAKK_RAZORPAY_CHECKOUT_CONFIG_ID;
     delete process.env.MARSHANS_RAZORPAY_CHECKOUT_CONFIG_ID;
 
     const store1Res = await paymentService.createPaymentOrder(1, user1, 1);
     assert.equal(store1Res.checkout_config_id, 'cfg_chipakk_111');
 
+    // When MARSHANS_RAZORPAY_* keys are explicitly set, Store 2 ignores shared RAZORPAY_CHECKOUT_CONFIG_ID
     const store2NoCfg = await paymentService.createPaymentOrder(2, user2, 2);
     assert.equal(store2NoCfg.key_id, 'marshans_key_test_789');
     assert.equal(store2NoCfg.checkout_config_id, undefined);
@@ -594,6 +615,8 @@ async function runTests() {
     ord2.payment_status = 'pending';
     ord2.gateway_order_id = 'order_rzp_store2_retail_missing';
 
+    delete process.env.RAZORPAY_KEY_ID;
+    delete process.env.RAZORPAY_KEY_SECRET;
     delete process.env.MARSHANS_RAZORPAY_KEY_ID;
     delete process.env.MARSHANS_RAZORPAY_KEY_SECRET;
 
@@ -675,6 +698,8 @@ async function runTests() {
       status: 'created'
     });
 
+    delete process.env.RAZORPAY_KEY_ID;
+    delete process.env.RAZORPAY_KEY_SECRET;
     delete process.env.MARSHANS_RAZORPAY_KEY_ID;
     delete process.env.MARSHANS_RAZORPAY_KEY_SECRET;
 

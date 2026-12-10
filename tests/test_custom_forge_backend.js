@@ -1041,21 +1041,26 @@ async function runCustomForgeTests() {
     const razorpayService = require('../server/services/razorpayService');
     const crypto = require('crypto');
 
-    await test('6c.1: Store 2 Razorpay credentials strictly isolated — never falls back to Store 1 or shared keys', () => {
+    await test('6c.1: Store 2 Razorpay supports dedicated MARSHANS_RAZORPAY_* and primary RAZORPAY_* fallback without reading CHIPAKK_RAZORPAY_*', () => {
       const savedEnv = { ...process.env };
       try {
-        process.env.RAZORPAY_KEY_ID = 'chipakk_shared_key';
-        process.env.RAZORPAY_KEY_SECRET = 'chipakk_shared_secret';
+        process.env.RAZORPAY_KEY_ID = 'primary_marshans_key';
+        process.env.RAZORPAY_KEY_SECRET = 'primary_marshans_secret';
         delete process.env.CHIPAKK_RAZORPAY_KEY_ID;
         delete process.env.CHIPAKK_RAZORPAY_KEY_SECRET;
         delete process.env.MARSHANS_RAZORPAY_KEY_ID;
         delete process.env.MARSHANS_RAZORPAY_KEY_SECRET;
 
-        // Store 1 resolves shared key
-        assert.strictEqual(razorpayService.getKeyId(1), 'chipakk_shared_key');
+        assert.strictEqual(razorpayService.getKeyId(1), 'primary_marshans_key');
+        assert.strictEqual(razorpayService.getKeyId(2), 'primary_marshans_key');
         assert.strictEqual(razorpayService.isConfigured(1), true);
+        assert.strictEqual(razorpayService.isConfigured(2), true);
 
-        // Store 2 strictly rejects fallback
+        // When only CHIPAKK_RAZORPAY_* exists (and no primary RAZORPAY_*), Store 2 rejects fallback
+        delete process.env.RAZORPAY_KEY_ID;
+        delete process.env.RAZORPAY_KEY_SECRET;
+        process.env.CHIPAKK_RAZORPAY_KEY_ID = 'chipakk_only_key';
+        process.env.CHIPAKK_RAZORPAY_KEY_SECRET = 'chipakk_only_secret';
         assert.strictEqual(razorpayService.getKeyId(2), '');
         assert.strictEqual(razorpayService.isConfigured(2), false);
       } finally {
@@ -1063,11 +1068,13 @@ async function runCustomForgeTests() {
       }
     });
 
-    await test('6c.2: Store 2 payment creation and signature verification reject when Marshans keys missing', async () => {
+    await test('6c.2: Store 2 payment creation and signature verification reject when Marshans and primary keys missing', async () => {
       const savedEnv = { ...process.env };
       try {
-        process.env.RAZORPAY_KEY_ID = 'chipakk_shared_key';
-        process.env.RAZORPAY_KEY_SECRET = 'chipakk_shared_secret';
+        delete process.env.RAZORPAY_KEY_ID;
+        delete process.env.RAZORPAY_KEY_SECRET;
+        process.env.CHIPAKK_RAZORPAY_KEY_ID = 'chipakk_only_key';
+        process.env.CHIPAKK_RAZORPAY_KEY_SECRET = 'chipakk_only_secret';
         delete process.env.MARSHANS_RAZORPAY_KEY_ID;
         delete process.env.MARSHANS_RAZORPAY_KEY_SECRET;
 
