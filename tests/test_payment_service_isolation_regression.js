@@ -149,6 +149,17 @@ const fakePool = createFakePool([
   [/UPDATE coupon_usage SET status = 'consumed'/, () => [{ affectedRows: 1 }]],
   [/UPDATE coupons SET usage_count = usage_count \+ 1/, () => [{ affectedRows: 1 }]],
 
+  // Query payments by gateway_order_id + order_id (for gateway order reuse check)
+  [/SELECT amount FROM payments WHERE gateway_order_id = \? AND order_id = \?/, (sql, params) => {
+    const p = mockPayments.find(x => x.gateway_order_id === params[0] && x.order_id === params[1]);
+    return [[p || null].filter(Boolean)];
+  }],
+
+  [/SELECT amount FROM custom_forge_payments WHERE gateway_order_id = \? AND order_id = \?/, (sql, params) => {
+    const p = mockCustomForgePayments.find(x => x.gateway_order_id === params[0] && x.order_id === params[1]);
+    return [[p || null].filter(Boolean)];
+  }],
+
   // Query payments table
   [/SELECT id, order_id, status FROM payments WHERE gateway_payment_id = \? LIMIT 1/, (sql, params) => {
     const p = mockPayments.find(x => x.gateway_payment_id === params[0]);
@@ -215,6 +226,7 @@ installFakePool(fakePool);
 // Load services after fake pool installation
 const razorpayService = require('../server/services/razorpayService');
 const paymentService = require('../server/services/paymentService');
+const paymentController = require('../server/controllers/paymentController');
 
 const originalEnv = { ...process.env };
 const originalFetch = global.fetch;
@@ -515,6 +527,168 @@ async function runTests() {
     assert.equal(res.payment_status, 'paid');
     assert.equal(cf.payment_status, 'paid');
   });
+
+  await testCase('2.3 Checkout config ID never leaks across stores', async () => {
+    const ord1 = mockRetailOrders.find(o => o.id === 1 && o.store_id === 1);
+    const ord2 = mockRetailOrders.find(o => o.id === 2 && o.store_id === 2);
+    ord1.payment_status = 'pending';
+    ord2.payment_status = 'pending';
+    ord2.gateway_order_id = null;
+
+    process.env.RAZORPAY_CHECKOUT_CONFIG_ID = 'cfg_chipakk_111';
+    delete process.env.MARSHANS_RAZORPAY_CHECKOUT_CONFIG_ID;
+
+    const store1Res = await paymentService.createPaymentOrder(1, user1, 1);
+    assert.equal(store1Res.checkout_config_id, 'cfg_chipakk_111');
+
+    const store2NoCfg = await paymentService.createPaymentOrder(2, user2, 2);
+    assert.equal(store2NoCfg.key_id, 'marshans_key_test_789');
+    assert.equal(store2NoCfg.checkout_config_id, undefined);
+
+    process.env.MARSHANS_RAZORPAY_CHECKOUT_CONFIG_ID = 'cfg_marshans_222';
+    const store2WithCfg = await paymentService.createPaymentOrder(2, user2, 2);
+    assert.equal(store2WithCfg.checkout_config_id, 'cfg_marshans_222');
+
+    const store1Again = await paymentService.createPaymentOrder(1, user1, 1);
+    assert.equal(store1Again.checkout_config_id, 'cfg_chipakk_111');
+  });
+
+  await testCase('4.3 Store 2 retail verification uses MARSHANS secret and rejects CHIPAKK secret', async () => {
+    const ord2 = mockRetailOrders.find(o => o.id === 2 && o.store_id === 2);
+    ord2.payment_status = 'pending';
+    ord2.gateway_order_id = 'order_rzp_store2_retail_002';
+
+    const wrongSig = crypto.createHmac('sha256', 'chipakk_secret_test_456')
+      .update('order_rzp_store2_retail_002|pay_store2_retail_002')
+      .digest('hex');
+
+    await assert.rejects(async () => {
+      await paymentService.verifyPayment({
+        order_id: 2,
+        razorpay_order_id: 'order_rzp_store2_retail_002',
+        razorpay_payment_id: 'pay_store2_retail_002',
+        razorpay_signature: wrongSig
+      }, user2, 2);
+    }, (err) => {
+      assert.equal(err.status, 400);
+      return true;
+    });
+
+    const validSig = crypto.createHmac('sha256', 'marshans_secret_test_012')
+      .update('order_rzp_store2_retail_002|pay_store2_retail_002')
+      .digest('hex');
+
+    const verifyRes = await paymentService.verifyPayment({
+      order_id: 2,
+      razorpay_order_id: 'order_rzp_store2_retail_002',
+      razorpay_payment_id: 'pay_store2_retail_002',
+      razorpay_signature: validSig
+    }, user2, 2);
+
+    assert.equal(verifyRes.success, true);
+    assert.equal(verifyRes.payment_status, 'paid');
+  });
+
+  await testCase('4.4 verifyPaymentHandler returns HTTP 503 with clear missing Store 2 variable error (no leaked secret)', async () => {
+    const ord2 = mockRetailOrders.find(o => o.id === 2 && o.store_id === 2);
+    ord2.payment_status = 'pending';
+    ord2.gateway_order_id = 'order_rzp_store2_retail_missing';
+
+    delete process.env.MARSHANS_RAZORPAY_KEY_ID;
+    delete process.env.MARSHANS_RAZORPAY_KEY_SECRET;
+
+    let responseStatus = null;
+    let responseBody = null;
+    const mockRes = {
+      status(code) {
+        responseStatus = code;
+        return this;
+      },
+      json(payload) {
+        responseBody = payload;
+        return this;
+      }
+    };
+
+    await paymentController.verifyPaymentHandler({
+      body: {
+        order_id: 2,
+        razorpay_order_id: 'order_rzp_store2_retail_missing',
+        razorpay_payment_id: 'pay_test_missing',
+        razorpay_signature: 'sig_test_missing'
+      },
+      user: user2,
+      storeId: 2
+    }, mockRes, (err) => {
+      throw err;
+    });
+
+    assert.equal(responseStatus, 503);
+    assert.equal(responseBody.success, false);
+    assert.match(responseBody.error.message, /MARSHANS_RAZORPAY_KEY_ID and MARSHANS_RAZORPAY_KEY_SECRET/);
+  });
+
+  await testCase('7.4 Cross-store webhook forged with Store 1 secret against Store 2 order is rejected', async () => {
+    const cf = mockCustomForgeOrders.find(o => o.order_number === 'CF-MRSH-2026-0001');
+    cf.payment_status = 'pending';
+    cf.gateway_order_id = 'order_rzp_webhook_cross_002';
+
+    process.env.CHIPAKK_RAZORPAY_WEBHOOK_SECRET = 'webhook_sec_test_123';
+    process.env.MARSHANS_RAZORPAY_WEBHOOK_SECRET = 'webhook_sec_marshans_456';
+
+    const payload = JSON.stringify({
+      entity: 'event',
+      event: 'payment.captured',
+      event_id: 'evt_test_cross_001',
+      payload: {
+        payment: {
+          entity: {
+            id: 'pay_rzp_webhook_cross_002',
+            order_id: 'order_rzp_webhook_cross_002',
+            amount: 350000,
+            status: 'captured',
+            method: 'upi'
+          }
+        }
+      }
+    });
+
+    const store1SignedForStore2Order = crypto.createHmac('sha256', 'webhook_sec_test_123').update(payload).digest('hex');
+    await assert.rejects(async () => {
+      await paymentService.handleWebhook(payload, store1SignedForStore2Order);
+    }, (err) => {
+      assert.equal(err.status, 400);
+      assert.match(err.message, /Invalid webhook signature for store/);
+      return true;
+    });
+    assert.equal(cf.payment_status, 'pending');
+  });
+
+  await testCase('2.5 Store 2 gateway order reuse still validates MARSHANS keys and rejects with 503 if missing', async () => {
+    const ord2 = mockRetailOrders.find(o => o.id === 2 && o.store_id === 2);
+    ord2.payment_status = 'pending';
+    ord2.gateway_order_id = 'order_rzp_store2_reusable';
+    mockPayments.push({
+      order_id: 2,
+      gateway_order_id: 'order_rzp_store2_reusable',
+      amount: 35000,
+      status: 'created'
+    });
+
+    delete process.env.MARSHANS_RAZORPAY_KEY_ID;
+    delete process.env.MARSHANS_RAZORPAY_KEY_SECRET;
+
+    await assert.rejects(async () => {
+      await paymentService.createPaymentOrder(2, user2, 2);
+    }, (err) => {
+      assert.equal(err.code, 'GATEWAY_NOT_CONFIGURED');
+      assert.equal(err.status, 503);
+      assert.match(err.message, /MARSHANS_RAZORPAY_KEY_ID and MARSHANS_RAZORPAY_KEY_SECRET/);
+      return true;
+    });
+  });
+
+  process.env = originalEnv;
 
   console.log('\n===============================================================');
   console.log(`TOTAL ISOLATION TESTS: ${passed + failed}`);

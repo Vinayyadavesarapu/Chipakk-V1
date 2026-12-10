@@ -45,6 +45,9 @@ const verifyPaymentHandler = async (req, res, next) => {
     const result = await paymentService.verifyPayment(req.body, req.user, req.storeId);
     return sendSuccess(res, result, 'Payment verified successfully', 200);
   } catch (err) {
+    if (err.code === 'GATEWAY_NOT_CONFIGURED') {
+      return sendError(res, err.message, 503, { code: 'GATEWAY_NOT_CONFIGURED' });
+    }
     const status = err.status || err.statusCode;
     if (status && status >= 400 && status < 500) {
       return sendError(res, err.message, status);

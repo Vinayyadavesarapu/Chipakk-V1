@@ -15,12 +15,23 @@ const getHealth = async (req, res) => {
     for (const [code, id] of [['chipakk', 1], ['marshans', 2]]) tax[code] = taxProfileService.describeReadiness(await taxProfileService.getTaxProfile(id));
   } catch (_) { tax = null; }
 
+  // Payment gateway readiness per store: booleans and env var NAMES only (no key IDs, no secrets)
+  let payment_gateway = null;
+  try {
+    const razorpayService = require('../services/razorpayService');
+    payment_gateway = {
+      chipakk: razorpayService.describeReadiness(1),
+      marshans: razorpayService.describeReadiness(2)
+    };
+  } catch (_) { payment_gateway = null; }
+
   const data = {
     service: 'CHIPAKK API',
     status: 'online',
     environment: process.env.NODE_ENV || 'development',
     uploads: describeUploads(),
-    tax
+    tax,
+    payment_gateway
   };
 
   if (req.query.diagnostic === 'true' || req.query.file) {

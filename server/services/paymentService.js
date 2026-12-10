@@ -256,6 +256,10 @@ const createPaymentOrder = async (orderId, firebaseUser, reqStoreId) => {
     } catch (_) {}
   }
 
+  if (!razorpayService.isConfigured(orderStoreId)) {
+    throw razorpayService.buildMissingGatewayConfigError(orderStoreId);
+  }
+
   if (canReuseGatewayOrder) {
     // Reuse existing gateway order ONLY when the gateway order amount matches the current authoritative order total
     gatewayOrder = {
@@ -329,6 +333,8 @@ const createPaymentOrder = async (orderId, firebaseUser, reqStoreId) => {
     } catch (e) {}
   }
 
+  const checkoutConfigId = razorpayService.getCheckoutConfigId(orderStoreId);
+
   // 6. Return only safe public checkout configuration to browser
   return {
     already_paid: false,
@@ -341,9 +347,7 @@ const createPaymentOrder = async (orderId, firebaseUser, reqStoreId) => {
     customer_name: order.customer_name || '',
     customer_email: order.customer_email || '',
     customer_phone: phone,
-    ...(process.env.MARSHANS_RAZORPAY_CHECKOUT_CONFIG_ID || process.env.RAZORPAY_CHECKOUT_CONFIG_ID
-      ? { checkout_config_id: process.env.MARSHANS_RAZORPAY_CHECKOUT_CONFIG_ID || process.env.RAZORPAY_CHECKOUT_CONFIG_ID }
-      : {})
+    ...(checkoutConfigId ? { checkout_config_id: checkoutConfigId } : {})
   };
 };
 
@@ -788,6 +792,20 @@ const handleWebhook = async (rawBody, signatureHeader) => {
       return { status: 'order_not_found', gateway_order_id: gatewayOrderId };
     }
 
+    // Re-verify webhook signature strictly against the resolved store's own webhook secret
+    // so Store 1's webhook secret cannot authorize Store 2 orders (or vice versa).
+    const resolvedOrderStoreId = isCustomForge ? 2 : (parseInt(order.store_id, 10) || 1);
+    const isStoreWebhookValid = razorpayService.verifyWebhookSignature({
+      rawBody,
+      signature: signatureHeader,
+      storeId: resolvedOrderStoreId
+    });
+    if (!isStoreWebhookValid) {
+      const err = new Error('Invalid webhook signature for store.');
+      err.status = 400;
+      throw err;
+    }
+
     if (order.payment_status === 'paid') {
       console.log(`[Payment Webhook] Order #${order.order_number} already marked paid.`);
       return { status: 'already_paid', order_number: order.order_number };
@@ -858,7 +876,11 @@ const handleWebhook = async (rawBody, signatureHeader) => {
             updated_at = NOW()`,
           [order.id, gatewayOrderId, gatewayPaymentId, expectedPaise, method, eventId]
         );
-      } catch (e) {}
+      } catch (e) {
+        if (e.status || e.code === 'WEBHOOK_SECRET_NOT_CONFIGURED') {
+          throw e;
+        }
+      }
 
       // Promote reserved coupon to consumed and increment usage
       await promoteCouponReservation(order.id, connection);
@@ -900,11 +922,17 @@ const handleWebhook = async (rawBody, signatureHeader) => {
     if (gatewayOrderId) {
       try {
         const [orderRows] = await pool.execute(
-          'SELECT id, order_number FROM orders WHERE gateway_order_id = ? LIMIT 1',
+          'SELECT id, order_number, store_id FROM orders WHERE gateway_order_id = ? LIMIT 1',
           [gatewayOrderId]
         );
         if (orderRows && orderRows.length > 0) {
           const ord = orderRows[0];
+          const ordStoreId = parseInt(ord.store_id, 10) || 1;
+          if (!razorpayService.verifyWebhookSignature({ rawBody, signature: signatureHeader, storeId: ordStoreId })) {
+            const err = new Error('Invalid webhook signature for store.');
+            err.status = 400;
+            throw err;
+          }
           await pool.execute(
             `INSERT INTO payments (
               order_id, provider, gateway_order_id, gateway_payment_id,
@@ -924,10 +952,15 @@ const handleWebhook = async (rawBody, signatureHeader) => {
         } else {
           // Check custom_forge_orders
           const [cfRows] = await pool.execute(
-            'SELECT id, order_number FROM custom_forge_orders WHERE gateway_order_id = ? LIMIT 1',
+            'SELECT id, order_number, store_id FROM custom_forge_orders WHERE gateway_order_id = ? LIMIT 1',
             [gatewayOrderId]
           );
           if (cfRows && cfRows.length > 0) {
+            if (!razorpayService.verifyWebhookSignature({ rawBody, signature: signatureHeader, storeId: 2 })) {
+              const err = new Error('Invalid webhook signature for store.');
+              err.status = 400;
+              throw err;
+            }
             const cfOrd = cfRows[0];
             await pool.execute(
               `INSERT INTO custom_forge_payments (
@@ -938,7 +971,11 @@ const handleWebhook = async (rawBody, signatureHeader) => {
             );
           }
         }
-      } catch (e) {}
+      } catch (e) {
+        if (e.status || e.code === 'WEBHOOK_SECRET_NOT_CONFIGURED') {
+          throw e;
+        }
+      }
     }
 
     return { status: 'recorded_failure', event: eventType };

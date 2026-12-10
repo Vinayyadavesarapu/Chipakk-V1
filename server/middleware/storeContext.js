@@ -71,8 +71,8 @@ const resolveStoreContext = (req, res, next) => {
         extractHost(req.get('referer'))
       ].filter(Boolean);
 
-      const MARSHANS_HOSTS = new Set(['themarshans.shop', 'www.themarshans.shop']);
-      const CHIPAKK_HOSTS = new Set(['chipakk.shop', 'www.chipakk.shop']);
+      const MARSHANS_HOSTS = new Set(['themarshans.shop', 'www.themarshans.shop', 'themarshans.com', 'www.themarshans.com']);
+      const CHIPAKK_HOSTS = new Set(['chipakk.shop', 'www.chipakk.shop', 'chipakk.com', 'www.chipakk.com']);
 
       for (const h of candidates) {
         if (MARSHANS_HOSTS.has(h)) {

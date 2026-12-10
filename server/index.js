@@ -11,6 +11,16 @@ const server = app.listen(PORT, () => {
   console.log(`   Environment: ${process.env.NODE_ENV || 'development'}`);
   console.log(`   Health Check: GET http://localhost:${PORT}/api/health`);
   console.log(`====================================================`);
+
+  try {
+    const razorpayService = require('./services/razorpayService');
+    const marshansGateway = razorpayService.describeReadiness(2);
+    if (!marshansGateway.configured) {
+      console.warn(
+        `[Startup Warning] Store 2 (THE MARSHANS) Razorpay credentials incomplete. Missing: ${marshansGateway.missing.join(', ')}. Store 1 (CHIPAKK) is unaffected.`
+      );
+    }
+  } catch (_) {}
 });
 
 // Graceful Shutdown Handling for Production Deployments

@@ -142,6 +142,43 @@ test('4. Razorpay webhook signature verification with multi-secret fallback', ()
   assert.equal(razorpayService.verifyWebhookSignature({ rawBody: payload, signature: sigChipakk }), true);
   assert.equal(razorpayService.verifyWebhookSignature({ rawBody: payload, signature: sigMarshans }), true);
   assert.equal(razorpayService.verifyWebhookSignature({ rawBody: payload, signature: fakeSig }), false);
+
+  // Explicit store scoping strictly rejects cross-store webhook signatures
+  assert.equal(razorpayService.verifyWebhookSignature({ rawBody: payload, signature: sigChipakk, storeId: 1 }), true);
+  assert.equal(razorpayService.verifyWebhookSignature({ rawBody: payload, signature: sigChipakk, storeId: 2 }), false);
+  assert.equal(razorpayService.verifyWebhookSignature({ rawBody: payload, signature: sigMarshans, storeId: 2 }), true);
+  assert.equal(razorpayService.verifyWebhookSignature({ rawBody: payload, signature: sigMarshans, storeId: 1 }), false);
+});
+
+test('4b. Razorpay checkout config, readiness diagnostics, whitespace trimming, and unsupported stores', () => {
+  process.env.RAZORPAY_KEY_ID = 'rzp_live_chipakk ';
+  process.env.RAZORPAY_KEY_SECRET = ' secret_chipakk ';
+  process.env.RAZORPAY_CHECKOUT_CONFIG_ID = 'cfg_chipakk_only';
+  delete process.env.MARSHANS_RAZORPAY_KEY_ID;
+  delete process.env.MARSHANS_RAZORPAY_KEY_SECRET;
+  delete process.env.MARSHANS_RAZORPAY_CHECKOUT_CONFIG_ID;
+
+  assert.equal(razorpayService.getKeyId(1), 'rzp_live_chipakk');
+  assert.equal(razorpayService.getCheckoutConfigId(1), 'cfg_chipakk_only');
+  assert.equal(razorpayService.getCheckoutConfigId(2), '');
+  assert.equal(razorpayService.getKeyId(3), '');
+  assert.equal(razorpayService.isConfigured(3), false);
+
+  const readinessStore1 = razorpayService.describeReadiness(1);
+  const readinessStore2Missing = razorpayService.describeReadiness(2);
+  assert.equal(readinessStore1.configured, true);
+  assert.deepEqual(readinessStore1.missing, []);
+  assert.equal(readinessStore2Missing.configured, false);
+  assert.deepEqual(readinessStore2Missing.missing, ['MARSHANS_RAZORPAY_KEY_ID', 'MARSHANS_RAZORPAY_KEY_SECRET']);
+  assert.equal(JSON.stringify(readinessStore1).includes('secret_chipakk'), false);
+  assert.equal(JSON.stringify(readinessStore1).includes('rzp_live_chipakk'), false);
+
+  process.env.MARSHANS_RAZORPAY_KEY_ID = ' rzp_live_marshans ';
+  process.env.MARSHANS_RAZORPAY_KEY_SECRET = ' secret_marshans ';
+  process.env.MARSHANS_RAZORPAY_CHECKOUT_CONFIG_ID = 'cfg_marshans_only';
+  assert.equal(razorpayService.getKeyId(2), 'rzp_live_marshans');
+  assert.equal(razorpayService.getCheckoutConfigId(1), 'cfg_chipakk_only');
+  assert.equal(razorpayService.getCheckoutConfigId(2), 'cfg_marshans_only');
 });
 
 test('5. Velocity pickup pincode resolution for Store 1 vs Store 2', () => {
