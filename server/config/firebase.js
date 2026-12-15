@@ -13,7 +13,7 @@ const initializeFirebaseAdmin = () => {
     const projectId = process.env.FIREBASE_PROJECT_ID || 'chipakk-77b99';
     const clientEmail = process.env.FIREBASE_CLIENT_EMAIL;
     const privateKey = process.env.FIREBASE_PRIVATE_KEY
-      ? process.env.FIREBASE_PRIVATE_KEY.replace(/\\n/g, '\n')
+      ? String(process.env.FIREBASE_PRIVATE_KEY).trim().replace(/^["']|["']$/g, '').replace(/\\n/g, '\n')
       : null;
 
     if (clientEmail && privateKey) {

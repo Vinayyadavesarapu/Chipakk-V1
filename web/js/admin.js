@@ -508,7 +508,176 @@ async function fetchAllAdminProducts(expectedStoreId = null) {
     return all;
 }
 
+let isLocalDevPreviewActive = false;
+
+function isLocalDevHost() {
+    if (typeof window === 'undefined' || !window.location) return false;
+    const host = String(window.location.hostname || '').toLowerCase();
+    return host === 'localhost' || host === '127.0.0.1';
+}
+
+function seedLocalDevPreviewData(storeId) {
+    const isMarshans = parseInt(storeId, 10) === 2;
+    dashboardMetrics = isMarshans
+        ? {
+            totalOrders: 148,
+            cancelledOrders: 3,
+            totalRevenue: 486900,
+            monthRevenue: 94350,
+            ordersToday: 7,
+            awaitingConfirmation: 4,
+            readyToPrint: 6,
+            inProduction: 5,
+            readyToPack: 3
+        }
+        : {
+            totalOrders: 812,
+            cancelledOrders: 11,
+            totalRevenue: 241500,
+            monthRevenue: 38200,
+            ordersToday: 24,
+            awaitingConfirmation: 9,
+            readyToPrint: 18,
+            inProduction: 12,
+            readyToPack: 8
+        };
+
+    monthlyStats = isMarshans
+        ? [
+            { monthKey: '2026-07', month: 'Jul', year: 2026, label: "Jul '26", revenue: 42000, orders: 14 },
+            { monthKey: '2026-08', month: 'Aug', year: 2026, label: "Aug '26", revenue: 58000, orders: 19 },
+            { monthKey: '2026-09', month: 'Sep', year: 2026, label: "Sep '26", revenue: 67000, orders: 22 },
+            { monthKey: '2026-10', month: 'Oct', year: 2026, label: "Oct '26", revenue: 74000, orders: 24 },
+            { monthKey: '2026-11', month: 'Nov', year: 2026, label: "Nov '26", revenue: 81500, orders: 28 },
+            { monthKey: '2026-12', month: 'Dec', year: 2026, label: "Dec '26", revenue: 94350, orders: 34 }
+        ]
+        : [
+            { monthKey: '2026-07', month: 'Jul', year: 2026, label: "Jul '26", revenue: 28400, orders: 96 },
+            { monthKey: '2026-08', month: 'Aug', year: 2026, label: "Aug '26", revenue: 31200, orders: 110 },
+            { monthKey: '2026-09', month: 'Sep', year: 2026, label: "Sep '26", revenue: 34900, orders: 124 },
+            { monthKey: '2026-10', month: 'Oct', year: 2026, label: "Oct '26", revenue: 39800, orders: 142 },
+            { monthKey: '2026-11', month: 'Nov', year: 2026, label: "Nov '26", revenue: 41200, orders: 148 },
+            { monthKey: '2026-12', month: 'Dec', year: 2026, label: "Dec '26", revenue: 38200, orders: 136 }
+        ];
+
+    categories = isMarshans
+        ? [
+            { id: 201, name: 'LUMO Night Lamps', slug: 'lumo', description: 'Ambient 3D printed luminaire editions', experience_type: 'glow', active: true, display_order: 1 },
+            { id: 202, name: 'Custom Forge', slug: 'custom-forge', description: 'Personalized brass & onyx statues', experience_type: 'luxury', active: true, display_order: 2 }
+        ]
+        : [
+            { id: 101, name: 'Anime Drops', slug: 'anime', description: 'Die-cut waterproof anime vinyl stickers', experience_type: 'normal', active: true, display_order: 1 },
+            { id: 102, name: 'Dev & Tech Pack', slug: 'tech', description: 'Holographic laptop decals & badges', experience_type: 'normal', active: true, display_order: 2 }
+        ];
+
+    products = isMarshans
+        ? [
+            { id: 501, admin_id: 'MRSH-CF-LJ', title: 'Lady Justice Custom Forge', category: 'Custom Forge', category_slug: 'custom-forge', price: 3699, avg_rating: 4.9, is_active: true, featured: true, is_best_seller: true, img: ADMIN_IMAGE_PLACEHOLDER, images: [ADMIN_IMAGE_PLACEHOLDER] },
+            { id: 502, admin_id: 'MRSH-LUMO-02', title: 'Crescent LUMO Night Lamp', category: 'LUMO Night Lamps', category_slug: 'lumo', price: 1899, avg_rating: 4.8, is_active: true, featured: false, is_best_seller: true, img: ADMIN_IMAGE_PLACEHOLDER, images: [ADMIN_IMAGE_PLACEHOLDER] }
+        ]
+        : [
+            { id: 301, admin_id: 'CK-ANI-01', title: 'Cyber Mecha Holo Sticker', category: 'Anime Drops', category_slug: 'anime', price: 149, avg_rating: 4.9, is_active: true, featured: true, is_best_seller: true, img: ADMIN_IMAGE_PLACEHOLDER, images: [ADMIN_IMAGE_PLACEHOLDER] },
+            { id: 302, admin_id: 'CK-DEV-09', title: 'Terminal Command Die-Cut Pack', category: 'Dev & Tech Pack', category_slug: 'tech', price: 249, avg_rating: 4.7, is_active: true, featured: false, is_best_seller: false, img: ADMIN_IMAGE_PLACEHOLDER, images: [ADMIN_IMAGE_PLACEHOLDER] }
+        ];
+
+    orders = isMarshans
+        ? [
+            {
+                id: 901, order_id: 'MRSH-1098', customer_name: 'Priya Nair', email: 'priya@example.com', phone: '+91 9876543210',
+                total_price: 2199, subtotal_rupees: 2049, shipping_charge_rupees: 150, discount_total_rupees: 0,
+                payment_status: 'Paid', status: 'Processing', shipping_status: 'Pending', created_at: new Date().toISOString(),
+                shipping_address: { recipient_name: 'Kabir Nair', recipient_phone: '+91 9811122233', address_line1: '402 Crest Residency', city: 'Bengaluru', state: 'Karnataka', pincode: '560038' },
+                items: [{ item_id: 1, admin_id: 'MRSH-LUMO-02', title: 'Crescent LUMO Lamp', variant: 'Warm Glow', qty: 1, unit_price: 1899, production_status: 'Printing', img: ADMIN_IMAGE_PLACEHOLDER }]
+            },
+            {
+                id: 902, order_id: 'MRSH-1097', customer_name: 'Vikram Mehta', email: 'vikram@example.com', phone: '+91 9822011223',
+                total_price: 3699, payment_status: 'Paid', status: 'Shipped', shipping_status: 'Shipped', created_at: new Date(Date.now() - 86400000).toISOString(),
+                shipping_address: { recipient_name: 'Vikram Mehta', recipient_phone: '+91 9822011223', address_line1: '18 Jubilee Hills', city: 'Hyderabad', state: 'Telangana', pincode: '500033' },
+                items: []
+            }
+        ]
+        : [
+            {
+                id: 401, order_id: 'CHP-2084', customer_name: 'Rohan Kapoor', email: 'rohan@example.com', phone: '+91 9810020030',
+                total_price: 448, subtotal_rupees: 398, shipping_charge_rupees: 50, discount_total_rupees: 0,
+                payment_status: 'Paid', status: 'Processing', shipping_status: 'Pending', created_at: new Date().toISOString(),
+                shipping_address: { recipient_name: 'Rohan Kapoor', recipient_phone: '+91 9810020030', address_line1: '22 Carter Road', city: 'Mumbai', state: 'Maharashtra', pincode: '400050' },
+                items: [{ item_id: 11, admin_id: 'CK-ANI-01', title: 'Cyber Mecha Holo Sticker', variant: 'Holographic 3x3"', qty: 2, unit_price: 149, production_status: 'Ready to Print', img: ADMIN_IMAGE_PLACEHOLDER }]
+            },
+            {
+                id: 402, order_id: 'CHP-2083', customer_name: 'Ananya Verma', email: 'ananya@example.com', phone: '+91 9845098450',
+                total_price: 299, payment_status: 'Paid', status: 'Shipped', shipping_status: 'Shipped', created_at: new Date(Date.now() - 72000000).toISOString(),
+                shipping_address: { recipient_name: 'Ananya Verma', recipient_phone: '+91 9845098450', address_line1: '77 Indiranagar 100ft Rd', city: 'Bengaluru', state: 'Karnataka', pincode: '560038' },
+                items: []
+            }
+        ];
+
+    customForgeOrders = isMarshans
+        ? [
+            { id: 701, order_number: 'MRSH-CF-2041', customer_name: 'Adv. R. Deshmukh', customer_phone: '+91 9876543210', size_label: '2 Feet', variant_sku: 'MRSH-CF-LJ-2FT', custom_mode_enabled: true, is_dual_person: true, nameplate_material: 'Brass Gold', engraved_name: 'R. Deshmukh', engraved_second_name: 'S. Rao', total_amount_paise: 599900, total_amount_rupees: 5999, payment_status: 'paid', production_status: '3d_printing', created_at: new Date().toISOString() },
+            { id: 702, order_number: 'MRSH-CF-2040', customer_name: 'Meera Iyer', customer_phone: '+91 9822011223', size_label: '1.5 Feet', variant_sku: 'MRSH-CF-LJ-1.5FT', custom_mode_enabled: true, is_dual_person: false, nameplate_material: 'Matte Onyx', engraved_name: 'Adv. Meera Iyer', total_amount_paise: 289900, total_amount_rupees: 2899, payment_status: 'paid', production_status: 'ready_to_ship', created_at: new Date(Date.now() - 86400000).toISOString() }
+        ]
+        : [];
+
+    productionQueueItems = isMarshans ? [] : [
+        { id: 11, order_item_id: 11, order_id: 'CHP-2084', order_number: 'CHP-2084', customer_name: 'Rohan Kapoor', customer_phone: '+91 9810020030', admin_id: 'CK-ANI-01', admin_product_id_snapshot: 'CK-ANI-01', product_name: 'Cyber Mecha Holo Sticker', variant_options: { Size: '3x3"', Finish: 'Holographic' }, quantity: 2, production_status: 'Printing', fulfillment_status: 'PROCESSING', created_at: new Date().toISOString() },
+        { id: 10, order_item_id: 10, order_id: 'CHP-2082', order_number: 'CHP-2082', customer_name: 'Devansh Joshi', customer_phone: '+91 9820012345', admin_id: 'CK-DEV-09', admin_product_id_snapshot: 'CK-DEV-09', product_name: 'Terminal Command Pack', variant_options: { Size: '4x4"', Finish: 'Matte Vinyl' }, quantity: 1, production_status: 'Cutting', fulfillment_status: 'PROCESSING', created_at: new Date(Date.now() - 4200000).toISOString() }
+    ];
+
+    chipakkMaterials = isMarshans ? [] : [
+        { id: 1, sku: 'CHP-VNL-GLS', name: 'Glossy Cast Vinyl Roll (24")', type: 'Vinyl', color: 'Clear Gloss', stock: 145, unit: 'meters', safety_stock: 40, reorder_quantity: 100, cost_rupees: '185.00', supplier: 'Avery Dennison', is_active: true, is_low_stock: false },
+        { id: 2, sku: 'CHP-LAM-HOL', name: 'Holographic Cold Lamination Film', type: 'Lamination', color: 'Prism', stock: 22, unit: 'meters', safety_stock: 30, reorder_quantity: 60, cost_rupees: '240.00', supplier: '3M Commercial', is_active: true, is_low_stock: true }
+    ];
+
+    materials = isMarshans ? [
+        { id: 11, name: 'Bambu Matte PLA', material_type: 'PLA', color_name: 'Obsidian Black', color_hex: '#1f2937', stock_quantity: 4200, unit: 'grams', cost_per_unit: 2.2, min_threshold: 1000, active: true },
+        { id: 12, name: 'Siraya Fast Resin', material_type: 'Resin', color_name: 'Smoky Grey', color_hex: '#64748b', stock_quantity: 1800, unit: 'ml', cost_per_unit: 4.5, min_threshold: 500, active: true }
+    ] : [];
+
+    events = isMarshans ? [] : [
+        { id: 1, event_name: 'Weekend Drop Mania', subtitle: '20% OFF Anime & Tech Stickers', discount_type: 'percent', discount_value: 20, start_time: new Date().toISOString(), end_time: new Date(Date.now() + 3 * 86400000).toISOString(), target_product_ids: [301, 302], active: true }
+    ];
+
+    if (isMarshans) {
+        customForgeProduct = {
+            id: 1,
+            title: 'Lady Justice Custom Forge',
+            variants: [
+                { id: 1, size_label: '1 Foot', variant_sku: 'MRSH-CF-LJ-1FT', height_mm: 305, price: 199900, price_rupees: 1999, active: true },
+                { id: 2, size_label: '1.5 Feet', variant_sku: 'MRSH-CF-LJ-1.5FT', height_mm: 457, price: 289900, price_rupees: 2899, active: true },
+                { id: 3, size_label: '2 Feet', variant_sku: 'MRSH-CF-LJ-2FT', height_mm: 610, price: 369900, price_rupees: 3699, active: true }
+            ]
+        };
+    }
+
+    coupons = [
+        { id: 1, code: isMarshans ? 'FORGE10' : 'CHIPAKK15', discount_type: 'percent', discount_amount: isMarshans ? 10 : 15, min_order: isMarshans ? 1999 : 299, active: true }
+    ];
+
+    shippingRules = [
+        { id: 1, rule_name: isMarshans ? 'Insured 3D Parcel' : 'Standard Surface', min_order: 0, max_order: isMarshans ? 99999 : 299, region: 'India (All States)', fee: isMarshans ? 150 : 50, active: true }
+    ];
+
+    teamMembers = [
+        { id: 1, name: 'Vinay Yadav', email: 'owner@chipakk.shop', role: 'SUPER ADMIN', active: true }
+    ];
+
+    activeSessions = [
+        { id: 1, admin_name: 'Vinay Yadav', email: 'owner@chipakk.shop', role: 'SUPER ADMIN', login_time: new Date().toISOString(), last_activity: new Date().toISOString(), status: 'active', expires_at: new Date(Date.now() + 3600000).toISOString() }
+    ];
+
+    auditLogs = [
+        { created_at: new Date().toISOString(), actor_email: 'owner@chipakk.shop', action: 'dev.preview_session_started', entity_type: 'ui_preview', entity_id: storeId }
+    ];
+}
+
 async function loadAllAdminData() {
+    if (isLocalDevPreviewActive) {
+        const previewStoreId = apiClient.getActiveStoreId ? apiClient.getActiveStoreId() : 1;
+        seedLocalDevPreviewData(previewStoreId);
+        updateState();
+        return;
+    }
     try {
         const [
             prodRes,
@@ -779,7 +948,10 @@ async function refreshOrdersFromAPI() {
             orders = rawOrds.map(normalizeOrder);
             renderOrderStatusTabs();
             renderOrdersTable();
-            renderDashboardMetrics();
+            renderDashboardWidgets();
+    if (typeof customForgeProduct !== 'undefined' && customForgeProduct) {
+        renderCustomForgePricingTable();
+    }
             renderSalesChart();
             if (activeOrderViewing) {
                 const freshOrder = orders.find(o => String(o.id) === String(activeOrderViewing.id) || String(o.order_id) === String(activeOrderViewing.order_id));
@@ -815,7 +987,10 @@ async function refreshCustomersFromAPI() {
         if (Array.isArray(rawCusts)) {
             customers = rawCusts.map(normalizeCustomer);
             renderCustomersTable();
-            renderDashboardMetrics();
+            renderDashboardWidgets();
+    if (typeof customForgeProduct !== 'undefined' && customForgeProduct) {
+        renderCustomForgePricingTable();
+    }
         }
     } catch (err) {
         console.error('[refreshCustomersFromAPI]', err.message);
@@ -1236,7 +1411,10 @@ function populateCategoryDropdowns() {
 function updateState() {
     updateCustomerStatsAndTiers();
     saveState();
-    renderDashboardMetrics();
+    renderDashboardWidgets();
+    if (typeof customForgeProduct !== 'undefined' && customForgeProduct) {
+        renderCustomForgePricingTable();
+    }
     renderSalesChart();
     renderProductsTable();
     renderCustomForgeTable();
@@ -1447,11 +1625,14 @@ let isDashboardInitialized = false;
 let isLoggingIn = false;
 
 document.addEventListener('DOMContentLoaded', () => {
+    const initialStoreId = apiClient.getActiveStoreId ? apiClient.getActiveStoreId() : 1;
+    applyAdminStoreTheme(initialStoreId);
+
     // Auth Listener
     onAuthStateChanged(auth, async (user) => {
         if (user) {
-            if (isLoggingIn) {
-                // If login button click handler is currently running, let it complete its sequential flow
+            if (isLocalDevPreviewActive || isLoggingIn) {
+                // If login flow or dev preview is active, avoid overriding UI state
                 return;
             }
             const existingSessionId = getAdminSessionId();
@@ -1549,6 +1730,9 @@ document.addEventListener('DOMContentLoaded', () => {
                 }
             }
         } else {
+            if (isLocalDevPreviewActive) {
+                return;
+            }
             console.log("[Auth State] No active user.");
             stopInactivityTracker();
             clearAdminSession();
@@ -1574,6 +1758,9 @@ document.addEventListener('DOMContentLoaded', () => {
             try {
                 // 1. Authenticate with Firebase credentials
                 await signInWithEmailAndPassword(auth, email, password);
+                if (auth && auth.currentUser && typeof auth.currentUser.getIdToken === 'function') {
+                    await auth.currentUser.getIdToken(true);
+                }
 
                 // 2. Generate a fresh, unique session ID or reuse pending session ID from retry
                 const sessionId = getAdminSessionId() || createNewAdminSessionId();
@@ -1695,6 +1882,69 @@ document.addEventListener('DOMContentLoaded', () => {
             }
         });
     }
+
+    // Enter-key shortcut on login fields for accessibility & smooth credential submit
+    [emailInput, passwordInput].forEach((inp) => {
+        if (inp) {
+            inp.addEventListener('keydown', (evt) => {
+                if (evt.key === 'Enter' && loginBtn && !loginBtn.disabled) {
+                    evt.preventDefault();
+                    loginBtn.click();
+                }
+            });
+        }
+    });
+
+    // Safe development-only localhost UI preview mode (NEVER enabled on production origins)
+    const devPreviewBox = document.getElementById('dev-preview-login-box');
+    const enterDevPreviewBtn = document.getElementById('enter-dev-preview-btn');
+    const exitDevPreviewBtn = document.getElementById('exit-dev-preview-btn');
+    const devPreviewBanner = document.getElementById('dev-preview-banner');
+
+    function enterLocalDevPreviewMode() {
+        if (!isLocalDevHost()) return;
+        isLocalDevPreviewActive = true;
+        if (loginError) loginError.textContent = '';
+        if (loginSection) loginSection.style.display = 'none';
+        if (adminWorkspace) adminWorkspace.style.display = 'flex';
+        if (devPreviewBanner) devPreviewBanner.style.display = 'flex';
+        const previewStoreId = apiClient.getActiveStoreId ? apiClient.getActiveStoreId() : 1;
+        seedLocalDevPreviewData(previewStoreId);
+        initDashboard();
+        updateState();
+        showToast('Opened Local UI Preview Mode (dev-only sample data).');
+    }
+
+    function exitLocalDevPreviewMode() {
+        isLocalDevPreviewActive = false;
+        if (devPreviewBanner) devPreviewBanner.style.display = 'none';
+        if (adminWorkspace) adminWorkspace.style.display = 'none';
+        if (loginSection) loginSection.style.display = 'block';
+    }
+
+    if (isLocalDevHost()) {
+        if (devPreviewBox) devPreviewBox.style.display = 'block';
+        if (enterDevPreviewBtn) {
+            enterDevPreviewBtn.addEventListener('click', enterLocalDevPreviewMode);
+        }
+        if (exitDevPreviewBtn) {
+            exitDevPreviewBtn.addEventListener('click', exitLocalDevPreviewMode);
+        }
+        try {
+            const params = new URLSearchParams(window.location.search);
+            const reqStore = params.get('store');
+            if (reqStore === '2' || reqStore === 'marshans') {
+                apiClient.setActiveStoreId(2);
+                applyAdminStoreTheme(2);
+            } else if (reqStore === '1' || reqStore === 'chipakk') {
+                apiClient.setActiveStoreId(1);
+                applyAdminStoreTheme(1);
+            }
+            if (params.get('dev_preview') === '1') {
+                enterLocalDevPreviewMode();
+            }
+        } catch (_) {}
+    }
 });
 
 function initDashboard() {
@@ -1767,6 +2017,16 @@ function switchAdminTab(targetSecId, options = {}) {
         if (backdrop) backdrop.style.display = 'none';
     }
 
+    if (isLocalDevPreviewActive) {
+        if (finalTabId === 'tab-dashboard') {
+            renderSalesChart();
+        }
+        if (options.scrollToTop !== false) {
+            window.scrollTo({ top: 0, behavior: 'smooth' });
+        }
+        return;
+    }
+
     if (finalTabId === 'tab-logs' || finalTabId === 'tab-audit') {
         refreshAuditLogsFromAPI();
         refreshActiveSessionsFromAPI();
@@ -1821,7 +2081,52 @@ function restoreInitialTab() {
 // MULTI-STORE CONTEXT SWITCHER HANDLERS
 // =========================================================================
 
+function applyAdminStoreTheme(storeId) {
+    const isMarshans = parseInt(storeId, 10) === 2;
+    if (typeof document !== 'undefined' && document.body) {
+        document.body.classList.add('admin-clay-ui');
+        document.body.classList.toggle('marshans-clay-theme', isMarshans);
+        document.body.classList.toggle('chipakk-clay-theme', !isMarshans);
+        document.body.dataset.adminTheme = isMarshans ? 'marshans-clay' : 'chipakk-clay';
+    }
+
+    const loginHeading = document.getElementById('login-brand-heading');
+    const loginSubtitle = document.getElementById('login-brand-subtitle');
+    const sidebarTitle = document.getElementById('admin-sidebar-brand-title');
+    const sidebarSub = document.getElementById('admin-sidebar-brand-sub');
+    const mobileTitle = document.getElementById('admin-mobile-brand-title');
+    const dashHeading = document.getElementById('dash-main-heading');
+    const dashSubheading = document.getElementById('dash-main-subheading');
+    const dashChartSub = document.getElementById('dash-chart-subheading');
+    const toastTitle = document.getElementById('toast-brand-title');
+
+    if (isMarshans) {
+        if (typeof document !== 'undefined') document.title = 'Admin Workspace | THE MARSHANS Control Panel';
+        if (loginHeading) loginHeading.textContent = 'THE MARSHANS';
+        if (loginSubtitle) loginSubtitle.textContent = '3D & Custom Forge Admin';
+        if (sidebarTitle) sidebarTitle.textContent = 'THE MARSHANS';
+        if (sidebarSub) sidebarSub.textContent = '3D & CUSTOM FORGE OS';
+        if (mobileTitle) mobileTitle.textContent = 'THE MARSHANS';
+        if (dashHeading) dashHeading.textContent = 'THE MARSHANS Operations Dashboard';
+        if (dashSubheading) dashSubheading.textContent = 'Real-time metrics for 3D manufacturing, Custom Forge orders, revenue & catalog';
+        if (dashChartSub) dashChartSub.textContent = 'Monthly verified revenue vs 3D print & Custom Forge order volume';
+        if (toastTitle) toastTitle.textContent = 'MARSHANS.OS';
+    } else {
+        if (typeof document !== 'undefined') document.title = 'Admin Workspace | CHIPAKK Control Panel';
+        if (loginHeading) loginHeading.textContent = 'CHIPAKK';
+        if (loginSubtitle) loginSubtitle.textContent = 'Sticker Studio Admin';
+        if (sidebarTitle) sidebarTitle.textContent = 'CHIPAKK STUDIO';
+        if (sidebarSub) sidebarSub.textContent = 'PRINT-ON-DEMAND CONSOLE';
+        if (mobileTitle) mobileTitle.textContent = 'CHIPAKK STUDIO';
+        if (dashHeading) dashHeading.textContent = 'CHIPAKK Operations Dashboard';
+        if (dashSubheading) dashSubheading.textContent = 'Real-time metrics for sticker manufacturing queue, orders, revenue & active drops';
+        if (dashChartSub) dashChartSub.textContent = 'Monthly verified revenue vs sticker order production volume';
+        if (toastTitle) toastTitle.textContent = 'CHIPAKK.STUDIO';
+    }
+}
+
 function updateStoreSwitcherUI(storeId, options = {}) {
+    applyAdminStoreTheme(storeId);
     const switchTab = options.switchTab !== false;
     const btnChipakk = document.getElementById('switch-store-chipakk');
     const btnMarshans = document.getElementById('switch-store-marshans');
@@ -2013,6 +2318,13 @@ async function switchActiveStore(targetStoreId) {
     const custDetailModal = document.getElementById('customer-detail-modal');
     if (custDetailModal) custDetailModal.style.display = 'none';
 
+    if (isLocalDevPreviewActive) {
+        seedLocalDevPreviewData(numericId);
+        updateState();
+        showToast(`Switched active preview context to ${numericId === 2 ? 'THE MARSHANS (3D Printing)' : 'CHIPAKK (Stickers & Merch)'}`);
+        return;
+    }
+
     showToast(`Switched active store context to ${numericId === 2 ? 'THE MARSHANS (3D Printing)' : 'CHIPAKK (Stickers & Merch)'}`);
 
     // Reset product search and filters to prevent cross-store filter carryover
@@ -2108,7 +2420,10 @@ async function refreshDashboardFromAPI(timeframe) {
                 monthlyStats = dashData.metrics.monthlyStats;
             }
         }
-        renderDashboardMetrics();
+        renderDashboardWidgets();
+    if (typeof customForgeProduct !== 'undefined' && customForgeProduct) {
+        renderCustomForgePricingTable();
+    }
         renderSalesChart();
     } catch (err) {
         console.error('[refreshDashboardFromAPI]', err.message);
@@ -2197,15 +2512,17 @@ function renderDashboardWidgets() {
             : products.slice(0, 5);
         topProductsBody.innerHTML = topProds.map(p => {
             const img = resolveAdminImageUrl((Array.isArray(p.images) && p.images[0]) || p.image_url) || ADMIN_IMAGE_PLACEHOLDER;
+            const dropInfo = getProductDropStatus(p);
             return `
             <tr>
                 <td><img src="${img}" onerror="if(!this.dataset.failed){this.dataset.failed='1';this.onerror=null;this.src='${ADMIN_IMAGE_PLACEHOLDER}';}" style="width:30px; height:30px; object-fit:cover;"></td>
                 <td><strong>${p.title || p.name}</strong></td>
                 <td>₹${Number(p.price || 0).toLocaleString('en-IN')}</td>
-                <td>${formatRatingDisplay(p.rating || 5)}</td>
+                <td>${formatRatingDisplay(p.avg_rating || p.rating || 5)}</td>
+                <td><span class="status-badge ${dropInfo.badgeClass}">${dropInfo.label}</span></td>
             </tr>
         `;
-        }).join('') || '<tr><td colspan="4">No products found.</td></tr>';
+        }).join('') || '<tr><td colspan="5">No products found.</td></tr>';
     }
 }
 
@@ -2318,9 +2635,17 @@ function renderSalesChart(filterMode = currentChartFilter) {
     const maxOrdVal = Math.max(...stats.map(s => s.orders), 0);
     const maxOrdScale = maxOrdVal > 0 ? Math.ceil(maxOrdVal / 5) * 5 : 10;
 
+    const isClayUI = (typeof document !== 'undefined' && document.body && document.body.classList.contains('admin-clay-ui'));
+    const isMarshansClay = (typeof document !== 'undefined' && document.body && document.body.classList.contains('marshans-clay-theme'))
+        || (apiClient.getActiveStoreId && apiClient.getActiveStoreId() === 2);
+    const useModernChart = isClayUI || isMarshansClay;
+    const linePrimaryColor = isMarshansClay ? '#685ce4' : '#e11d48';
+    const dotFillColor = isMarshansClay ? '#5245cf' : '#be123c';
+    const orderLabelColor = isMarshansClay ? '#4538ba' : '#9f1239';
+
     // Draw horizontal grid lines & Y-axis labels
     const gridDivisions = 4;
-    ctx.strokeStyle = '#f3f4f6';
+    ctx.strokeStyle = useModernChart ? (isMarshansClay ? '#eeedf6' : '#f3eaec') : '#f3f4f6';
     ctx.lineWidth = 1;
     ctx.setLineDash([]);
 
@@ -2336,8 +2661,8 @@ function renderSalesChart(filterMode = currentChartFilter) {
         // Left axis: Revenue (₹)
         if (filterMode === 'all' || filterMode === 'revenue') {
             const revTick = Math.round(fraction * maxRevScale);
-            ctx.fillStyle = '#10b981';
-            ctx.font = 'bold 10px monospace';
+            ctx.fillStyle = useModernChart ? '#0e9f6e' : '#10b981';
+            ctx.font = useModernChart ? '700 10px "Plus Jakarta Sans", system-ui, sans-serif' : 'bold 10px monospace';
             ctx.textAlign = 'right';
             const formattedRev = revTick >= 1000 ? `₹${(revTick / 1000).toFixed(1)}k` : `₹${revTick}`;
             ctx.fillText(formattedRev, padLeft - 8, y + 3);
@@ -2346,12 +2671,15 @@ function renderSalesChart(filterMode = currentChartFilter) {
         // Right axis: Orders count
         if (filterMode === 'all' || filterMode === 'orders') {
             const ordTick = Math.round(fraction * maxOrdScale);
-            ctx.fillStyle = '#3b82f6';
-            ctx.font = 'bold 10px monospace';
+            ctx.fillStyle = useModernChart ? linePrimaryColor : '#3b82f6';
+            ctx.font = useModernChart ? '700 10px "Plus Jakarta Sans", system-ui, sans-serif' : 'bold 10px monospace';
             ctx.textAlign = 'left';
             ctx.fillText(`${ordTick}`, w - padRight + 8, y + 3);
         }
     }
+
+    // Track bar top Y coordinates to prevent dual-axis label collisions in ALL METRICS mode
+    const barLabelYs = [];
 
     // Draw Bars for Revenue
     if (filterMode === 'all' || filterMode === 'revenue') {
@@ -2361,11 +2689,19 @@ function renderSalesChart(filterMode = currentChartFilter) {
             const barH = maxRevVal > 0 ? (s.revenue / maxRevScale) * plotH : 0;
             const barX = colCenterX - (barWidth / 2);
             const barY = padTop + plotH - barH;
+            barLabelYs[idx] = barY - 6;
 
             if (barH > 0) {
-                ctx.fillStyle = '#10b981';
+                if (useModernChart) {
+                    const grad = ctx.createLinearGradient(0, barY, 0, padTop + plotH);
+                    grad.addColorStop(0, '#34d399');
+                    grad.addColorStop(1, '#0e9f6e');
+                    ctx.fillStyle = grad;
+                } else {
+                    ctx.fillStyle = '#10b981';
+                }
                 ctx.beginPath();
-                const radius = Math.min(4, barH / 2);
+                const radius = Math.min(useModernChart ? 7 : 4, barH / 2);
                 ctx.moveTo(barX, padTop + plotH);
                 ctx.lineTo(barX, barY + radius);
                 ctx.quadraticCurveTo(barX, barY, barX + radius, barY);
@@ -2376,7 +2712,7 @@ function renderSalesChart(filterMode = currentChartFilter) {
                 ctx.fill();
 
                 ctx.fillStyle = '#065f46';
-                ctx.font = 'bold 9px monospace';
+                ctx.font = useModernChart ? '700 10px "Plus Jakarta Sans", system-ui, sans-serif' : 'bold 9px monospace';
                 ctx.textAlign = 'center';
                 ctx.fillText(`₹${s.revenue.toLocaleString('en-IN')}`, colCenterX, barY - 6);
             }
@@ -2388,11 +2724,11 @@ function renderSalesChart(filterMode = currentChartFilter) {
         const points = stats.map((s, idx) => {
             const x = padLeft + (idx + 0.5) * colStep;
             const y = maxOrdVal > 0 ? (padTop + plotH - (s.orders / maxOrdScale) * plotH) : (padTop + plotH);
-            return { x, y, orders: s.orders };
+            return { x, y, orders: s.orders, idx };
         });
 
         if (points.length > 1) {
-            ctx.strokeStyle = '#3b82f6';
+            ctx.strokeStyle = useModernChart ? linePrimaryColor : '#3b82f6';
             ctx.lineWidth = 3;
             ctx.lineJoin = 'round';
             ctx.lineCap = 'round';
@@ -2410,28 +2746,33 @@ function renderSalesChart(filterMode = currentChartFilter) {
             }
             ctx.stroke();
 
-            // Draw circular points & order counts
+            // Draw circular points & non-overlapping order counts
             points.forEach(p => {
-                ctx.fillStyle = '#1d4ed8';
+                ctx.fillStyle = useModernChart ? dotFillColor : '#1d4ed8';
                 ctx.beginPath();
-                ctx.arc(p.x, p.y, 4, 0, Math.PI * 2);
+                ctx.arc(p.x, p.y, useModernChart ? 4.5 : 4, 0, Math.PI * 2);
                 ctx.fill();
                 ctx.lineWidth = 2;
                 ctx.strokeStyle = '#ffffff';
                 ctx.stroke();
 
                 if (p.orders > 0) {
-                    ctx.fillStyle = '#1e40af';
-                    ctx.font = 'bold 9px monospace';
+                    let labelY = p.y - 10;
+                    const barLblY = barLabelYs[p.idx];
+                    if (filterMode === 'all' && typeof barLblY === 'number' && Math.abs(labelY - barLblY) < 16) {
+                        labelY = (p.y + 16 < padTop + plotH - 4) ? p.y + 16 : Math.max(padTop + 10, Math.min(labelY, barLblY - 14));
+                    }
+                    ctx.fillStyle = useModernChart ? orderLabelColor : '#1e40af';
+                    ctx.font = useModernChart ? '700 10px "Plus Jakarta Sans", system-ui, sans-serif' : 'bold 9px monospace';
                     ctx.textAlign = 'center';
-                    ctx.fillText(`${p.orders} ord`, p.x, p.y - 10);
+                    ctx.fillText(`${p.orders} ord`, p.x, labelY);
                 }
             });
         }
     }
 
     // Draw X-Axis Baseline & Month Labels
-    ctx.strokeStyle = '#e5e7eb';
+    ctx.strokeStyle = useModernChart ? (isMarshansClay ? '#e5e3f2' : '#ebd9dd') : '#e5e7eb';
     ctx.lineWidth = 1.5;
     ctx.beginPath();
     ctx.moveTo(padLeft, padTop + plotH);
@@ -2440,24 +2781,24 @@ function renderSalesChart(filterMode = currentChartFilter) {
 
     stats.forEach((s, idx) => {
         const colCenterX = padLeft + (idx + 0.5) * colStep;
-        ctx.fillStyle = '#374151';
-        ctx.font = 'bold 10px monospace';
+        ctx.fillStyle = useModernChart ? '#4c556a' : '#374151';
+        ctx.font = useModernChart ? '700 10px "Plus Jakarta Sans", system-ui, sans-serif' : 'bold 10px monospace';
         ctx.textAlign = 'center';
         ctx.fillText(s.label || s.month, colCenterX, padTop + plotH + 18);
     });
 
     // Empty State Message (when 0 data)
     if (totalRev === 0 && totalOrds === 0) {
-        ctx.fillStyle = 'rgba(250, 250, 250, 0.88)';
+        ctx.fillStyle = useModernChart ? 'rgba(251, 250, 253, 0.90)' : 'rgba(250, 250, 250, 0.88)';
         ctx.fillRect(padLeft, padTop, plotW, plotH);
 
-        ctx.fillStyle = '#111827';
-        ctx.font = '900 13px monospace';
+        ctx.fillStyle = useModernChart ? '#1e2433' : '#111827';
+        ctx.font = useModernChart ? '800 14px "Plus Jakarta Sans", system-ui, sans-serif' : '900 13px monospace';
         ctx.textAlign = 'center';
         ctx.fillText("NO COMPLETED ORDERS YET", w / 2, padTop + plotH / 2 - 8);
 
-        ctx.fillStyle = '#6b7280';
-        ctx.font = 'bold 11px sans-serif';
+        ctx.fillStyle = useModernChart ? '#70788d' : '#6b7280';
+        ctx.font = useModernChart ? '600 11px "Plus Jakarta Sans", system-ui, sans-serif' : 'bold 11px sans-serif';
         ctx.fillText("Dual-axis metrics will dynamically populate as verified customer orders occur.", w / 2, padTop + plotH / 2 + 12);
     }
 }
@@ -6631,6 +6972,7 @@ function renderTeamMembersTable() {
 }
 
 async function refreshTeamFromAPI() {
+    if (isLocalDevPreviewActive) return;
     try {
         const res = await apiClient.get('/admin/team');
         const rawTeam = res?.data?.team || res?.team || (Array.isArray(res?.data) ? res.data : []);
@@ -6757,6 +7099,7 @@ function renderActiveSessionsTable() {
 }
 
 async function refreshActiveSessionsFromAPI() {
+    if (isLocalDevPreviewActive) return;
     try {
         const res = await apiClient.get('/admin/active-sessions');
         const rawSessions = res?.data?.sessions || res?.sessions || (Array.isArray(res?.data) ? res.data : []);
@@ -6803,6 +7146,7 @@ function renderAuditLogs() {
 }
 
 async function refreshAuditLogsFromAPI() {
+    if (isLocalDevPreviewActive) return;
     try {
         const res = await apiClient.get('/admin/audit-logs');
         const rawLogs = res?.data?.auditLogs || res?.auditLogs || res?.data?.logs || (Array.isArray(res?.data) ? res.data : []);
@@ -6997,12 +7341,12 @@ function setupEventListeners() {
             const mode = btn.getAttribute('data-mode') || 'all';
             document.querySelectorAll('.chart-toggle-btn').forEach(b => {
                 b.classList.remove('is-active');
-                b.style.background = 'transparent';
-                b.style.color = '#000';
+                b.style.background = '';
+                b.style.color = '';
             });
             btn.classList.add('is-active');
-            btn.style.background = '#000';
-            btn.style.color = '#fff';
+            btn.style.background = '';
+            btn.style.color = '';
             renderSalesChart(mode);
         });
     });

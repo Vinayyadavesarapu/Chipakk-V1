@@ -70,7 +70,7 @@ const corsOptions = {
     return callback(new Error(`CORS policy violation: Origin '${origin}' is not permitted.`));
   },
   credentials: true,
-  methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
   allowedHeaders: ['Content-Type', 'Authorization', 'X-Session-ID', 'x-session-id', 'X-Store-ID', 'x-store-id', 'X-Store-Code', 'x-store-code']
 };
 
@@ -181,9 +181,17 @@ app.get(['/js/admin.js', '/js/api.js', '/js/firebase-config.js', '/js/migration.
   res.sendFile(path.join(webDir, 'js', scriptName));
 });
 
-// Admin dedicated stylesheet
+// Admin dedicated stylesheets
 app.get('/css/admin.css', (req, res) => {
   res.sendFile(path.join(webDir, 'css/style.css'));
+});
+
+app.get('/css/admin-clay.css', (req, res) => {
+  res.sendFile(path.join(webDir, 'css/admin-clay.css'));
+});
+
+app.get('/css/marshans-admin-clay.css', (req, res) => {
+  res.sendFile(path.join(webDir, 'css/marshans-admin-clay.css'));
 });
 
 // 2. CHIPAKK Customer Storefront Direct Routes

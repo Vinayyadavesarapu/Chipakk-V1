@@ -6,6 +6,9 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Admin Workspace | CHIPAKK Control Panel</title>
     <link rel="icon" type="image/png" href="assets/images/logo.png">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap">
     <link rel="stylesheet" href="css/admin.css">
     <style>
         :root {
@@ -568,20 +571,22 @@
             }
         }
     </style>
+    <link rel="stylesheet" href="css/admin-clay.css">
+    <link rel="stylesheet" href="css/marshans-admin-clay.css">
 </head>
 
-<body>
+<body class="admin-clay-ui chipakk-clay-theme">
 
     <!-- Login Area (Hidden in LOCAL UI DESIGN MODE) -->
     <div id="login-section" class="container" style="max-width: 450px; margin-top: 100px; display: block;">
         <div class="retro-panel" style="background-color: #fff;">
             <div style="text-align: center; margin-bottom: 20px;">
-                <h1 class="font-pixel" style="font-size: 2.5rem; letter-spacing: -1px; margin-bottom: 5px;">CHIPAKK</h1>
-                <p style="font-weight: bold; text-transform: uppercase; font-size: 0.8rem; letter-spacing: 1px;">Control
+                <h1 id="login-brand-heading" class="font-pixel" style="font-size: 2.5rem; letter-spacing: -1px; margin-bottom: 5px;">CHIPAKK</h1>
+                <p id="login-brand-subtitle" style="font-weight: bold; text-transform: uppercase; font-size: 0.8rem; letter-spacing: 1px;">Control
                     Panel Terminal</p>
             </div>
 
-            <p
+            <p class="admin-auth-notice"
                 style="margin-bottom: 15px; font-size: 0.8rem; background-color: var(--bg-color); padding: 10px; border: 1px dashed var(--text-color);">
                 Authorized personnel access only via Firebase credentials.
             </p>
@@ -600,6 +605,17 @@
             <p id="login-error"
                 style="color: var(--error-color); margin-top: 10px; font-weight: bold; font-size: 0.85rem; text-align: center;">
             </p>
+            <div id="dev-preview-login-box" style="display: none;">
+                <div style="font-size: 0.75rem; font-weight: 800; color: #92400e; margin-bottom: 6px; text-transform: uppercase;">
+                    Development Preview Mode (localhost only)
+                </div>
+                <p style="font-size: 0.76rem; color: #78350f; margin: 0 0 10px 0; line-height: 1.4;">
+                    Unlock the Admin UI locally with sample data when localhost API or Firebase Admin credentials are unavailable. Disabled on production hosts.
+                </p>
+                <button type="button" id="enter-dev-preview-btn" class="retro-btn" style="width: 100%; font-size: 0.8rem;">
+                    OPEN LOCAL UI PREVIEW (DEV ONLY)
+                </button>
+            </div>
         </div>
     </div>
 
@@ -611,8 +627,8 @@
             <div
                 style="display: flex; justify-content: space-between; align-items: flex-start; border-bottom: var(--border-width, 2px) solid var(--text-color, #000); padding-bottom: 12px; margin-bottom: 12px;">
                 <div>
-                    <h2 class="font-pixel" style="font-size: 2.2rem; letter-spacing: -2px; margin: 0;">CHIPAKK OS</h2>
-                    <div style="font-size: 0.72rem; font-weight: bold; opacity: 0.7;">PRINT-ON-DEMAND CONSOLE v3.3</div>
+                    <h2 id="admin-sidebar-brand-title" class="font-pixel" style="font-size: 2.2rem; letter-spacing: -2px; margin: 0;">CHIPAKK OS</h2>
+                    <div id="admin-sidebar-brand-sub" style="font-size: 0.72rem; font-weight: bold; opacity: 0.7;">PRINT-ON-DEMAND CONSOLE v3.3</div>
                 </div>
                 <button id="close-admin-sidebar-btn" class="icon-btn mobile-only-btn"
                     style="display: none; font-size: 1.3rem; font-weight: 900; padding: 2px 8px; border: 2px solid #000; background: #fff; cursor: pointer;"
@@ -683,12 +699,20 @@
                     style="padding: 6px 12px; font-size: 0.8rem; font-weight: 900; display: flex; align-items: center; gap: 6px; cursor: pointer;">
                     <span>☰</span> MENU
                 </button>
-                <div
+                <div id="admin-mobile-brand-title"
                     style="font-family: 'VT323', monospace; font-size: 1.6rem; font-weight: 900; letter-spacing: -1px;">
                     CHIPAKK OS</div>
                 <div style="display: flex; align-items: center; gap: 6px;">
                     <span class="status-badge status-live" style="font-size: 0.65rem; padding: 2px 6px;">LIVE</span>
                 </div>
+            </div>
+
+            <!-- DEVELOPMENT-ONLY LOCAL PREVIEW BANNER (Hidden unless explicitly entered on localhost) -->
+            <div id="dev-preview-banner" style="display: none;">
+                <div>
+                    <strong>DEV UI PREVIEW ACTIVE</strong> — Rendering local sample data on <code>localhost</code> only. Production Firebase Auth &amp; backend verification remain unchanged.
+                </div>
+                <button type="button" id="exit-dev-preview-btn" class="retro-btn" style="padding: 4px 12px; font-size: 0.74rem;">EXIT PREVIEW</button>
             </div>
 
             <!-- ACTIVE STORE SWITCHER -->
@@ -710,9 +734,9 @@
                 <div
                     style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 25px; flex-wrap: wrap; gap: 10px;">
                     <div>
-                        <h2 style="font-weight: 900; text-transform: uppercase; margin: 0;">Print-on-Demand Operations
+                        <h2 id="dash-main-heading" style="font-weight: 900; text-transform: uppercase; margin: 0;">Print-on-Demand Operations
                             Dashboard</h2>
-                        <p style="font-size: 0.85rem; color: #555; font-weight: bold; margin: 4px 0 0 0;">Real-time
+                        <p id="dash-main-subheading" style="font-size: 0.85rem; color: #555; font-weight: bold; margin: 4px 0 0 0;">Real-time
                             metrics for sticker manufacturing queue, orders, revenue & active drops</p>
                     </div>
                     <div style="display: flex; gap: 10px; align-items: center;">
@@ -789,7 +813,7 @@
                                     style="font-weight: 900; text-transform: uppercase; margin: 0; font-size: 1.1rem; letter-spacing: -0.02em;">
                                     Sales & Order Volume Growth</h3>
                             </div>
-                            <p style="font-size: 0.8rem; color: #666; margin: 4px 0 0 0;">Monthly verified revenue vs
+                            <p id="dash-chart-subheading" style="font-size: 0.8rem; color: #666; margin: 4px 0 0 0;">Monthly verified revenue vs
                                 sticker order production volume</p>
                         </div>
                         <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
@@ -853,6 +877,7 @@
                                         <th>Order ID</th>
                                         <th>Customer</th>
                                         <th>Total</th>
+                                        <th>Payment</th>
                                         <th>Status</th>
                                     </tr>
                                 </thead>
@@ -868,7 +893,7 @@
                             <table class="admin-table" style="font-size: 0.8rem;">
                                 <thead>
                                     <tr>
-                                        <th>Admin ID</th>
+                                        <th>Item</th>
                                         <th>Product Name</th>
                                         <th>Price</th>
                                         <th>Rating & Tier</th>
@@ -3252,7 +3277,7 @@
     <!-- Toast Notification -->
     <div class="retro-toast" id="admin-toast">
         <div class="toast-header">
-            <span>CHIPAKK.SYS</span>
+            <span id="toast-brand-title">CHIPAKK.SYS</span>
             <button class="icon-btn" id="close-toast-btn" style="font-size: 0.9rem;"
                 onclick="document.getElementById('admin-toast').classList.remove('show')">×</button>
         </div>

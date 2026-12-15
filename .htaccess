@@ -17,6 +17,8 @@ RewriteRule ^uploads/ - [L]
 # Admin stylesheet
 # /css/admin.css -> /web/css/style.css
 RewriteRule ^css/admin\.css$ web/css/style.css [L]
+RewriteRule ^css/admin-clay\.css$ web/css/admin-clay.css [L]
+RewriteRule ^css/marshans-admin-clay\.css$ web/css/marshans-admin-clay.css [L]
 
 # Admin scripts
 # /js/admin.js -> /web/js/admin.js

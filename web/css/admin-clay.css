@@ -1,0 +1,1335 @@
+/* ==========================================================================
+   CHIPAKK & THE MARSHANS — Unified Claymorphism + Glossy Admin UI System
+   Scoped exclusively to the Admin Panel via `body.admin-clay-ui`.
+   Never applied to customer storefronts (`web/css/style.css` untouched).
+   Store 1 (CHIPAKK): `body.chipakk-clay-theme`
+   Store 2 (THE MARSHANS): `body.marshans-clay-theme` (tokens in marshans-admin-clay.css)
+   ========================================================================== */
+
+body.admin-clay-ui,
+body.admin-clay-ui.chipakk-clay-theme {
+  /* Tier 1–3 Design Tokens — CHIPAKK Store 1 Default Identity */
+  --clay-bg-base: #f8f5f1;
+  --clay-bg-mesh:
+    radial-gradient(960px circle at 8% -6%, rgba(255, 222, 231, 0.62), transparent 58%),
+    radial-gradient(840px circle at 96% 8%, rgba(255, 237, 213, 0.60), transparent 54%),
+    radial-gradient(760px circle at 72% 96%, rgba(224, 242, 254, 0.45), transparent 56%);
+
+  --clay-surface: #fffdfc;
+  --clay-surface-soft: #faf7f6;
+  --clay-surface-well: #f5eff0;
+  --clay-surface-tint-1: linear-gradient(145deg, #ffffff 0%, #fff1f4 100%);
+  --clay-surface-tint-2: linear-gradient(145deg, #ffffff 0%, #fff4ec 100%);
+  --clay-surface-tint-3: linear-gradient(145deg, #ffffff 0%, #ecfbf3 100%);
+  --clay-surface-tint-4: linear-gradient(145deg, #ffffff 0%, #eef4ff 100%);
+
+  --clay-text: #1b1f2e;
+  --clay-text-secondary: #495167;
+  --clay-text-muted: #6c7388;
+
+  --clay-accent: #e11d48;
+  --clay-accent-deep: #be123c;
+  --clay-accent-soft: #ffe4ea;
+  --clay-accent-border: rgba(225, 29, 72, 0.22);
+  --clay-accent-ring: rgba(225, 29, 72, 0.20);
+  --clay-brand-gradient: linear-gradient(135deg, #f43f5e 0%, #e11d48 52%, #be123c 100%);
+  --clay-heading-gradient: linear-gradient(125deg, #1b1f2e 20%, #e11d48 100%);
+
+  --clay-blue: #3b6fd8;
+  --clay-blue-soft: #ebf2ff;
+  --clay-peach: #e58254;
+  --clay-peach-soft: #fff2ea;
+  --clay-mint: #0e9f6e;
+  --clay-mint-soft: #e4f8ee;
+  --clay-amber: #c27803;
+  --clay-amber-soft: #fef4de;
+  --clay-rose: #d9385a;
+  --clay-rose-soft: #feecef;
+
+  --clay-border-light: rgba(255, 255, 255, 0.92);
+  --clay-border-subtle: rgba(114, 118, 148, 0.14);
+  --clay-sidebar-bg: linear-gradient(170deg, rgba(255, 255, 255, 0.96) 0%, rgba(252, 245, 246, 0.95) 100%);
+  --clay-header-bg: linear-gradient(180deg, #faf5f6 0%, #f3eaec 100%);
+  --clay-row-hover: #fff5f7;
+  --clay-scrollbar: rgba(225, 29, 72, 0.26);
+  --clay-scrollbar-hover: rgba(225, 29, 72, 0.44);
+
+  --clay-radius-sm: 12px;
+  --clay-radius-md: 18px;
+  --clay-radius-lg: 24px;
+  --clay-radius-pill: 999px;
+
+  --clay-shadow-card:
+    0 14px 30px -12px rgba(34, 42, 68, 0.10),
+    0 4px 10px -3px rgba(34, 42, 68, 0.05),
+    inset 0 2px 3px rgba(255, 255, 255, 0.95),
+    inset 0 -3px 8px rgba(120, 118, 150, 0.07);
+
+  --clay-shadow-card-hover:
+    0 18px 36px -12px rgba(48, 52, 92, 0.14),
+    0 6px 14px -3px rgba(34, 42, 68, 0.06),
+    inset 0 2px 4px rgba(255, 255, 255, 0.98),
+    inset 0 -3px 8px rgba(120, 118, 150, 0.09);
+
+  --clay-shadow-btn:
+    0 6px 14px -4px rgba(34, 42, 68, 0.12),
+    0 2px 4px rgba(34, 42, 68, 0.05),
+    inset 0 1.5px 2px rgba(255, 255, 255, 0.92),
+    inset 0 -2px 4px rgba(104, 114, 158, 0.10);
+
+  --clay-shadow-primary:
+    0 10px 22px -6px rgba(225, 29, 72, 0.36),
+    0 3px 6px rgba(190, 18, 60, 0.18),
+    inset 0 1.5px 2px rgba(255, 255, 255, 0.36),
+    inset 0 -3px 6px rgba(136, 19, 55, 0.24);
+
+  --clay-shadow-well:
+    inset 0 2px 5px rgba(38, 46, 74, 0.07),
+    inset 0 -1px 2px rgba(255, 255, 255, 0.85);
+
+  --clay-font-sans: 'Plus Jakarta Sans', 'Inter', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+
+  background-color: var(--clay-bg-base) !important;
+  background-image: var(--clay-bg-mesh) !important;
+  background-attachment: fixed;
+  color: var(--clay-text) !important;
+  font-family: var(--clay-font-sans) !important;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+body.admin-clay-ui *,
+body.admin-clay-ui *::before,
+body.admin-clay-ui *::after {
+  box-sizing: border-box;
+}
+
+body.admin-clay-ui h1,
+body.admin-clay-ui h2,
+body.admin-clay-ui h3,
+body.admin-clay-ui h4,
+body.admin-clay-ui .font-pixel {
+  font-family: var(--clay-font-sans) !important;
+  color: var(--clay-text);
+  letter-spacing: -0.02em !important;
+}
+
+body.admin-clay-ui .tab-content > div:first-child h2,
+body.admin-clay-ui .tab-content > h2 {
+  font-size: clamp(1.3rem, 1.05rem + 0.8vw, 1.72rem) !important;
+  font-weight: 800 !important;
+  text-transform: none !important;
+  color: var(--clay-text) !important;
+  letter-spacing: -0.025em !important;
+}
+
+body.admin-clay-ui .tab-content > div:first-child p,
+body.admin-clay-ui .tab-content > p {
+  color: var(--clay-text-muted) !important;
+  font-weight: 500 !important;
+  font-size: 0.9rem !important;
+}
+
+body.admin-clay-ui .form-hint,
+body.admin-clay-ui small {
+  color: var(--clay-text-muted);
+}
+
+/* Custom Sleek Scrollbar */
+body.admin-clay-ui ::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+body.admin-clay-ui ::-webkit-scrollbar-track {
+  background: rgba(114, 124, 170, 0.08);
+  border-radius: 999px;
+}
+
+body.admin-clay-ui ::-webkit-scrollbar-thumb {
+  background: var(--clay-scrollbar);
+  border-radius: 999px;
+}
+
+body.admin-clay-ui ::-webkit-scrollbar-thumb:hover {
+  background: var(--clay-scrollbar-hover);
+}
+
+/* --------------------------------------------------------------------------
+   Login Terminal & Local Dev Preview Card
+   -------------------------------------------------------------------------- */
+body.admin-clay-ui #login-section {
+  max-width: 470px !important;
+  margin: clamp(32px, 7dvh, 88px) auto 40px auto !important;
+  padding: 0 16px;
+}
+
+body.admin-clay-ui #login-section .retro-panel {
+  border-radius: 28px !important;
+  padding: 34px 30px !important;
+  background: linear-gradient(160deg, #ffffff 0%, var(--clay-surface-soft) 100%) !important;
+}
+
+body.admin-clay-ui #login-brand-heading {
+  font-size: 2.05rem !important;
+  font-weight: 800 !important;
+  background: var(--clay-heading-gradient);
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+}
+
+body.admin-clay-ui #login-section p[style*="dashed"],
+body.admin-clay-ui .admin-auth-notice {
+  border: 1px solid var(--clay-accent-border) !important;
+  background: var(--clay-accent-soft) !important;
+  color: var(--clay-accent-deep) !important;
+  border-radius: var(--clay-radius-sm) !important;
+  padding: 11px 14px !important;
+  font-weight: 600 !important;
+}
+
+body.admin-clay-ui #dev-preview-login-box {
+  margin-top: 18px;
+  padding: 14px;
+  border-radius: 16px;
+  background: linear-gradient(145deg, #fffdf6 0%, #fef4de 100%);
+  border: 1px solid rgba(194, 120, 3, 0.25);
+  box-shadow: var(--clay-shadow-btn);
+}
+
+body.admin-clay-ui #dev-preview-banner {
+  background: linear-gradient(135deg, #fffbeb 0%, #fef3c7 100%);
+  border: 1px solid rgba(217, 119, 6, 0.28);
+  border-left: 4px solid #d97706;
+  border-radius: 16px;
+  padding: 11px 16px;
+  margin-bottom: 18px;
+  box-shadow: var(--clay-shadow-btn);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: 0.82rem;
+  color: #78350f;
+}
+
+/* --------------------------------------------------------------------------
+   Admin Shell: Floating Clay Sidebar & Viewport
+   -------------------------------------------------------------------------- */
+body.admin-clay-ui .admin-sidebar {
+  top: 16px;
+  left: 16px;
+  width: 264px;
+  height: calc(100dvh - 32px);
+  padding: 20px 16px !important;
+  background: var(--clay-sidebar-bg) !important;
+  border: 1px solid var(--clay-border-light) !important;
+  border-radius: var(--clay-radius-lg) !important;
+  box-shadow: var(--clay-shadow-card) !important;
+}
+
+body.admin-clay-ui .admin-sidebar > div:first-child {
+  border-bottom: 1px solid var(--clay-border-subtle) !important;
+  padding-bottom: 14px !important;
+  margin-bottom: 14px !important;
+}
+
+body.admin-clay-ui .admin-sidebar > div:first-child h2 {
+  font-size: 1.35rem !important;
+  font-weight: 800 !important;
+  background: var(--clay-heading-gradient);
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+}
+
+body.admin-clay-ui #admin-sidebar-brand-sub {
+  font-size: 0.7rem !important;
+  font-weight: 700 !important;
+  letter-spacing: 0.055em;
+  color: var(--clay-accent) !important;
+  opacity: 0.92 !important;
+  margin-top: 2px;
+}
+
+body.admin-clay-ui .admin-sidebar > div:last-child {
+  border-top: 1px solid var(--clay-border-subtle) !important;
+  padding-top: 14px !important;
+}
+
+body.admin-clay-ui .nav-category-header {
+  font-size: 0.68rem !important;
+  font-weight: 800 !important;
+  letter-spacing: 0.09em !important;
+  color: var(--clay-text-muted) !important;
+  margin: 18px 0 6px 10px !important;
+}
+
+body.admin-clay-ui .admin-nav-item {
+  border-radius: 14px !important;
+  padding: 9px 12px !important;
+  margin-bottom: 4px !important;
+  font-size: 0.84rem !important;
+  font-weight: 600 !important;
+  color: var(--clay-text-secondary) !important;
+  border: 1px solid transparent !important;
+  transition: transform 0.16s ease, background-color 0.16s ease, box-shadow 0.16s ease, color 0.16s ease;
+}
+
+body.admin-clay-ui .admin-nav-item:hover {
+  background: rgba(255, 255, 255, 0.92) !important;
+  color: var(--clay-accent-deep) !important;
+  border-color: var(--clay-accent-border) !important;
+  box-shadow: var(--clay-shadow-btn) !important;
+  transform: translateY(-1px);
+}
+
+body.admin-clay-ui .admin-nav-item.active {
+  background: var(--clay-brand-gradient) !important;
+  color: #ffffff !important;
+  font-weight: 700 !important;
+  border-color: rgba(255, 255, 255, 0.25) !important;
+  box-shadow: var(--clay-shadow-primary) !important;
+}
+
+body.admin-clay-ui #cf-order-nav-badge {
+  background: linear-gradient(135deg, #fb7185, #e11d48) !important;
+  border: 1px solid rgba(255, 255, 255, 0.45) !important;
+  box-shadow: 0 3px 8px rgba(225, 29, 72, 0.32);
+  padding: 2px 7px !important;
+}
+
+body.admin-clay-ui .admin-main {
+  flex: 1 1 auto;
+  margin-left: 292px !important;
+  width: calc(100% - 292px) !important;
+  max-width: calc(100% - 292px) !important;
+  min-width: 0;
+  padding: 24px 32px 48px 32px !important;
+}
+
+/* --------------------------------------------------------------------------
+   Mobile Topbar & Store Switcher Dock
+   -------------------------------------------------------------------------- */
+body.admin-clay-ui .admin-mobile-topbar {
+  background: var(--clay-sidebar-bg) !important;
+  border: 1px solid var(--clay-border-light) !important;
+  border-radius: var(--clay-radius-md) !important;
+  box-shadow: var(--clay-shadow-card) !important;
+  margin: 0 0 18px 0 !important;
+  padding: 10px 14px !important;
+}
+
+body.admin-clay-ui #admin-mobile-brand-title {
+  font-family: var(--clay-font-sans) !important;
+  font-size: 1.12rem !important;
+  font-weight: 800 !important;
+  letter-spacing: -0.02em !important;
+  color: var(--clay-text) !important;
+}
+
+body.admin-clay-ui #admin-store-switcher-bar {
+  background: linear-gradient(155deg, rgba(255, 255, 255, 0.96) 0%, var(--clay-surface-soft) 100%) !important;
+  border: 1px solid var(--clay-border-light) !important;
+  border-radius: 20px !important;
+  padding: 14px 20px !important;
+  margin-bottom: 24px !important;
+  box-shadow: var(--clay-shadow-card) !important;
+  gap: 10px !important;
+}
+
+body.admin-clay-ui #admin-store-switcher-bar > span:first-child {
+  font-size: 0.76rem !important;
+  font-weight: 800 !important;
+  letter-spacing: 0.08em !important;
+  color: var(--clay-text-muted) !important;
+  margin-right: 4px;
+}
+
+body.admin-clay-ui #switch-store-chipakk,
+body.admin-clay-ui #switch-store-marshans {
+  border-radius: var(--clay-radius-pill) !important;
+  padding: 8px 18px !important;
+  font-weight: 700 !important;
+  font-size: 0.82rem !important;
+  background: linear-gradient(180deg, #ffffff 0%, var(--clay-surface-well) 100%) !important;
+  color: var(--clay-text-secondary) !important;
+  border: 1px solid var(--clay-border-subtle) !important;
+  box-shadow: var(--clay-shadow-btn) !important;
+}
+
+body.admin-clay-ui.chipakk-clay-theme #switch-store-chipakk,
+body.admin-clay-ui.marshans-clay-theme #switch-store-marshans {
+  background: var(--clay-brand-gradient) !important;
+  color: #ffffff !important;
+  font-weight: 800 !important;
+  border: 1px solid rgba(255, 255, 255, 0.35) !important;
+  box-shadow: var(--clay-shadow-primary) !important;
+}
+
+body.admin-clay-ui #admin-store-switcher-bar > small {
+  color: var(--clay-text-muted) !important;
+  font-weight: 500 !important;
+  font-size: 0.78rem !important;
+  margin-top: 4px !important;
+}
+
+/* --------------------------------------------------------------------------
+   Clay Panels, Callouts, Toolbars & Form Surfaces
+   -------------------------------------------------------------------------- */
+body.admin-clay-ui .retro-panel,
+body.admin-clay-ui .modal-body-scroll {
+  background: linear-gradient(165deg, rgba(255, 255, 255, 0.98) 0%, var(--clay-surface-soft) 100%) !important;
+  border: 1px solid var(--clay-border-light) !important;
+  outline: 1px solid rgba(114, 124, 170, 0.08);
+  border-radius: var(--clay-radius-lg) !important;
+  box-shadow: var(--clay-shadow-card) !important;
+  padding: 22px 24px !important;
+  color: var(--clay-text) !important;
+}
+
+body.admin-clay-ui .retro-panel h3,
+body.admin-clay-ui .retro-panel h4 {
+  font-family: var(--clay-font-sans) !important;
+  font-weight: 800 !important;
+  color: var(--clay-text) !important;
+  letter-spacing: -0.015em !important;
+}
+
+body.admin-clay-ui #product-form-container,
+body.admin-clay-ui #category-form-container,
+body.admin-clay-ui #material-form-container,
+body.admin-clay-ui #event-form-container,
+body.admin-clay-ui #coupon-form-container,
+body.admin-clay-ui #shipping-form-container,
+body.admin-clay-ui #team-form-container,
+body.admin-clay-ui #production-job-modal,
+body.admin-clay-ui #custom-request-modal,
+body.admin-clay-ui #tab-shipping .retro-panel,
+body.admin-clay-ui #tab-shipping .admin-table-container,
+body.admin-clay-ui #tab-coupons .admin-table-container,
+body.admin-clay-ui #tab-categories .admin-table-container {
+  max-width: 100% !important;
+}
+
+body.admin-clay-ui .admin-grid-2col,
+body.admin-clay-ui .admin-grid-4col {
+  gap: 20px;
+}
+
+body.admin-clay-ui .admin-grid-2col > *,
+body.admin-clay-ui .admin-grid-4col > * {
+  min-width: 0;
+}
+
+body.admin-clay-ui hr {
+  border: none !important;
+  border-top: 1px solid var(--clay-border-subtle) !important;
+  height: 0;
+  margin: 16px 0;
+}
+
+body.admin-clay-ui .help-callout {
+  background: linear-gradient(135deg, #fff9ee 0%, #fff2df 100%) !important;
+  border: 1px solid rgba(255, 255, 255, 0.9) !important;
+  border-left: 4px solid var(--clay-peach) !important;
+  border-radius: 16px !important;
+  box-shadow: var(--clay-shadow-btn) !important;
+  color: #6b4214 !important;
+  padding: 13px 16px !important;
+}
+
+body.admin-clay-ui #marshans-cf-callout {
+  background: linear-gradient(135deg, var(--clay-accent-soft) 0%, #eef2ff 100%) !important;
+  border: 1px solid rgba(255, 255, 255, 0.92) !important;
+  border-left: 4px solid var(--clay-accent) !important;
+  border-radius: 18px !important;
+  box-shadow: var(--clay-shadow-card) !important;
+  padding: 16px 20px !important;
+}
+
+body.admin-clay-ui #marshans-cf-callout strong {
+  color: var(--clay-accent-deep) !important;
+}
+
+body.admin-clay-ui #chipakk-mat-alert-banner {
+  background: linear-gradient(135deg, #fff1f2 0%, #ffe4e8 100%) !important;
+  border: 1px solid rgba(225, 29, 72, 0.22) !important;
+  border-left: 4px solid #e11d48 !important;
+  border-radius: 18px !important;
+  box-shadow: var(--clay-shadow-card) !important;
+}
+
+body.admin-clay-ui #chipakk-mov-current-info,
+body.admin-clay-ui #supplier-readiness,
+body.admin-clay-ui #quote-modal-info {
+  background: var(--clay-surface-well) !important;
+  border: 1px solid var(--clay-border-subtle) !important;
+  border-radius: 14px !important;
+  box-shadow: var(--clay-shadow-well);
+}
+
+/* Toolbars across tabs regardless of serialized rgb(0, 0, 0) inline styles */
+body.admin-clay-ui .tab-content > div:has(> input.retro-input),
+body.admin-clay-ui div[style*="border: 2px solid var(--text-color"],
+body.admin-clay-ui div[style*="border: 2px solid #000"],
+body.admin-clay-ui div[style*="border: 2px solid rgb(0, 0, 0)"] {
+  background: linear-gradient(160deg, #ffffff 0%, var(--clay-surface-soft) 100%) !important;
+  border: 1px solid var(--clay-border-light) !important;
+  outline: 1px solid rgba(114, 124, 170, 0.08);
+  border-radius: var(--clay-radius-md) !important;
+  box-shadow: var(--clay-shadow-card) !important;
+  padding: 14px 16px !important;
+}
+
+body.admin-clay-ui #product-form-container .store-module-marshans,
+body.admin-clay-ui #product-form-container .store-module-chipakk,
+body.admin-clay-ui #cat-glow-settings-container {
+  background: var(--clay-surface-tint-1) !important;
+  border: 1px solid var(--clay-accent-border) !important;
+  border-radius: var(--clay-radius-md) !important;
+  box-shadow: var(--clay-shadow-btn) !important;
+  padding: 16px !important;
+}
+
+body.admin-clay-ui #set-free-shipping-note {
+  background: linear-gradient(135deg, #fff1f2 0%, #ffe4e8 100%) !important;
+  border: 1px solid rgba(217, 56, 90, 0.24) !important;
+  border-radius: 14px !important;
+  color: #9f1239 !important;
+  padding: 12px 14px !important;
+}
+
+body.admin-clay-ui #calc-result {
+  background: var(--clay-surface-soft) !important;
+  border: 1px solid var(--clay-border-subtle) !important;
+  border-radius: var(--clay-radius-sm) !important;
+  box-shadow: var(--clay-shadow-well) !important;
+  padding: 9px 14px !important;
+}
+
+/* Events Checklist & Tag Chips (CHIPAKK Events Engine) */
+body.admin-clay-ui .product-select-grid {
+  border: 1px solid var(--clay-border-subtle) !important;
+  border-radius: 16px !important;
+  background: var(--clay-surface-well) !important;
+  box-shadow: var(--clay-shadow-well);
+  padding: 10px !important;
+}
+
+body.admin-clay-ui .product-select-item {
+  border: 1px solid var(--clay-border-subtle) !important;
+  border-radius: 12px !important;
+  background: #ffffff !important;
+  box-shadow: var(--clay-shadow-btn);
+}
+
+body.admin-clay-ui .chip-item {
+  background: var(--clay-brand-gradient) !important;
+  color: #ffffff !important;
+  border-radius: 999px !important;
+  padding: 4px 11px !important;
+}
+
+/* Audit Log Console (Sleek dark slate card with legible green telemetry) */
+body.admin-clay-ui .audit-log-console {
+  background: linear-gradient(160deg, #131826 0%, #1c2438 100%) !important;
+  color: #34d399 !important;
+  border: 1px solid rgba(52, 211, 153, 0.25) !important;
+  border-radius: 20px !important;
+  box-shadow: var(--clay-shadow-card) !important;
+  padding: 18px 20px !important;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+/* --------------------------------------------------------------------------
+   Dashboard KPI Stat Cards (Both `.admin-stats-grid` and `.admin-stat-grid`)
+   -------------------------------------------------------------------------- */
+body.admin-clay-ui .admin-stats-grid,
+body.admin-clay-ui .admin-stat-grid {
+  display: grid;
+  gap: 16px !important;
+  margin-bottom: 26px !important;
+}
+
+body.admin-clay-ui .admin-stat-card {
+  position: relative;
+  overflow: hidden;
+  border-radius: 22px !important;
+  padding: 18px 20px !important;
+  border: 1px solid var(--clay-border-light) !important;
+  background: linear-gradient(155deg, #ffffff 0%, var(--clay-surface-soft) 100%) !important;
+  box-shadow: var(--clay-shadow-card) !important;
+  transition: transform 0.2s ease, box-shadow 0.2s ease !important;
+}
+
+body.admin-clay-ui .admin-stat-card::before {
+  content: '';
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: 44%;
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.72) 0%, rgba(255, 255, 255, 0) 100%);
+  pointer-events: none;
+}
+
+body.admin-clay-ui .admin-stat-card:hover {
+  transform: translateY(-3px) !important;
+  box-shadow: var(--clay-shadow-card-hover) !important;
+}
+
+body.admin-clay-ui .admin-stat-card:nth-child(4n + 1) {
+  background: var(--clay-surface-tint-1) !important;
+}
+body.admin-clay-ui .admin-stat-card:nth-child(4n + 2) {
+  background: var(--clay-surface-tint-2) !important;
+}
+body.admin-clay-ui .admin-stat-card:nth-child(4n + 3) {
+  background: var(--clay-surface-tint-3) !important;
+}
+body.admin-clay-ui .admin-stat-card:nth-child(4n + 4) {
+  background: var(--clay-surface-tint-4) !important;
+}
+
+body.admin-clay-ui .admin-stat-label {
+  font-size: 0.73rem !important;
+  font-weight: 800 !important;
+  letter-spacing: 0.06em !important;
+  color: var(--clay-text-muted) !important;
+}
+
+body.admin-clay-ui .admin-stat-val {
+  font-size: 2rem !important;
+  font-weight: 800 !important;
+  letter-spacing: -0.03em;
+  line-height: 1.15;
+  margin: 4px 0 !important;
+}
+
+body.admin-clay-ui .admin-stat-sub {
+  font-size: 0.74rem !important;
+  font-weight: 600 !important;
+  color: var(--clay-text-muted) !important;
+}
+
+/* --------------------------------------------------------------------------
+   Dashboard Analytics Chart & Bottom 2-Column Widgets
+   -------------------------------------------------------------------------- */
+body.admin-clay-ui .chart-toggle-group {
+  border: 1px solid var(--clay-border-subtle) !important;
+  border-radius: var(--clay-radius-pill) !important;
+  background: var(--clay-surface-well) !important;
+  box-shadow: var(--clay-shadow-well) !important;
+  padding: 4px !important;
+  gap: 4px;
+}
+
+body.admin-clay-ui .chart-toggle-btn {
+  border-radius: var(--clay-radius-pill) !important;
+  padding: 6px 14px !important;
+  font-family: var(--clay-font-sans) !important;
+  font-size: 0.74rem !important;
+  font-weight: 700 !important;
+  background: transparent !important;
+  color: var(--clay-text-secondary) !important;
+  transition: background-color 0.16s ease, color 0.16s ease, box-shadow 0.16s ease;
+}
+
+body.admin-clay-ui .chart-toggle-btn.is-active {
+  background: var(--clay-brand-gradient) !important;
+  color: #ffffff !important;
+  box-shadow: var(--clay-shadow-primary) !important;
+}
+
+body.admin-clay-ui #chart-summary-bar {
+  background: linear-gradient(160deg, #ffffff 0%, var(--clay-surface-well) 100%) !important;
+  border: 1px solid rgba(255, 255, 255, 0.9) !important;
+  border-radius: var(--clay-radius-md) !important;
+  box-shadow: var(--clay-shadow-well) !important;
+  padding: 16px 18px !important;
+}
+
+body.admin-clay-ui #sales-comparison-canvas {
+  border-radius: 14px;
+}
+
+body.admin-clay-ui #tab-dashboard .retro-panel div[style*="height: 280px"] {
+  background: #fbfafd !important;
+  border: 1px solid var(--clay-border-subtle) !important;
+  border-radius: var(--clay-radius-md) !important;
+  box-shadow: var(--clay-shadow-well) !important;
+}
+
+/* Dashboard 2-column widgets: ensure 5-col Popular Catalog Drops fits cleanly without scrolling on desktop */
+body.admin-clay-ui #tab-dashboard .admin-grid-2col {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 460px), 1fr)) !important;
+}
+
+/* --------------------------------------------------------------------------
+   Tables & Sticky Rounded Headers
+   -------------------------------------------------------------------------- */
+body.admin-clay-ui .admin-table-container {
+  background: #ffffff !important;
+  border: 1px solid var(--clay-border-light) !important;
+  outline: 1px solid rgba(114, 124, 170, 0.08);
+  border-radius: 20px !important;
+  box-shadow: var(--clay-shadow-card) !important;
+  overflow-x: auto !important;
+  margin-bottom: 22px !important;
+}
+
+body.admin-clay-ui .admin-table {
+  width: 100%;
+  border-collapse: separate !important;
+  border-spacing: 0 !important;
+  background: transparent !important;
+}
+
+body.admin-clay-ui .admin-table th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--clay-header-bg) !important;
+  color: var(--clay-text-secondary) !important;
+  font-family: var(--clay-font-sans) !important;
+  font-size: 0.7rem !important;
+  font-weight: 800 !important;
+  letter-spacing: 0.045em !important;
+  text-transform: uppercase !important;
+  padding: 11px 10px !important;
+  border: none !important;
+  border-bottom: 1px solid var(--clay-border-subtle) !important;
+  white-space: nowrap;
+}
+
+body.admin-clay-ui .admin-table td {
+  padding: 10px 10px !important;
+  border: none !important;
+  border-bottom: 1px solid rgba(34, 42, 68, 0.06) !important;
+  color: var(--clay-text) !important;
+  font-size: 0.81rem !important;
+  vertical-align: middle;
+}
+
+body.admin-clay-ui #tab-dashboard .admin-grid-2col .admin-table th {
+  font-size: 0.62rem !important;
+  padding: 8px 6px !important;
+  letter-spacing: 0.03em !important;
+}
+
+body.admin-clay-ui #tab-dashboard .admin-grid-2col .admin-table td {
+  font-size: 0.75rem !important;
+  padding: 8px 6px !important;
+}
+
+body.admin-clay-ui #tab-dashboard .admin-grid-2col .status-badge,
+body.admin-clay-ui #tab-dashboard .admin-grid-2col code {
+  font-size: 0.62rem !important;
+  padding: 2px 6px !important;
+}
+
+body.admin-clay-ui #order-detail-modal > .modal-body-scroll {
+  max-width: 960px !important;
+}
+
+body.admin-clay-ui .modal-overlay .admin-table th,
+body.admin-clay-ui .modal-overlay .admin-table td {
+  padding: 8px 7px !important;
+  font-size: 0.75rem !important;
+}
+
+body.admin-clay-ui .admin-table tbody tr {
+  transition: background-color 0.14s ease;
+}
+
+body.admin-clay-ui .admin-table tbody tr:hover {
+  background-color: var(--clay-row-hover) !important;
+}
+
+body.admin-clay-ui .admin-table tbody tr:last-child td {
+  border-bottom: none !important;
+}
+
+body.admin-clay-ui .admin-table img {
+  border: 1px solid rgba(104, 92, 228, 0.16) !important;
+  border-radius: 10px !important;
+  box-shadow: 0 3px 8px rgba(34, 42, 68, 0.08);
+}
+
+body.admin-clay-ui .admin-table code,
+body.admin-clay-ui .admin-table strong[style*="#fef08a"] {
+  background: var(--clay-accent-soft) !important;
+  color: var(--clay-accent-deep) !important;
+  border: 1px solid var(--clay-accent-border) !important;
+  border-radius: 8px !important;
+  padding: 3px 8px !important;
+  font-weight: 700 !important;
+  white-space: nowrap;
+  display: inline-block;
+}
+
+/* --------------------------------------------------------------------------
+   Tactile Clay + Glossy Buttons & Filter Tabs
+   -------------------------------------------------------------------------- */
+body.admin-clay-ui .retro-btn,
+body.admin-clay-ui .icon-btn {
+  font-family: var(--clay-font-sans) !important;
+  border-radius: 13px !important;
+  border: 1px solid var(--clay-border-subtle) !important;
+  background: linear-gradient(180deg, #ffffff 0%, var(--clay-surface-well) 100%) !important;
+  color: var(--clay-text) !important;
+  font-weight: 700 !important;
+  min-height: 36px;
+  padding: 8px 15px !important;
+  box-shadow: var(--clay-shadow-btn) !important;
+  transition: transform 0.14s ease, box-shadow 0.14s ease, filter 0.14s ease !important;
+  cursor: pointer;
+}
+
+body.admin-clay-ui .retro-btn[style*="font-size:0.7"],
+body.admin-clay-ui .retro-btn[style*="font-size: 0.7"],
+body.admin-clay-ui .retro-btn[style*="padding:2px"],
+body.admin-clay-ui .retro-btn[style*="padding: 2px"] {
+  min-height: 30px;
+  padding: 5px 11px !important;
+  border-radius: 10px !important;
+  font-size: 0.74rem !important;
+}
+
+body.admin-clay-ui .retro-btn:hover,
+body.admin-clay-ui .icon-btn:hover {
+  transform: translateY(-1px) !important;
+  filter: brightness(1.02);
+}
+
+body.admin-clay-ui .retro-btn:active {
+  transform: translateY(1px) !important;
+}
+
+body.admin-clay-ui .retro-btn:focus-visible,
+body.admin-clay-ui .icon-btn:focus-visible,
+body.admin-clay-ui .admin-nav-item:focus-visible {
+  outline: 3px solid var(--clay-accent-ring) !important;
+  outline-offset: 2px;
+}
+
+body.admin-clay-ui .retro-btn-primary,
+body.admin-clay-ui #btn-goto-custom-forge,
+body.admin-clay-ui #ord-view-cust-btn {
+  background: var(--clay-brand-gradient) !important;
+  color: #ffffff !important;
+  border: 1px solid rgba(255, 255, 255, 0.3) !important;
+  box-shadow: var(--clay-shadow-primary) !important;
+}
+
+body.admin-clay-ui #ord-view-cust-btn {
+  border-radius: 999px !important;
+  padding: 4px 12px !important;
+  min-height: 28px;
+}
+
+body.admin-clay-ui #btn-chipakk-record-movement {
+  background: linear-gradient(135deg, #fbbf24 0%, #f59e0b 100%) !important;
+  color: #451a03 !important;
+  border: 1px solid rgba(255, 255, 255, 0.45) !important;
+}
+
+body.admin-clay-ui #cf-save-pricing-btn,
+body.admin-clay-ui #save-shipping-settings-btn,
+body.admin-clay-ui .reactivate-prod-btn,
+body.admin-clay-ui .advance-job-btn {
+  background: linear-gradient(135deg, #10b981 0%, #059669 100%) !important;
+  color: #ffffff !important;
+  border: 1px solid rgba(255, 255, 255, 0.3) !important;
+  box-shadow:
+    0 8px 18px -5px rgba(5, 150, 105, 0.38),
+    inset 0 1.5px 2px rgba(255, 255, 255, 0.32) !important;
+}
+
+body.admin-clay-ui .del-prod-btn,
+body.admin-clay-ui .del-cat-btn,
+body.admin-clay-ui .del-evt-btn,
+body.admin-clay-ui .del-cpn-btn,
+body.admin-clay-ui .del-ship-btn,
+body.admin-clay-ui .del-mat-btn,
+body.admin-clay-ui .del-finish-btn,
+body.admin-clay-ui .retro-btn[style*="ef4444"] {
+  background: linear-gradient(135deg, #fb617d 0%, #e11d48 100%) !important;
+  color: #ffffff !important;
+  border: 1px solid rgba(255, 255, 255, 0.28) !important;
+  box-shadow:
+    0 6px 14px -4px rgba(225, 29, 72, 0.35),
+    inset 0 1.5px 2px rgba(255, 255, 255, 0.28) !important;
+}
+
+body.admin-clay-ui .adv-item-btn,
+body.admin-clay-ui .adv-prod-stage-btn,
+body.admin-clay-ui .quick-adjust-btn,
+body.admin-clay-ui #track-shipment-external-btn {
+  background: linear-gradient(135deg, #4b83f2 0%, #2563eb 100%) !important;
+  color: #ffffff !important;
+  border: 1px solid rgba(255, 255, 255, 0.28) !important;
+}
+
+body.admin-clay-ui .order-filter-tabs {
+  display: flex;
+  flex-wrap: wrap !important;
+  gap: 8px !important;
+  padding-bottom: 14px !important;
+  margin-bottom: 18px !important;
+  border-bottom: 1px solid var(--clay-border-subtle) !important;
+}
+
+body.admin-clay-ui #analytics-date-filter {
+  width: auto !important;
+  min-width: 210px;
+}
+
+body.admin-clay-ui .order-tab-btn {
+  border-radius: var(--clay-radius-pill) !important;
+  padding: 7px 14px !important;
+  font-size: 0.75rem !important;
+  min-height: 34px;
+}
+
+body.admin-clay-ui .order-tab-btn.active {
+  background: var(--clay-brand-gradient) !important;
+  color: #ffffff !important;
+  border-color: rgba(255, 255, 255, 0.32) !important;
+  box-shadow: var(--clay-shadow-primary) !important;
+}
+
+/* --------------------------------------------------------------------------
+   Soft Clay Wells: Inputs, Selects, Textareas
+   -------------------------------------------------------------------------- */
+body.admin-clay-ui .retro-field label {
+  font-family: var(--clay-font-sans) !important;
+  font-weight: 700 !important;
+  font-size: 0.82rem !important;
+  color: var(--clay-text-secondary) !important;
+  margin-bottom: 6px;
+}
+
+body.admin-clay-ui .retro-input,
+body.admin-clay-ui input[type="text"].retro-input,
+body.admin-clay-ui input[type="number"].retro-input,
+body.admin-clay-ui input[type="email"].retro-input,
+body.admin-clay-ui input[type="password"].retro-input,
+body.admin-clay-ui input[type="datetime-local"].retro-input,
+body.admin-clay-ui input[type="date"].retro-input,
+body.admin-clay-ui select.retro-input,
+body.admin-clay-ui textarea.retro-input,
+body.admin-clay-ui .cf-variant-price-input {
+  font-family: var(--clay-font-sans) !important;
+  background: var(--clay-surface-well) !important;
+  color: var(--clay-text) !important;
+  border: 1px solid rgba(108, 118, 160, 0.18) !important;
+  border-radius: 13px !important;
+  padding: 9px 13px !important;
+  box-shadow: var(--clay-shadow-well) !important;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease, background-color 0.15s ease;
+}
+
+body.admin-clay-ui .retro-input:focus,
+body.admin-clay-ui select.retro-input:focus,
+body.admin-clay-ui textarea.retro-input:focus,
+body.admin-clay-ui .cf-variant-price-input:focus {
+  outline: none !important;
+  background: #ffffff !important;
+  border-color: var(--clay-accent) !important;
+  box-shadow: 0 0 0 3px var(--clay-accent-ring), var(--clay-shadow-well) !important;
+}
+
+body.admin-clay-ui .retro-field[style*="border: 1.5px solid"],
+body.admin-clay-ui .img-gallery-grid {
+  border-radius: 16px !important;
+  border: 1px solid var(--clay-border-subtle) !important;
+  box-shadow: var(--clay-shadow-well) !important;
+}
+
+body.admin-clay-ui .img-gallery-grid {
+  background: var(--clay-surface-well) !important;
+  border-style: dashed !important;
+  border-color: var(--clay-accent-border) !important;
+  padding: 14px !important;
+}
+
+body.admin-clay-ui .img-thumb-card {
+  background: #ffffff !important;
+  border: 1px solid var(--clay-border-subtle) !important;
+  border-radius: 14px !important;
+  box-shadow: var(--clay-shadow-btn) !important;
+}
+
+body.admin-clay-ui .admin-id-highlight {
+  font-family: var(--clay-font-sans) !important;
+  background: var(--clay-amber-soft) !important;
+  color: #78350f !important;
+  border: 1px solid #f7d694 !important;
+  border-radius: 8px !important;
+  padding: 3px 8px !important;
+  font-size: 0.78rem !important;
+  white-space: nowrap;
+}
+
+/* Preserve bright contrast inside dark LUMO Night Glow subsection */
+body.admin-clay-ui #lumo-product-assets-section {
+  background: linear-gradient(155deg, #0d1424 0%, #161f38 100%) !important;
+  border: 1px solid rgba(56, 189, 248, 0.42) !important;
+  border-radius: 18px !important;
+  box-shadow: 0 12px 24px -8px rgba(15, 23, 42, 0.35) !important;
+  color: #f1f5f9 !important;
+}
+
+body.admin-clay-ui #lumo-product-assets-section h4 {
+  color: #38bdf8 !important;
+}
+
+body.admin-clay-ui #lumo-product-assets-section label {
+  color: #f1f5f9 !important;
+}
+
+body.admin-clay-ui #lumo-product-assets-section p,
+body.admin-clay-ui #lumo-product-assets-section small {
+  color: #cbd5e1 !important;
+}
+
+body.admin-clay-ui #lumo-product-assets-section input.retro-input {
+  background: #141c31 !important;
+  color: #f8fafc !important;
+  border-color: #334155 !important;
+}
+
+body.admin-clay-ui #lumo-product-assets-section #prod-lumo-dark-upload-btn {
+  background: #1e293b !important;
+  color: #38bdf8 !important;
+  border-color: rgba(56, 189, 248, 0.5) !important;
+}
+
+/* --------------------------------------------------------------------------
+   Pastel Glossy Status Badges
+   -------------------------------------------------------------------------- */
+body.admin-clay-ui .status-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-family: var(--clay-font-sans) !important;
+  border-radius: var(--clay-radius-pill) !important;
+  padding: 4px 10px !important;
+  font-size: 0.7rem !important;
+  font-weight: 800 !important;
+  letter-spacing: 0.03em;
+  white-space: nowrap;
+  border: 1px solid transparent !important;
+  box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.72), 0 2px 4px rgba(34, 42, 68, 0.05) !important;
+}
+
+body.admin-clay-ui .status-live,
+body.admin-clay-ui .status-delivered {
+  background: var(--clay-mint-soft) !important;
+  color: #065f46 !important;
+  border-color: #b4ebd0 !important;
+}
+
+body.admin-clay-ui .status-upcoming {
+  background: var(--clay-amber-soft) !important;
+  color: #92400e !important;
+  border-color: #f9d89c !important;
+}
+
+body.admin-clay-ui .status-shipped {
+  background: var(--clay-blue-soft) !important;
+  color: #1e40af !important;
+  border-color: #bfd6fe !important;
+}
+
+body.admin-clay-ui .status-ended {
+  background: #eef0f6 !important;
+  color: #475569 !important;
+  border-color: #d6dbe6 !important;
+}
+
+body.admin-clay-ui .status-inactive {
+  background: var(--clay-rose-soft) !important;
+  color: #9f1239 !important;
+  border-color: #fbc2cd !important;
+}
+
+body.admin-clay-ui .status-badge[style*="background:#eee"],
+body.admin-clay-ui .status-badge[style*="background: #f1f5f9"],
+body.admin-clay-ui .status-badge[style*="background:#f1f5f9"] {
+  background: #f0eff8 !important;
+  color: #3d4459 !important;
+  border-color: rgba(108, 118, 160, 0.18) !important;
+}
+
+body.admin-clay-ui .status-badge[style*="#7c3aed"],
+body.admin-clay-ui .status-badge[style*="#e0e7ff"] {
+  background: var(--clay-accent-soft) !important;
+  color: var(--clay-accent-deep) !important;
+  border-color: var(--clay-accent-border) !important;
+}
+
+body.admin-clay-ui .status-badge[style*="#2563eb"],
+body.admin-clay-ui .status-badge[style*="#e0f2fe"],
+body.admin-clay-ui .status-badge[style*="#dbeafe"] {
+  background: var(--clay-blue-soft) !important;
+  color: #1e40af !important;
+  border-color: #bfd6fe !important;
+}
+
+body.admin-clay-ui .status-badge[style*="#fef08a"] {
+  background: var(--clay-amber-soft) !important;
+  color: #92400e !important;
+  border-color: #f9d89c !important;
+}
+
+body.admin-clay-ui .option-builder-card,
+body.admin-clay-ui .variant-matrix-card {
+  background: var(--clay-surface-soft) !important;
+  border: 1px solid var(--clay-border-subtle) !important;
+  border-radius: 14px !important;
+  box-shadow: var(--clay-shadow-btn) !important;
+  padding: 12px !important;
+}
+
+body.admin-clay-ui #prod-variants-list {
+  background: #ffffff !important;
+  border: 1px solid var(--clay-border-subtle) !important;
+  border-radius: 14px !important;
+  padding: 10px !important;
+}
+
+body.admin-clay-ui span[style*="border:1px solid #000"] {
+  border: 1px solid rgba(34, 42, 68, 0.22) !important;
+  border-radius: 6px !important;
+}
+
+/* --------------------------------------------------------------------------
+   Modals, Pipeline Stepper & Toast
+   -------------------------------------------------------------------------- */
+body.admin-clay-ui .modal-overlay {
+  background: rgba(24, 28, 46, 0.38) !important;
+  backdrop-filter: blur(6px);
+  padding: 18px !important;
+}
+
+body.admin-clay-ui .modal-overlay > .retro-panel > div:first-child[style*="border-bottom"] {
+  border-bottom: 1px solid var(--clay-border-subtle) !important;
+  padding-bottom: 14px !important;
+  margin-bottom: 18px !important;
+}
+
+body.admin-clay-ui .modal-overlay .retro-panel .retro-panel {
+  border-radius: 18px !important;
+  padding: 16px 18px !important;
+  box-shadow:
+    0 6px 18px -6px rgba(34, 42, 68, 0.08),
+    inset 0 2px 3px rgba(255, 255, 255, 0.95),
+    inset 0 -2px 5px rgba(114, 124, 170, 0.05) !important;
+}
+
+body.admin-clay-ui #ord-detail-cust-address,
+body.admin-clay-ui #cf-detail-cust-address,
+body.admin-clay-ui #cf-detail-customization-section {
+  background: var(--clay-surface-well) !important;
+  border: 1px solid var(--clay-border-subtle) !important;
+  border-radius: 14px !important;
+  padding: 12px 14px !important;
+  box-shadow: var(--clay-shadow-well);
+}
+
+body.admin-clay-ui .status-timeline-stepper {
+  margin: 10px 0 4px 0 !important;
+  padding: 12px 6px !important;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+body.admin-clay-ui .status-timeline-stepper::before {
+  z-index: 0 !important;
+  top: 28px !important;
+  height: 3px !important;
+  background: var(--clay-accent-border) !important;
+  border-radius: 999px;
+}
+
+body.admin-clay-ui .status-timeline-stepper:has(.stepper-step)::before {
+  display: none;
+}
+
+body.admin-clay-ui .timeline-step-node {
+  position: relative;
+  z-index: 2 !important;
+  min-width: 64px;
+}
+
+body.admin-clay-ui .timeline-step-icon {
+  background: #ffffff !important;
+  border: 2px solid var(--clay-accent-border) !important;
+  color: var(--clay-text-muted) !important;
+  box-shadow: var(--clay-shadow-btn);
+}
+
+body.admin-clay-ui .timeline-step-node.completed .timeline-step-icon {
+  background: linear-gradient(135deg, #10b981, #059669) !important;
+  border-color: transparent !important;
+  color: #ffffff !important;
+}
+
+body.admin-clay-ui .timeline-step-node.current .timeline-step-icon {
+  background: var(--clay-brand-gradient) !important;
+  border-color: transparent !important;
+  color: #ffffff !important;
+  box-shadow: 0 0 0 4px var(--clay-accent-ring) !important;
+}
+
+body.admin-clay-ui .timeline-step-label {
+  font-family: var(--clay-font-sans) !important;
+  color: var(--clay-text-secondary) !important;
+  font-size: 0.7rem !important;
+  font-weight: 700 !important;
+}
+
+body.admin-clay-ui .stepper-step {
+  position: relative;
+  z-index: 2;
+  border: 1px solid var(--clay-border-subtle) !important;
+  border-radius: var(--clay-radius-pill) !important;
+  background: var(--clay-surface-well) !important;
+  color: var(--clay-text-muted) !important;
+  padding: 6px 12px !important;
+  font-weight: 700 !important;
+}
+
+body.admin-clay-ui .stepper-step.done {
+  background: var(--clay-mint-soft) !important;
+  border-color: #a7e8c9 !important;
+  color: #065f46 !important;
+}
+
+body.admin-clay-ui .stepper-step.active {
+  background: var(--clay-brand-gradient) !important;
+  border-color: transparent !important;
+  color: #ffffff !important;
+  box-shadow: var(--clay-shadow-primary) !important;
+}
+
+body.admin-clay-ui .img-gallery-item {
+  border: 1px solid var(--clay-border-subtle) !important;
+  border-radius: 14px !important;
+  box-shadow: var(--clay-shadow-btn) !important;
+}
+
+body.admin-clay-ui .retro-toast {
+  background: linear-gradient(155deg, #ffffff 0%, var(--clay-surface-soft) 100%) !important;
+  border: 1px solid var(--clay-border-light) !important;
+  border-left: 4px solid var(--clay-accent) !important;
+  border-radius: 18px !important;
+  box-shadow: var(--clay-shadow-card-hover) !important;
+  color: var(--clay-text) !important;
+  font-family: var(--clay-font-sans) !important;
+}
+
+body.admin-clay-ui .retro-toast .toast-header {
+  border-bottom: 1px solid var(--clay-border-subtle) !important;
+  color: var(--clay-accent-deep) !important;
+}
+
+/* --------------------------------------------------------------------------
+   Responsive Breakpoints (Desktop, Laptop, Tablet, Mobile)
+   -------------------------------------------------------------------------- */
+@media (max-width: 1200px) {
+  body.admin-clay-ui .admin-main {
+    padding: 20px 22px 40px 22px !important;
+  }
+}
+
+@media (max-width: 900px) {
+  body.admin-clay-ui .admin-sidebar {
+    top: 0 !important;
+    left: 0 !important;
+    width: 280px !important;
+    max-width: 86vw !important;
+    height: 100dvh !important;
+    border-radius: 0 24px 24px 0 !important;
+  }
+
+  body.admin-clay-ui .admin-main {
+    margin-left: 0 !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    padding: 14px 14px 28px 14px !important;
+  }
+
+  body.admin-clay-ui .admin-grid-2col,
+  body.admin-clay-ui .admin-grid-4col {
+    grid-template-columns: 1fr !important;
+  }
+
+  body.admin-clay-ui .retro-panel,
+  body.admin-clay-ui .modal-body-scroll {
+    padding: 18px 16px !important;
+    border-radius: 20px !important;
+  }
+}
+
+@media (max-width: 640px) {
+  body.admin-clay-ui .admin-stats-grid,
+  body.admin-clay-ui .admin-stat-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+    gap: 10px !important;
+  }
+
+  body.admin-clay-ui .admin-stat-card {
+    padding: 14px 14px !important;
+    border-radius: 18px !important;
+  }
+
+  body.admin-clay-ui .admin-stat-val {
+    font-size: 1.55rem !important;
+  }
+
+  body.admin-clay-ui #admin-store-switcher-bar {
+    padding: 12px 14px !important;
+    border-radius: 16px !important;
+  }
+
+  body.admin-clay-ui #switch-store-chipakk,
+  body.admin-clay-ui #switch-store-marshans {
+    flex: 1 1 auto;
+    text-align: center;
+    justify-content: center;
+  }
+
+  body.admin-clay-ui div[style*="border: 2px solid var(--text-color"],
+  body.admin-clay-ui div[style*="border: 2px solid #000"],
+  body.admin-clay-ui div[style*="border: 2px solid rgb(0, 0, 0)"] {
+    flex-direction: column !important;
+    align-items: stretch !important;
+  }
+
+  body.admin-clay-ui div[style*="border: 2px solid"] > select.retro-input,
+  body.admin-clay-ui div[style*="border: 2px solid"] > input.retro-input {
+    width: 100% !important;
+    min-width: 0 !important;
+  }
+}
+
+@media (max-width: 420px) {
+  body.admin-clay-ui .admin-stats-grid,
+  body.admin-clay-ui .admin-stat-grid {
+    grid-template-columns: 1fr !important;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  body.admin-clay-ui .admin-stat-card,
+  body.admin-clay-ui .admin-nav-item,
+  body.admin-clay-ui .retro-btn,
+  body.admin-clay-ui .admin-sidebar {
+    transition: none !important;
+    transform: none !important;
+  }
+}
