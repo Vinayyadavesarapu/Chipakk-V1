@@ -8,7 +8,10 @@
 const { sendSuccess, sendError } = require('../utils/responseHandler');
 const {
   getWhatsAppStatus,
-  processDueFeedbackNotifications
+  processDueFeedbackNotifications,
+  verifyWebhookChallenge,
+  verifyWebhookSignature,
+  handleWebhookEvent
 } = require('../services/whatsappNotificationService');
 const { pool } = require('../config/database');
 
@@ -76,8 +79,96 @@ const processDueFeedbackHandler = async (req, res) => {
   }
 };
 
+/**
+ * Rejects requests that explicitly request Store 1 (CHIPAKK) context,
+ * while allowing Store 2 or headerless Meta Cloud API webhook callbacks.
+ */
+function hasExplicitUnsupportedStoreRequest(req) {
+  const headerStore = req.headers['x-store-id'] || req.headers['x-store'];
+  if (headerStore !== undefined && headerStore !== null && String(headerStore).trim() !== '') {
+    const parsed = parseInt(headerStore, 10);
+    if (parsed !== 2) return true;
+  }
+
+  const headerCode = req.headers['x-store-code'];
+  if (headerCode && typeof headerCode === 'string') {
+    const clean = headerCode.trim().toLowerCase();
+    if (clean !== 'marshans' && clean !== 'themarshans') return true;
+  }
+
+  const qStore = req.query?.store ?? req.query?.store_id;
+  if (qStore !== undefined && qStore !== null && String(qStore).trim() !== '') {
+    const cleanQ = String(qStore).trim().toLowerCase();
+    if (cleanQ !== '2' && cleanQ !== 'marshans' && cleanQ !== 'themarshans') return true;
+  }
+
+  return false;
+}
+
+/**
+ * GET /api/whatsapp/webhook
+ * Public Meta WhatsApp Cloud API webhook verification endpoint for THE MARSHANS (Store ID 2).
+ */
+const verifyWhatsAppWebhookHandler = (req, res) => {
+  if (hasExplicitUnsupportedStoreRequest(req)) {
+    return sendError(res, 'WhatsApp webhook is exclusively active for Store ID 2 (THE MARSHANS).', 403);
+  }
+
+  const mode = req.query?.['hub.mode'] ?? req.query?.hub?.mode;
+  const verifyToken = req.query?.['hub.verify_token'] ?? req.query?.hub?.verify_token;
+  const challenge = req.query?.['hub.challenge'] ?? req.query?.hub?.challenge;
+
+  const result = verifyWebhookChallenge({ mode, verifyToken, challenge });
+  if (!result.ok) {
+    return sendError(res, result.message, result.statusCode, { code: result.code });
+  }
+
+  return res.status(200).type('text/plain').send(result.challenge);
+};
+
+/**
+ * POST /api/whatsapp/webhook
+ * Public Meta WhatsApp Cloud API webhook receiver for THE MARSHANS (Store ID 2).
+ * Verifies X-Hub-Signature-256 against rawBody using MARSHANS_WHATSAPP_APP_SECRET before processing.
+ */
+const handleWhatsAppWebhookHandler = async (req, res) => {
+  try {
+    if (hasExplicitUnsupportedStoreRequest(req)) {
+      return sendError(res, 'WhatsApp webhook is exclusively active for Store ID 2 (THE MARSHANS).', 403);
+    }
+
+    const signatureHeader = req.headers['x-hub-signature-256'];
+    const rawBody = req.rawBody;
+
+    const sigCheck = verifyWebhookSignature({ rawBody, signatureHeader });
+    if (!sigCheck.valid) {
+      return sendError(res, sigCheck.message, sigCheck.statusCode, { code: sigCheck.code });
+    }
+
+    let payload;
+    try {
+      payload = JSON.parse(rawBody);
+    } catch (_) {
+      return sendError(res, 'Malformed JSON payload.', 400);
+    }
+
+    const summary = await handleWebhookEvent({ payload });
+    return res.status(200).json({
+      success: true,
+      received: true,
+      data: summary,
+      timestamp: new Date().toISOString()
+    });
+  } catch (error) {
+    console.error('[WhatsApp Webhook] Unexpected handler error:', error.message);
+    return sendError(res, 'Failed to process WhatsApp webhook event', 500);
+  }
+};
+
 module.exports = {
   getWhatsAppStatusHandler,
   getOrderNotificationHistoryHandler,
-  processDueFeedbackHandler
+  processDueFeedbackHandler,
+  verifyWhatsAppWebhookHandler,
+  handleWhatsAppWebhookHandler
 };

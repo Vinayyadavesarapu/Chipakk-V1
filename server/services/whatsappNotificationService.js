@@ -27,6 +27,7 @@
  */
 
 const https = require('https');
+const crypto = require('crypto');
 const { pool } = require('../config/database');
 const { normalizeIndianPhoneNumber } = require('../utils/phoneUtils');
 
@@ -41,6 +42,23 @@ const EVENT_TYPES = {
 
 // In-flight mutex set to prevent concurrent duplicate sends
 const inFlightLocks = new Set();
+
+// Bounded in-memory deduplication cache for Meta webhook at-least-once deliveries
+const MAX_WEBHOOK_EVENT_CACHE_SIZE = 2000;
+const processedWebhookEvents = new Map();
+
+// Valid status transitions (failed may follow sent/delivered, never overwrite read)
+const STATUS_RANK = {
+  queued: 0,
+  scheduled: 0,
+  gated: 0,
+  skipped: 0,
+  sent: 1,
+  delivered: 2,
+  read: 3,
+  failed: 3
+};
+const VALID_WEBHOOK_STATUSES = new Set(['sent', 'delivered', 'read', 'failed']);
 
 /**
  * Builds the unique lock key for an event
@@ -59,7 +77,9 @@ function getConfig() {
 
   const phoneNumberId = (process.env.MARSHANS_WHATSAPP_PHONE_NUMBER_ID || '').trim();
   const accessToken = (process.env.MARSHANS_WHATSAPP_ACCESS_TOKEN || '').trim();
-  const wabaId = (process.env.MARSHANS_WHATSAPP_WABA_ID || '').trim();
+  const wabaId = (process.env.MARSHANS_WHATSAPP_WABA_ID || process.env.MARSHANS_WHATSAPP_BUSINESS_ACCOUNT_ID || '').trim();
+  const webhookVerifyToken = (process.env.MARSHANS_WHATSAPP_WEBHOOK_VERIFY_TOKEN || '').trim();
+  const appSecret = (process.env.MARSHANS_WHATSAPP_APP_SECRET || '').trim();
   const languageCode = (process.env.MARSHANS_WHATSAPP_TEMPLATE_LANG || 'en').trim();
   const storefrontUrl = (process.env.MARSHANS_STOREFRONT_URL || 'https://themarshans.shop').replace(/\/$/, '');
 
@@ -93,6 +113,8 @@ function getConfig() {
     phoneNumberId,
     accessToken,
     wabaId,
+    webhookVerifyToken,
+    appSecret,
     languageCode,
     storefrontUrl,
     templates
@@ -891,6 +913,8 @@ async function getWhatsAppStatus() {
     phone_number_id_configured: Boolean(cfg.phoneNumberId),
     access_token_configured: Boolean(cfg.accessToken),
     waba_id_configured: Boolean(cfg.wabaId),
+    webhook_verify_token_configured: Boolean(cfg.webhookVerifyToken),
+    app_secret_configured: Boolean(cfg.appSecret),
     language_code: cfg.languageCode,
     storefront_url: cfg.storefrontUrl,
     templates: cfg.templates,
@@ -899,8 +923,362 @@ async function getWhatsAppStatus() {
   };
 }
 
+/**
+ * Constant-time SHA-256 string equality helper (prevents length/timing leaks)
+ */
+function timingSafeEqualString(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const hashA = crypto.createHash('sha256').update(a, 'utf8').digest();
+  const hashB = crypto.createHash('sha256').update(b, 'utf8').digest();
+  return crypto.timingSafeEqual(hashA, hashB);
+}
+
+/**
+ * Tracks webhook event fingerprints in a bounded LRU-style map to suppress at-least-once retries.
+ */
+function rememberWebhookEvent(fingerprint) {
+  if (processedWebhookEvents.has(fingerprint)) {
+    return false;
+  }
+  if (processedWebhookEvents.size >= MAX_WEBHOOK_EVENT_CACHE_SIZE) {
+    const oldestKey = processedWebhookEvents.keys().next().value;
+    if (oldestKey !== undefined) {
+      processedWebhookEvents.delete(oldestKey);
+    }
+  }
+  processedWebhookEvents.set(fingerprint, Date.now());
+  return true;
+}
+
+function clearWebhookEventCache() {
+  processedWebhookEvents.clear();
+}
+
+/**
+ * Verifies Meta WhatsApp Cloud API GET webhook challenge for THE MARSHANS (Store ID 2).
+ */
+function verifyWebhookChallenge({ mode, verifyToken, challenge }) {
+  const cfg = getConfig();
+  if (!cfg.webhookVerifyToken) {
+    return {
+      ok: false,
+      statusCode: 503,
+      code: 'WHATSAPP_WEBHOOK_UNCONFIGURED',
+      message: 'WhatsApp webhook verification token is not configured on the server.'
+    };
+  }
+
+  const cleanMode = typeof mode === 'string' ? mode.trim() : '';
+  const cleanToken = typeof verifyToken === 'string' ? verifyToken.trim() : '';
+  const cleanChallenge = challenge !== undefined && challenge !== null ? String(challenge) : '';
+
+  if (
+    cleanMode !== 'subscribe' ||
+    !cleanToken ||
+    !cleanChallenge ||
+    !timingSafeEqualString(cleanToken, cfg.webhookVerifyToken)
+  ) {
+    return {
+      ok: false,
+      statusCode: 403,
+      code: 'WHATSAPP_WEBHOOK_VERIFICATION_FAILED',
+      message: 'Invalid WhatsApp webhook verification parameters.'
+    };
+  }
+
+  return {
+    ok: true,
+    statusCode: 200,
+    challenge: cleanChallenge
+  };
+}
+
+/**
+ * Validates Meta X-Hub-Signature-256 HMAC SHA-256 signature against unparsed rawBody bytes.
+ */
+function verifyWebhookSignature({ rawBody, signatureHeader }) {
+  const cfg = getConfig();
+  if (!cfg.appSecret) {
+    return {
+      valid: false,
+      statusCode: 503,
+      code: 'WHATSAPP_APP_SECRET_UNCONFIGURED',
+      message: 'WhatsApp Meta App Secret (MARSHANS_WHATSAPP_APP_SECRET) is not configured on the server.'
+    };
+  }
+
+  if (typeof rawBody !== 'string' || rawBody.length === 0 || typeof signatureHeader !== 'string') {
+    return {
+      valid: false,
+      statusCode: 401,
+      code: 'WHATSAPP_INVALID_SIGNATURE',
+      message: 'Missing raw payload or X-Hub-Signature-256 header.'
+    };
+  }
+
+  const sigMatch = signatureHeader.trim().match(/^sha256=([a-f0-9]{64})$/i);
+  if (!sigMatch) {
+    return {
+      valid: false,
+      statusCode: 401,
+      code: 'WHATSAPP_INVALID_SIGNATURE',
+      message: 'Malformed X-Hub-Signature-256 header.'
+    };
+  }
+
+  const expectedHex = crypto
+    .createHmac('sha256', cfg.appSecret)
+    .update(rawBody, 'utf8')
+    .digest('hex');
+
+  const expectedBuf = Buffer.from(expectedHex, 'hex');
+  const providedBuf = Buffer.from(sigMatch[1], 'hex');
+
+  if (expectedBuf.length !== providedBuf.length || !crypto.timingSafeEqual(expectedBuf, providedBuf)) {
+    return {
+      valid: false,
+      statusCode: 401,
+      code: 'WHATSAPP_INVALID_SIGNATURE',
+      message: 'Webhook signature verification failed.'
+    };
+  }
+
+  return { valid: true };
+}
+
+/**
+ * Extracts safe diagnostic error summary from Meta webhook status.errors array.
+ */
+function formatWebhookStatusError(errors) {
+  if (!Array.isArray(errors) || errors.length === 0) return null;
+  const first = errors[0] || {};
+  const parts = [];
+  if (first.code !== undefined && first.code !== null) parts.push(`[${first.code}]`);
+  if (first.title) parts.push(String(first.title));
+  const detail = first.error_data?.details || first.message;
+  if (detail) parts.push(String(detail));
+  const joined = parts.join(' ').trim();
+  return joined ? joined.slice(0, 500) : 'Delivery failed at Meta WhatsApp Cloud API';
+}
+
+/**
+ * Safely parses Meta UNIX epoch seconds string into Date (or null).
+ */
+function parseMetaTimestamp(ts) {
+  const num = Number(ts);
+  if (!Number.isFinite(num) || num <= 0) return null;
+  const date = new Date(num * 1000);
+  return Number.isNaN(date.getTime()) ? null : date;
+}
+
+/**
+ * Processes a single Meta status update item (sent, delivered, read, failed) strictly for Store ID 2.
+ */
+async function processWebhookStatusItem(statusItem, accountMeta = {}) {
+  if (!statusItem || typeof statusItem !== 'object') {
+    return { outcome: 'ignored' };
+  }
+
+  const wamid = typeof statusItem.id === 'string' ? statusItem.id.trim() : '';
+  const incomingStatus = typeof statusItem.status === 'string' ? statusItem.status.trim().toLowerCase() : '';
+  const eventTs = statusItem.timestamp ? String(statusItem.timestamp).trim() : '';
+
+  if (!wamid || !VALID_WEBHOOK_STATUSES.has(incomingStatus)) {
+    return { outcome: 'ignored' };
+  }
+
+  const fingerprint = `status:${accountMeta.wabaId || ''}:${accountMeta.phoneNumberId || ''}:${wamid}:${incomingStatus}:${eventTs}`;
+  if (!rememberWebhookEvent(fingerprint)) {
+    return { outcome: 'duplicate', meta_message_id: wamid, status: incomingStatus };
+  }
+
+  const hasTable = await checkTableExists();
+  if (!hasTable) {
+    return { outcome: 'processed_no_table', meta_message_id: wamid, status: incomingStatus };
+  }
+
+  try {
+    const [rows] = await pool.execute(
+      `SELECT id, status, error_message, sent_at
+       FROM whatsapp_notification_logs
+       WHERE meta_message_id = ? AND store_id = 2
+       LIMIT 1`,
+      [wamid]
+    );
+
+    if (!rows || rows.length === 0) {
+      return { outcome: 'unmatched_message', meta_message_id: wamid, status: incomingStatus };
+    }
+
+    const existing = rows[0];
+    const currentStatus = String(existing.status || '').trim().toLowerCase();
+
+    if (currentStatus === incomingStatus) {
+      return { outcome: 'duplicate', meta_message_id: wamid, status: incomingStatus };
+    }
+
+    // Prevent stale out-of-order regression (e.g. delivered/read -> sent)
+    if (incomingStatus === 'failed') {
+      if (currentStatus === 'read') {
+        return { outcome: 'ignored_stale', meta_message_id: wamid, status: incomingStatus };
+      }
+    } else if (currentStatus === 'failed' || (STATUS_RANK[incomingStatus] ?? -1) <= (STATUS_RANK[currentStatus] ?? -1)) {
+      return { outcome: 'ignored_stale', meta_message_id: wamid, status: incomingStatus };
+    }
+
+    const errorMessage = incomingStatus === 'failed'
+      ? (formatWebhookStatusError(statusItem.errors) || existing.error_message)
+      : existing.error_message;
+    const sentAtValue = incomingStatus === 'sent'
+      ? (parseMetaTimestamp(eventTs) || new Date())
+      : null;
+
+    if (sentAtValue) {
+      await pool.execute(
+        `UPDATE whatsapp_notification_logs
+         SET status = ?, error_message = ?, sent_at = COALESCE(sent_at, ?), updated_at = NOW()
+         WHERE id = ? AND store_id = 2`,
+        [incomingStatus, errorMessage, sentAtValue, existing.id]
+      );
+    } else {
+      await pool.execute(
+        `UPDATE whatsapp_notification_logs
+         SET status = ?, error_message = ?, updated_at = NOW()
+         WHERE id = ? AND store_id = 2`,
+        [incomingStatus, errorMessage, existing.id]
+      );
+    }
+
+    return { outcome: 'updated', meta_message_id: wamid, status: incomingStatus };
+  } catch (err) {
+    console.warn('[WhatsApp Webhook] Status log update warning:', err.message);
+    return { outcome: 'error', meta_message_id: wamid, status: incomingStatus };
+  }
+}
+
+/**
+ * Processes an inbound WhatsApp message notification idempotently for Store ID 2.
+ */
+function processInboundMessageItem(messageItem, accountMeta = {}) {
+  if (!messageItem || typeof messageItem !== 'object') {
+    return { outcome: 'ignored' };
+  }
+
+  const wamid = typeof messageItem.id === 'string' ? messageItem.id.trim() : '';
+  const msgType = typeof messageItem.type === 'string' ? messageItem.type.trim().toLowerCase() : 'unknown';
+
+  if (!wamid) {
+    return { outcome: 'ignored' };
+  }
+
+  const fingerprint = `message:${accountMeta.wabaId || ''}:${accountMeta.phoneNumberId || ''}:${wamid}`;
+  if (!rememberWebhookEvent(fingerprint)) {
+    return { outcome: 'duplicate', meta_message_id: wamid, type: msgType };
+  }
+
+  return { outcome: 'processed', meta_message_id: wamid, type: msgType };
+}
+
+/**
+ * Handles verified Meta WhatsApp Cloud API POST webhook events for THE MARSHANS (Store ID 2) only.
+ * Enforces WABA ID / phone_number_id isolation so CHIPAKK or foreign accounts are never processed.
+ */
+async function handleWebhookEvent({ payload }) {
+  const summary = {
+    store_id: 2,
+    object: payload?.object || null,
+    statuses_updated: 0,
+    statuses_unmatched: 0,
+    messages_processed: 0,
+    duplicates_skipped: 0,
+    ignored_stale: 0,
+    ignored_foreign_accounts: 0,
+    ignored_non_messages_fields: 0
+  };
+
+  if (!payload || typeof payload !== 'object' || payload.object !== 'whatsapp_business_account') {
+    return summary;
+  }
+
+  const cfg = getConfig();
+  const configuredWabaId = cfg.wabaId;
+  const configuredPhoneNumberId = cfg.phoneNumberId;
+
+  // Fail closed for account attribution if neither THE MARSHANS WABA ID nor Phone Number ID is configured
+  if (!configuredWabaId && !configuredPhoneNumberId) {
+    summary.account_unconfigured = true;
+    return summary;
+  }
+
+  const entries = Array.isArray(payload.entry) ? payload.entry : [];
+  for (const entry of entries) {
+    const entryWabaId = entry && entry.id !== undefined && entry.id !== null ? String(entry.id).trim() : '';
+
+    if (configuredWabaId && entryWabaId !== configuredWabaId) {
+      summary.ignored_foreign_accounts++;
+      continue;
+    }
+
+    const changes = Array.isArray(entry?.changes) ? entry.changes : [];
+    for (const change of changes) {
+      if (!change || change.field !== 'messages') {
+        summary.ignored_non_messages_fields++;
+        continue;
+      }
+
+      const value = change.value;
+      if (!value || typeof value !== 'object' || value.messaging_product !== 'whatsapp') {
+        summary.ignored_non_messages_fields++;
+        continue;
+      }
+
+      const eventPhoneNumberId = value.metadata?.phone_number_id !== undefined && value.metadata?.phone_number_id !== null
+        ? String(value.metadata.phone_number_id).trim()
+        : '';
+
+      if (configuredPhoneNumberId && eventPhoneNumberId !== configuredPhoneNumberId) {
+        summary.ignored_foreign_accounts++;
+        continue;
+      }
+
+      const accountMeta = {
+        wabaId: entryWabaId || configuredWabaId,
+        phoneNumberId: eventPhoneNumberId || configuredPhoneNumberId
+      };
+
+      const statuses = Array.isArray(value.statuses) ? value.statuses : [];
+      for (const statusItem of statuses) {
+        const res = await processWebhookStatusItem(statusItem, accountMeta);
+        if (res.outcome === 'updated' || res.outcome === 'processed_no_table') {
+          summary.statuses_updated++;
+        } else if (res.outcome === 'unmatched_message') {
+          summary.statuses_unmatched++;
+        } else if (res.outcome === 'duplicate') {
+          summary.duplicates_skipped++;
+        } else if (res.outcome === 'ignored_stale') {
+          summary.ignored_stale++;
+        }
+      }
+
+      const messages = Array.isArray(value.messages) ? value.messages : [];
+      for (const msgItem of messages) {
+        const res = processInboundMessageItem(msgItem, accountMeta);
+        if (res.outcome === 'processed') {
+          summary.messages_processed++;
+        } else if (res.outcome === 'duplicate') {
+          summary.duplicates_skipped++;
+        }
+      }
+    }
+  }
+
+  return summary;
+}
+
 module.exports = {
   EVENT_TYPES,
+  STATUS_RANK,
+  VALID_WEBHOOK_STATUSES,
   getConfig,
   isSendingActive,
   resolveWhatsAppRecipientPhone,
@@ -913,5 +1291,9 @@ module.exports = {
   notifyOrderDelivered,
   notifyCustomerFeedback,
   processDueFeedbackNotifications,
-  getWhatsAppStatus
+  getWhatsAppStatus,
+  verifyWebhookChallenge,
+  verifyWebhookSignature,
+  handleWebhookEvent,
+  clearWebhookEventCache
 };

@@ -17,6 +17,7 @@ const custom3dRoutes = require('./routes/custom3d');
 const customForgeRoutes = require('./routes/customForge');
 const adminRoutes = require('./routes/admin');
 const alertRoutes = require('./routes/alerts');
+const whatsappRoutes = require('./routes/whatsapp');
 
 // Import Middlewares
 const { resolveStoreContext } = require('./middleware/storeContext');
@@ -244,6 +245,7 @@ app.use('/api/custom-forge', customForgeRoutes);
 app.use('/api/customer', customerRoutes);
 app.use('/api/payments', paymentRoutes);
 app.use('/api/alerts', alertRoutes);
+app.use('/api/whatsapp', whatsappRoutes);
 app.use('/api/admin', adminRoutes);
 
 // 404 Route Not Found Handler
