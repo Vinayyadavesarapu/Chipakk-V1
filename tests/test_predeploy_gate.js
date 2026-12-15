@@ -263,9 +263,11 @@ check('2.3b Unsupported store (Store 3) is rejected with HTTP 403 on payment rou
   simulateStoreGuard(3).statusSent === 403 && !simulateStoreGuard(3).nextCalled
 );
 
-// Check 2.4: HMAC-SHA256 signature verification logic
+// Check 2.4: HMAC-SHA256 signature verification logic (per store)
 const testKeySecret = 'test_secret_key_predeploy_12345';
-process.env.RAZORPAY_KEY_ID = 'rzp_test_1234567890';
+process.env.CHIPAKK_RAZORPAY_KEY_ID = 'rzp_test_chipakk_1234567890';
+process.env.CHIPAKK_RAZORPAY_KEY_SECRET = testKeySecret;
+process.env.RAZORPAY_KEY_ID = 'rzp_test_marshans_1234567890';
 process.env.RAZORPAY_KEY_SECRET = testKeySecret;
 
 const testOrderId = 'order_test_987654321';
@@ -278,9 +280,16 @@ const validSignature = crypto
 const isSigValid = razorpayService.verifyPaymentSignature({
   razorpay_order_id: testOrderId,
   razorpay_payment_id: testPaymentId,
-  razorpay_signature: validSignature
+  razorpay_signature: validSignature,
+  storeId: 1
 });
-check('2.4 Valid Razorpay HMAC-SHA256 signature verified successfully', isSigValid === true);
+const isStore2SigValid = razorpayService.verifyPaymentSignature({
+  razorpay_order_id: testOrderId,
+  razorpay_payment_id: testPaymentId,
+  razorpay_signature: validSignature,
+  storeId: 2
+});
+check('2.4 Valid Razorpay HMAC-SHA256 signature verified successfully', isSigValid === true && isStore2SigValid === true);
 
 const isTamperedInvalid = razorpayService.verifyPaymentSignature({
   razorpay_order_id: testOrderId,

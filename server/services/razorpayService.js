@@ -9,8 +9,10 @@ const crypto = require('crypto');
  * 
  * SECURITY RULES:
  * - Secrets strictly loaded from environment variables per store:
- *   Store 1 (CHIPAKK): CHIPAKK_RAZORPAY_* override or RAZORPAY_KEY_ID / RAZORPAY_KEY_SECRET / RAZORPAY_WEBHOOK_SECRET
- *   Store 2 (THE MARSHANS): MARSHANS_RAZORPAY_KEY_ID / MARSHANS_RAZORPAY_KEY_SECRET / MARSHANS_RAZORPAY_WEBHOOK_SECRET (strictly no fallback)
+ *   Store 1 (CHIPAKK): Exclusively CHIPAKK_RAZORPAY_KEY_ID / CHIPAKK_RAZORPAY_KEY_SECRET / CHIPAKK_RAZORPAY_WEBHOOK_SECRET
+ *     (never falls back to THE MARSHANS generic RAZORPAY_* credentials).
+ *   Store 2 (THE MARSHANS): Dedicated MARSHANS_RAZORPAY_* when set, otherwise primary RAZORPAY_KEY_ID / RAZORPAY_KEY_SECRET / RAZORPAY_WEBHOOK_SECRET
+ *     (never reads CHIPAKK_RAZORPAY_* credentials).
  * - Secrets NEVER logged, never exposed to clients, never sent in responses.
  * - Timing-safe equality used for all signature comparisons to prevent timing attacks.
  */
@@ -45,10 +47,9 @@ const getKeyId = (storeId) => {
   if (sId !== 1) {
     return '';
   }
-  if (process.env.CHIPAKK_RAZORPAY_KEY_ID && process.env.CHIPAKK_RAZORPAY_KEY_ID.trim()) {
-    return process.env.CHIPAKK_RAZORPAY_KEY_ID.trim();
-  }
-  return (process.env.RAZORPAY_KEY_ID || '').trim();
+  // Store 1 (CHIPAKK): Strictly requires dedicated CHIPAKK_RAZORPAY_KEY_ID.
+  // Never fall back to THE MARSHANS generic RAZORPAY_KEY_ID or MARSHANS_RAZORPAY_KEY_ID.
+  return (process.env.CHIPAKK_RAZORPAY_KEY_ID || '').trim();
 };
 
 const getKeySecret = (storeId) => {
@@ -62,10 +63,9 @@ const getKeySecret = (storeId) => {
   if (sId !== 1) {
     return '';
   }
-  if (process.env.CHIPAKK_RAZORPAY_KEY_SECRET && process.env.CHIPAKK_RAZORPAY_KEY_SECRET.trim()) {
-    return process.env.CHIPAKK_RAZORPAY_KEY_SECRET.trim();
-  }
-  return (process.env.RAZORPAY_KEY_SECRET || '').trim();
+  // Store 1 (CHIPAKK): Strictly requires dedicated CHIPAKK_RAZORPAY_KEY_SECRET.
+  // Never fall back to THE MARSHANS generic RAZORPAY_KEY_SECRET or MARSHANS_RAZORPAY_KEY_SECRET.
+  return (process.env.CHIPAKK_RAZORPAY_KEY_SECRET || '').trim();
 };
 
 const getWebhookSecret = (storeId) => {
@@ -82,10 +82,8 @@ const getWebhookSecret = (storeId) => {
   if (sId !== 1) {
     return '';
   }
-  if (process.env.CHIPAKK_RAZORPAY_WEBHOOK_SECRET && process.env.CHIPAKK_RAZORPAY_WEBHOOK_SECRET.trim()) {
-    return process.env.CHIPAKK_RAZORPAY_WEBHOOK_SECRET.trim();
-  }
-  return (process.env.RAZORPAY_WEBHOOK_SECRET || '').trim();
+  // Store 1 (CHIPAKK): Never fall back to THE MARSHANS generic RAZORPAY_WEBHOOK_SECRET.
+  return (process.env.CHIPAKK_RAZORPAY_WEBHOOK_SECRET || '').trim();
 };
 
 const getCheckoutConfigId = (storeId) => {
@@ -102,10 +100,7 @@ const getCheckoutConfigId = (storeId) => {
   if (sId !== 1) {
     return '';
   }
-  if (process.env.CHIPAKK_RAZORPAY_CHECKOUT_CONFIG_ID && process.env.CHIPAKK_RAZORPAY_CHECKOUT_CONFIG_ID.trim()) {
-    return process.env.CHIPAKK_RAZORPAY_CHECKOUT_CONFIG_ID.trim();
-  }
-  return (process.env.RAZORPAY_CHECKOUT_CONFIG_ID || '').trim();
+  return (process.env.CHIPAKK_RAZORPAY_CHECKOUT_CONFIG_ID || '').trim();
 };
 
 const buildMissingGatewayConfigError = (storeId) => {
@@ -127,13 +122,13 @@ const buildMissingGatewayConfigError = (storeId) => {
     if (!keyId) missingVars.push('MARSHANS_RAZORPAY_KEY_ID');
     if (!keySecret) missingVars.push('MARSHANS_RAZORPAY_KEY_SECRET');
   } else {
-    if (!keyId) missingVars.push('RAZORPAY_KEY_ID');
-    if (!keySecret) missingVars.push('RAZORPAY_KEY_SECRET');
+    if (!keyId) missingVars.push('CHIPAKK_RAZORPAY_KEY_ID');
+    if (!keySecret) missingVars.push('CHIPAKK_RAZORPAY_KEY_SECRET');
   }
 
   const requiredInstruction = sId === 2
     ? 'MARSHANS_RAZORPAY_KEY_ID and MARSHANS_RAZORPAY_KEY_SECRET'
-    : 'RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET (or CHIPAKK_RAZORPAY_KEY_ID and CHIPAKK_RAZORPAY_KEY_SECRET)';
+    : 'CHIPAKK_RAZORPAY_KEY_ID and CHIPAKK_RAZORPAY_KEY_SECRET';
 
   const err = new Error(
     `Payment gateway credentials are not configured on the server for ${platformName}. Missing: ${missingVars.join(', ')}. Please set ${requiredInstruction}.`
@@ -147,7 +142,7 @@ const buildMissingGatewayConfigError = (storeId) => {
 const buildMissingWebhookSecretError = (storeId) => {
   const sId = storeId ? resolveStoreScope(storeId) : null;
   const platformName = sId === 2 ? 'THE MARSHANS (Store 2)' : (sId === 1 ? 'CHIPAKK (Store 1)' : 'the server');
-  const missingKey = sId === 2 ? 'MARSHANS_RAZORPAY_WEBHOOK_SECRET' : 'RAZORPAY_WEBHOOK_SECRET';
+  const missingKey = sId === 2 ? 'MARSHANS_RAZORPAY_WEBHOOK_SECRET' : 'CHIPAKK_RAZORPAY_WEBHOOK_SECRET';
   const err = new Error(`Razorpay webhook secret is not configured on the server for ${platformName}. Please set ${missingKey}.`);
   err.code = 'WEBHOOK_SECRET_NOT_CONFIGURED';
   err.status = 503;
@@ -169,8 +164,8 @@ const describeReadiness = (storeId) => {
     if (!keyId) missing.push('MARSHANS_RAZORPAY_KEY_ID');
     if (!keySecret) missing.push('MARSHANS_RAZORPAY_KEY_SECRET');
   } else if (sId === 1) {
-    if (!keyId) missing.push('RAZORPAY_KEY_ID');
-    if (!keySecret) missing.push('RAZORPAY_KEY_SECRET');
+    if (!keyId) missing.push('CHIPAKK_RAZORPAY_KEY_ID');
+    if (!keySecret) missing.push('CHIPAKK_RAZORPAY_KEY_SECRET');
   }
 
   return {

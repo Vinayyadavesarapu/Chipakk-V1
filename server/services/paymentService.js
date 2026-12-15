@@ -486,7 +486,15 @@ const verifyPayment = async (params, firebaseUser, reqStoreId) => {
   const isStore2 = parseInt(order.store_id, 10) === 2 || isCustomForge;
   const amountPaise = isStore2 ? rawTotalPrice : (rawTotalPrice * 100);
 
-  // 4. Verify client amount if provided
+  // 4. Verify client amount and currency if provided
+  if (params.currency !== undefined && params.currency !== null && String(params.currency).trim() !== '') {
+    if (String(params.currency).trim().toUpperCase() !== 'INR') {
+      const err = new Error('Unsupported payment currency. Only INR is accepted.');
+      err.status = 400;
+      throw err;
+    }
+  }
+
   if (params.amount !== undefined && params.amount !== null) {
     const clientAmount = parseInt(params.amount, 10);
     if (!isNaN(clientAmount) && clientAmount !== amountPaise) {
@@ -811,7 +819,12 @@ const handleWebhook = async (rawBody, signatureHeader) => {
       return { status: 'already_paid', order_number: order.order_number };
     }
 
-    // Verify captured amount in paise matches expected gateway amount
+    // Verify captured currency & amount in paise match expected gateway amount
+    if (paymentEntity.currency && String(paymentEntity.currency).trim().toUpperCase() !== 'INR') {
+      console.warn(`[Payment Webhook] Unsupported currency '${paymentEntity.currency}' for order #${order.order_number}`);
+      return { status: 'currency_mismatch', reason: 'unsupported_currency', order_id: order.id };
+    }
+
     const rawTotalPrice = parseInt(order.total_price, 10) || 0;
     const isStore2 = parseInt(order.store_id, 10) === 2 || isCustomForge;
     const expectedPaise = isStore2 ? rawTotalPrice : (rawTotalPrice * 100);

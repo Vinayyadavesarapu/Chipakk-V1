@@ -1041,7 +1041,7 @@ async function runCustomForgeTests() {
     const razorpayService = require('../server/services/razorpayService');
     const crypto = require('crypto');
 
-    await test('6c.1: Store 2 Razorpay supports dedicated MARSHANS_RAZORPAY_* and primary RAZORPAY_* fallback without reading CHIPAKK_RAZORPAY_*', () => {
+    await test('6c.1: Store 2 preserves MARSHANS/RAZORPAY_* fallback without CHIPAKK_*; Store 1 never uses Store 2 generic RAZORPAY_*', () => {
       const savedEnv = { ...process.env };
       try {
         process.env.RAZORPAY_KEY_ID = 'primary_marshans_key';
@@ -1051,9 +1051,9 @@ async function runCustomForgeTests() {
         delete process.env.MARSHANS_RAZORPAY_KEY_ID;
         delete process.env.MARSHANS_RAZORPAY_KEY_SECRET;
 
-        assert.strictEqual(razorpayService.getKeyId(1), 'primary_marshans_key');
+        assert.strictEqual(razorpayService.getKeyId(1), '');
+        assert.strictEqual(razorpayService.isConfigured(1), false);
         assert.strictEqual(razorpayService.getKeyId(2), 'primary_marshans_key');
-        assert.strictEqual(razorpayService.isConfigured(1), true);
         assert.strictEqual(razorpayService.isConfigured(2), true);
 
         // When only CHIPAKK_RAZORPAY_* exists (and no primary RAZORPAY_*), Store 2 rejects fallback
@@ -1061,6 +1061,8 @@ async function runCustomForgeTests() {
         delete process.env.RAZORPAY_KEY_SECRET;
         process.env.CHIPAKK_RAZORPAY_KEY_ID = 'chipakk_only_key';
         process.env.CHIPAKK_RAZORPAY_KEY_SECRET = 'chipakk_only_secret';
+        assert.strictEqual(razorpayService.getKeyId(1), 'chipakk_only_key');
+        assert.strictEqual(razorpayService.isConfigured(1), true);
         assert.strictEqual(razorpayService.getKeyId(2), '');
         assert.strictEqual(razorpayService.isConfigured(2), false);
       } finally {

@@ -32,25 +32,36 @@ test('1. Money model: Store 1 converts whole INR to paise, Store 2 preserves pai
   assert.equal(paymentService.toGatewayPaise(15, null), 1500);
 });
 
-test('2. Razorpay credential resolution: Store 2 supports dedicated MARSHANS_RAZORPAY_* and primary RAZORPAY_* fallback without reading CHIPAKK_RAZORPAY_*', async () => {
-  // Case A: Primary RAZORPAY_KEY_ID / RAZORPAY_KEY_SECRET only (production single-account setup)
-  process.env.RAZORPAY_KEY_ID = 'shared_key_id';
-  process.env.RAZORPAY_KEY_SECRET = 'shared_key_secret';
+test('2. Razorpay credential resolution: Store 1 strictly uses CHIPAKK_RAZORPAY_* (no MARSHANS/generic fallback); Store 2 preserves MARSHANS/RAZORPAY_* without reading CHIPAKK_*', async () => {
+  // Case A: Primary RAZORPAY_KEY_ID / RAZORPAY_KEY_SECRET only (THE MARSHANS production account)
+  process.env.RAZORPAY_KEY_ID = 'marshans_generic_key';
+  process.env.RAZORPAY_KEY_SECRET = 'marshans_generic_secret';
   delete process.env.CHIPAKK_RAZORPAY_KEY_ID;
   delete process.env.CHIPAKK_RAZORPAY_KEY_SECRET;
   delete process.env.MARSHANS_RAZORPAY_KEY_ID;
   delete process.env.MARSHANS_RAZORPAY_KEY_SECRET;
 
-  assert.equal(razorpayService.getKeyId(1), 'shared_key_id');
-  assert.equal(razorpayService.getKeyId(2), 'shared_key_id');
-  assert.equal(razorpayService.isConfigured(1), true);
+  // Store 1 NEVER falls back to Store 2's generic RAZORPAY_* credentials
+  assert.equal(razorpayService.getKeyId(1), '');
+  assert.equal(razorpayService.isConfigured(1), false);
+  // Store 2 continues using generic RAZORPAY_* fallback
+  assert.equal(razorpayService.getKeyId(2), 'marshans_generic_key');
   assert.equal(razorpayService.isConfigured(2), true);
+
+  await assert.rejects(async () => {
+    await razorpayService.createRazorpayOrder({ amountPaise: 1500, receipt: 'CHK-TEST-001', storeId: 1 });
+  }, (err) => {
+    assert.equal(err.code, 'GATEWAY_NOT_CONFIGURED');
+    assert.match(err.message, /CHIPAKK_RAZORPAY_KEY_ID and CHIPAKK_RAZORPAY_KEY_SECRET/);
+    return true;
+  });
 
   // Case B: CHIPAKK_RAZORPAY_* configured without MARSHANS_RAZORPAY_* or RAZORPAY_* -> Store 2 NEVER reads CHIPAKK keys
   delete process.env.RAZORPAY_KEY_ID;
   delete process.env.RAZORPAY_KEY_SECRET;
   process.env.CHIPAKK_RAZORPAY_KEY_ID = 'chipakk_only_key';
   process.env.CHIPAKK_RAZORPAY_KEY_SECRET = 'chipakk_only_secret';
+  assert.equal(razorpayService.getKeyId(1), 'chipakk_only_key');
   assert.equal(razorpayService.isConfigured(1), true);
   assert.equal(razorpayService.getKeyId(2), '');
   assert.equal(razorpayService.isConfigured(2), false);
@@ -76,7 +87,7 @@ test('2. Razorpay credential resolution: Store 2 supports dedicated MARSHANS_RAZ
     return true;
   });
 
-  // Case C: Both store-specific overrides set -> Store 1 & Store 2 stay strictly separated
+  // Case C: Both stores configured simultaneously -> strict isolation in both directions
   process.env.CHIPAKK_RAZORPAY_KEY_ID = 'chipakk_key_id';
   process.env.CHIPAKK_RAZORPAY_KEY_SECRET = 'chipakk_key_secret';
   process.env.MARSHANS_RAZORPAY_KEY_ID = 'marshans_key_id';
@@ -159,34 +170,41 @@ test('4. Razorpay webhook signature verification with multi-secret fallback', ()
 });
 
 test('4b. Razorpay checkout config, readiness diagnostics, whitespace trimming, and unsupported stores', () => {
-  process.env.RAZORPAY_KEY_ID = 'rzp_live_chipakk ';
-  process.env.RAZORPAY_KEY_SECRET = ' secret_chipakk ';
+  process.env.RAZORPAY_KEY_ID = 'rzp_live_marshans_generic ';
+  process.env.RAZORPAY_KEY_SECRET = ' secret_marshans_generic ';
   process.env.RAZORPAY_CHECKOUT_CONFIG_ID = 'cfg_primary';
   delete process.env.CHIPAKK_RAZORPAY_KEY_ID;
   delete process.env.CHIPAKK_RAZORPAY_KEY_SECRET;
+  delete process.env.CHIPAKK_RAZORPAY_CHECKOUT_CONFIG_ID;
   delete process.env.MARSHANS_RAZORPAY_KEY_ID;
   delete process.env.MARSHANS_RAZORPAY_KEY_SECRET;
   delete process.env.MARSHANS_RAZORPAY_CHECKOUT_CONFIG_ID;
 
-  // When primary RAZORPAY_* is set without store overrides, both Store 1 & Store 2 resolve cleanly
-  assert.equal(razorpayService.getKeyId(1), 'rzp_live_chipakk');
-  assert.equal(razorpayService.getKeyId(2), 'rzp_live_chipakk');
-  assert.equal(razorpayService.getCheckoutConfigId(1), 'cfg_primary');
+  // Store 2 uses primary RAZORPAY_* fallback; Store 1 refuses to inherit Store 2 fallback
+  assert.equal(razorpayService.getKeyId(1), '');
+  assert.equal(razorpayService.getKeyId(2), 'rzp_live_marshans_generic');
+  assert.equal(razorpayService.getCheckoutConfigId(1), '');
   assert.equal(razorpayService.getCheckoutConfigId(2), 'cfg_primary');
   assert.equal(razorpayService.getKeyId(3), '');
   assert.equal(razorpayService.isConfigured(3), false);
 
-  const readinessPrimary = razorpayService.describeReadiness(2);
-  assert.equal(readinessPrimary.configured, true);
-  assert.deepEqual(readinessPrimary.missing, []);
-  assert.equal(JSON.stringify(readinessPrimary).includes('secret_chipakk'), false);
-  assert.equal(JSON.stringify(readinessPrimary).includes('rzp_live_chipakk'), false);
+  const readinessStore1Missing = razorpayService.describeReadiness(1);
+  assert.equal(readinessStore1Missing.configured, false);
+  assert.deepEqual(readinessStore1Missing.missing, ['CHIPAKK_RAZORPAY_KEY_ID', 'CHIPAKK_RAZORPAY_KEY_SECRET']);
+
+  const readinessPrimaryStore2 = razorpayService.describeReadiness(2);
+  assert.equal(readinessPrimaryStore2.configured, true);
+  assert.deepEqual(readinessPrimaryStore2.missing, []);
+  assert.equal(JSON.stringify(readinessPrimaryStore2).includes('secret_marshans_generic'), false);
+  assert.equal(JSON.stringify(readinessPrimaryStore2).includes('rzp_live_marshans_generic'), false);
 
   // When CHIPAKK-only creds exist and primary RAZORPAY_* is absent, Store 2 reports missing
   delete process.env.RAZORPAY_KEY_ID;
   delete process.env.RAZORPAY_KEY_SECRET;
-  process.env.CHIPAKK_RAZORPAY_KEY_ID = 'rzp_live_chipakk';
-  process.env.CHIPAKK_RAZORPAY_KEY_SECRET = 'secret_chipakk';
+  process.env.CHIPAKK_RAZORPAY_KEY_ID = ' rzp_live_chipakk ';
+  process.env.CHIPAKK_RAZORPAY_KEY_SECRET = ' secret_chipakk ';
+  assert.equal(razorpayService.getKeyId(1), 'rzp_live_chipakk');
+  assert.equal(razorpayService.describeReadiness(1).configured, true);
   const readinessStore2Missing = razorpayService.describeReadiness(2);
   assert.equal(readinessStore2Missing.configured, false);
   assert.deepEqual(readinessStore2Missing.missing, ['MARSHANS_RAZORPAY_KEY_ID', 'MARSHANS_RAZORPAY_KEY_SECRET']);

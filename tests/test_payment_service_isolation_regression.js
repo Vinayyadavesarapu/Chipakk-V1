@@ -181,14 +181,26 @@ const fakePool = createFakePool([
 
   // Insert into payments
   [/INSERT INTO payments/, (sql, params) => {
-    mockPayments.push({
+    const inferredStatus = /'failed'/i.test(sql)
+      ? 'failed'
+      : (/'created'/i.test(sql) ? 'created' : 'captured');
+    const gatewayPaymentId = inferredStatus === 'created' ? null : params[2];
+    const existingIdx = gatewayPaymentId
+      ? mockPayments.findIndex((p) => p.gateway_payment_id === gatewayPaymentId)
+      : -1;
+    const record = {
       order_id: params[0],
       gateway_order_id: params[1],
-      gateway_payment_id: params[2],
-      gateway_signature: params[3],
-      amount: params[4],
-      status: 'captured'
-    });
+      gateway_payment_id: gatewayPaymentId,
+      gateway_signature: inferredStatus === 'created' ? null : params[3],
+      amount: inferredStatus === 'created' ? params[2] : params[4],
+      status: inferredStatus
+    };
+    if (existingIdx >= 0) {
+      mockPayments[existingIdx] = record;
+    } else {
+      mockPayments.push(record);
+    }
     return [{ affectedRows: 1, insertId: mockPayments.length }];
   }],
 
@@ -554,12 +566,18 @@ async function runTests() {
     ord2.payment_status = 'pending';
     ord2.gateway_order_id = null;
 
-    process.env.RAZORPAY_CHECKOUT_CONFIG_ID = 'cfg_chipakk_111';
-    delete process.env.CHIPAKK_RAZORPAY_CHECKOUT_CONFIG_ID;
+    process.env.RAZORPAY_CHECKOUT_CONFIG_ID = 'cfg_marshans_generic_fallback';
+    process.env.CHIPAKK_RAZORPAY_CHECKOUT_CONFIG_ID = 'cfg_chipakk_111';
     delete process.env.MARSHANS_RAZORPAY_CHECKOUT_CONFIG_ID;
 
     const store1Res = await paymentService.createPaymentOrder(1, user1, 1);
     assert.equal(store1Res.checkout_config_id, 'cfg_chipakk_111');
+
+    // Store 1 never falls back to RAZORPAY_CHECKOUT_CONFIG_ID when CHIPAKK_RAZORPAY_CHECKOUT_CONFIG_ID is unset
+    delete process.env.CHIPAKK_RAZORPAY_CHECKOUT_CONFIG_ID;
+    const store1NoCfg = await paymentService.createPaymentOrder(1, user1, 1);
+    assert.equal(store1NoCfg.checkout_config_id, undefined);
+    process.env.CHIPAKK_RAZORPAY_CHECKOUT_CONFIG_ID = 'cfg_chipakk_111';
 
     // When MARSHANS_RAZORPAY_* keys are explicitly set, Store 2 ignores shared RAZORPAY_CHECKOUT_CONFIG_ID
     const store2NoCfg = await paymentService.createPaymentOrder(2, user2, 2);
@@ -711,6 +729,83 @@ async function runTests() {
       assert.match(err.message, /MARSHANS_RAZORPAY_KEY_ID and MARSHANS_RAZORPAY_KEY_SECRET/);
       return true;
     });
+  });
+
+  await testCase('1.3 Store 1 rejects payment creation when CHIPAKK_RAZORPAY_* is missing even if Store 2 RAZORPAY_* exists', async () => {
+    const ord1 = mockRetailOrders.find(o => o.id === 1 && o.store_id === 1);
+    ord1.payment_status = 'pending';
+    ord1.gateway_order_id = null;
+    delete process.env.CHIPAKK_RAZORPAY_KEY_ID;
+    delete process.env.CHIPAKK_RAZORPAY_KEY_SECRET;
+    process.env.RAZORPAY_KEY_ID = 'marshans_generic_key_do_not_use';
+    process.env.RAZORPAY_KEY_SECRET = 'marshans_generic_secret_do_not_use';
+
+    await assert.rejects(async () => {
+      await paymentService.createPaymentOrder(1, user1, 1);
+    }, (err) => {
+      assert.equal(err.code, 'GATEWAY_NOT_CONFIGURED');
+      assert.equal(err.status, 503);
+      assert.match(err.message, /CHIPAKK_RAZORPAY_KEY_ID and CHIPAKK_RAZORPAY_KEY_SECRET/);
+      return true;
+    });
+  });
+
+  await testCase('4.5 verifyPayment rejects Store 1 order signed with Store 2 secret, and rejects non-INR currency', async () => {
+    const ord1 = mockRetailOrders.find(o => o.id === 1 && o.store_id === 1);
+    const ord2 = mockRetailOrders.find(o => o.id === 2 && o.store_id === 2);
+    ord1.payment_status = 'pending';
+    ord1.gateway_order_id = 'order_rzp_store1_isolation';
+    ord2.payment_status = 'pending';
+
+    const wrongStore2SigForStore1 = crypto.createHmac('sha256', 'marshans_secret_test_012')
+      .update('order_rzp_store1_isolation|pay_store1_isolation')
+      .digest('hex');
+
+    await assert.rejects(async () => {
+      await paymentService.verifyPayment({
+        order_id: 1,
+        razorpay_order_id: 'order_rzp_store1_isolation',
+        razorpay_payment_id: 'pay_store1_isolation',
+        razorpay_signature: wrongStore2SigForStore1
+      }, user1, 1);
+    }, (err) => {
+      assert.equal(err.status, 400);
+      return true;
+    });
+    assert.equal(ord1.payment_status, 'pending');
+    assert.equal(ord2.payment_status, 'pending');
+
+    const validStore1Sig = crypto.createHmac('sha256', 'chipakk_secret_test_456')
+      .update('order_rzp_store1_isolation|pay_store1_isolation')
+      .digest('hex');
+
+    // Reject non-INR currency even with valid signature
+    await assert.rejects(async () => {
+      await paymentService.verifyPayment({
+        order_id: 1,
+        razorpay_order_id: 'order_rzp_store1_isolation',
+        razorpay_payment_id: 'pay_store1_isolation',
+        razorpay_signature: validStore1Sig,
+        currency: 'USD'
+      }, user1, 1);
+    }, (err) => {
+      assert.equal(err.status, 400);
+      assert.match(err.message, /Unsupported payment currency/);
+      return true;
+    });
+
+    // Valid Store 1 verification marks ONLY Store 1 order paid (Store 2 untouched)
+    const okRes = await paymentService.verifyPayment({
+      order_id: 1,
+      razorpay_order_id: 'order_rzp_store1_isolation',
+      razorpay_payment_id: 'pay_store1_isolation',
+      razorpay_signature: validStore1Sig,
+      currency: 'INR'
+    }, user1, 1);
+    assert.equal(okRes.success, true);
+    assert.equal(okRes.payment_status, 'paid');
+    assert.equal(ord1.payment_status, 'paid');
+    assert.equal(ord2.payment_status, 'pending');
   });
 
   process.env = originalEnv;

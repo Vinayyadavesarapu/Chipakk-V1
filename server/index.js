@@ -12,7 +12,13 @@ const server = app.listen(PORT, () => {
 
   try {
     const razorpayService = require('./services/razorpayService');
+    const chipakkGateway = razorpayService.describeReadiness(1);
     const marshansGateway = razorpayService.describeReadiness(2);
+    if (!chipakkGateway.configured) {
+      console.warn(
+        `[Startup Warning] Store 1 (CHIPAKK) Razorpay credentials incomplete. Missing: ${chipakkGateway.missing.join(', ')}. Store 2 (THE MARSHANS) is unaffected.`
+      );
+    }
     if (!marshansGateway.configured) {
       console.warn(
         `[Startup Warning] Store 2 (THE MARSHANS) Razorpay credentials incomplete. Missing: ${marshansGateway.missing.join(', ')}. Store 1 (CHIPAKK) is unaffected.`
