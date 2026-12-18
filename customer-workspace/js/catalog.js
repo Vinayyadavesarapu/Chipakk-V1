@@ -323,6 +323,7 @@
       }
 
       return '<article class="product-card' + (soldOut ? " is-sold-out" : "") + '" data-product-id="' + idAttr + '"' +
+        ' data-variant-key="' + escapeHtml(getDefaultVariantKey(p)) + '"' +
         (p.sku ? ' data-sku="' + escapeHtml(p.sku) + '"' : "") +
         ' data-store-id="' + escapeHtml(p.store_id) + '"' +
         (p.categorySlug ? ' data-category="' + escapeHtml(p.categorySlug) + '"' : "") +
@@ -367,6 +368,20 @@
       return out.join("");
     }
 
+    function getDefaultVariantKey(product, options) {
+      options = options || {};
+      if (!product) return "";
+      var material = options.material || (product.materials && product.materials[0]) || "Glossy";
+      var size = options.size || (product.sizes && product.sizes[0]) || '3"';
+      var isCustom = Boolean(product.is_custom || (!product.id && product.name) || String(product.id || "").indexOf("custom_") === 0);
+      var variantId = options.variantId || product.variantId || product.variant_id || null;
+      if (isCustom) {
+        return ("custom_" + (product.id || "item") + "_" + material + "_" + size).toLowerCase().replace(/[^a-z0-9]/g, "_");
+      }
+      var raw = variantId ? (product.id + "_v" + variantId) : (product.id + "_" + material + "_" + size);
+      return String(raw).toLowerCase().replace(/[^a-z0-9]/g, "_");
+    }
+
     return {
       normalizeProduct: normalizeProduct,
       normalizeCategory: normalizeCategory,
@@ -374,7 +389,8 @@
       productCardHtml: productCardHtml,
       productGridHtml: productGridHtml,
       compareAtHtml: compareAtHtml,
-      matchCategoryQuery: matchCategoryQuery
+      matchCategoryQuery: matchCategoryQuery,
+      getDefaultVariantKey: getDefaultVariantKey
     };
   }
 

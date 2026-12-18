@@ -156,6 +156,31 @@ test('Payment Lifecycle & Strict COD Rejection Suite', async (t) => {
     );
   });
 
+  await t.test('1b. Store 1 (CHIPAKK) strictly rejects Cash on Delivery (online payment only)', async () => {
+    await assert.rejects(
+      async () => {
+        await orderService.createCustomerOrder({
+          store_id: 1,
+          payment_method: 'COD',
+          shipping_address: {
+            name: 'Rajesh Sharma',
+            phone: '9876543210',
+            address: 'Chamber 402, High Court Complex',
+            city: 'Mumbai',
+            state: 'Maharashtra',
+            pincode: '400032'
+          },
+          items: [{ product_id: 1, quantity: 1 }]
+        }, authUser);
+      },
+      (err) => {
+        assert.strictEqual(err.statusCode, 400);
+        assert.match(err.message, /CHIPAKK does not offer Cash on Delivery/i);
+        return true;
+      }
+    );
+  });
+
   await t.test('2. Store 2 order with ONLINE payment creates order in pending_payment status', async () => {
     // Unpaid online order
     const pendingOrder = {

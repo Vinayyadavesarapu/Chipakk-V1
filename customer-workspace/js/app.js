@@ -1223,6 +1223,29 @@
     notify() {
       window.dispatchEvent(new CustomEvent("chipakk-cart-updated", { detail: { cart: this } }));
       renderGlobalCart();
+      syncProductQtyControls();
+    }
+
+    computeVariantKey(product, options = {}) {
+      if (!product) return "";
+      const material = options.material || (product.materials && product.materials[0]) || "Glossy";
+      const size = options.size || (product.sizes && product.sizes[0]) || '3"';
+      const isCustom = Boolean(product.is_custom || (!product.id && product.name) || String(product.id || "").startsWith("custom_"));
+      const variantId = options.variantId || product.variantId || product.variant_id || null;
+      if (isCustom) {
+        return `custom_${product.id || Date.now()}_${material}_${size}`.toLowerCase().replace(/[^a-z0-9]/g, "_");
+      }
+      return (variantId ? `${product.id}_v${variantId}` : `${product.id}_${material}_${size}`).toLowerCase().replace(/[^a-z0-9]/g, "_");
+    }
+
+    getItemByVariantKey(variantKey) {
+      if (!variantKey) return null;
+      return this.items.find(i => i.variantKey === variantKey) || null;
+    }
+
+    getQtyByVariantKey(variantKey) {
+      const item = this.getItemByVariantKey(variantKey);
+      return item ? item.qty : 0;
     }
 
     addItem(product, qty = 1, options = {}) {
@@ -1267,9 +1290,7 @@
       const size = options.size || (product.sizes && product.sizes[0]) || '3"';
       const isCustom = Boolean(product.is_custom || (!product.id && product.name) || String(product.id || '').startsWith('custom_'));
       const variantId = options.variantId || product.variantId || product.variant_id || null;
-      const variantKey = isCustom
-        ? `custom_${product.id || Date.now()}_${material}_${size}`.toLowerCase().replace(/[^a-z0-9]/g, "_")
-        : (variantId ? `${product.id}_v${variantId}` : `${product.id}_${material}_${size}`).toLowerCase().replace(/[^a-z0-9]/g, "_");
+      const variantKey = this.computeVariantKey(product, options);
 
       // One resolver for every image reference (gallery first, then the primary image)
       const resolvedImage = media.resolveFirst(product.images) || media.resolve(product.imageUrl) || media.resolve(product.image) || "";
@@ -1622,6 +1643,82 @@
     }).join("");
   }
 
+  /**
+   * Synchronize product-card Add-to-Cart buttons with live `− qty +` controls
+   * across homepage grids, shop grids, and related product sections.
+   */
+  function syncProductQtyControls() {
+    if (typeof document === "undefined") return;
+    const cards = $$(".product-card[data-variant-key]");
+    if (!cards.length) return;
+
+    cards.forEach((card) => {
+      const addBtn = card.querySelector(".product-add[data-add-to-cart]");
+      if (!addBtn) return;
+
+      const variantKey = card.dataset.variantKey;
+      const pId = addBtn.dataset.addToCart || card.dataset.productId || "";
+      const pName = card.querySelector(".product-name")?.textContent?.trim() || "product";
+      const qty = variantKey ? cart.getQtyByVariantKey(variantKey) : 0;
+      let ctrl = card.querySelector("[data-card-qty-control]");
+
+      if (qty > 0) {
+        addBtn.hidden = true;
+        card.classList.add("is-in-cart");
+        if (!ctrl) {
+          ctrl = document.createElement("div");
+          ctrl.className = "product-qty-control";
+          ctrl.setAttribute("data-card-qty-control", variantKey);
+          ctrl.setAttribute("data-product-id", pId);
+          ctrl.setAttribute("role", "group");
+          ctrl.setAttribute("aria-label", `Quantity for ${pName}`);
+          ctrl.innerHTML = `
+            <button type="button" class="product-qty-btn is-dec" data-card-qty-dec="${escapeAttr(variantKey)}" aria-label="Decrease quantity of ${escapeAttr(pName)}">−</button>
+            <span class="product-qty-val" data-card-qty-val aria-live="polite">${qty}</span>
+            <button type="button" class="product-qty-btn is-inc" data-card-qty-inc="${escapeAttr(variantKey)}" aria-label="Increase quantity of ${escapeAttr(pName)}">+</button>
+          `;
+          addBtn.insertAdjacentElement("afterend", ctrl);
+        } else {
+          const valEl = ctrl.querySelector("[data-card-qty-val]");
+          if (valEl) valEl.textContent = String(qty);
+        }
+      } else {
+        addBtn.hidden = false;
+        card.classList.remove("is-in-cart");
+        if (ctrl) ctrl.remove();
+      }
+    });
+  }
+
+  let productQtyControlEventsBound = false;
+  function bindProductQtyControlEvents() {
+    if (productQtyControlEventsBound || typeof document === "undefined") return;
+    productQtyControlEventsBound = true;
+
+    document.addEventListener("click", (e) => {
+      const decBtn = e.target.closest("[data-card-qty-dec]");
+      if (decBtn) {
+        e.preventDefault();
+        cart.updateQty(decBtn.dataset.cardQtyDec, -1);
+        return;
+      }
+
+      const incBtn = e.target.closest("[data-card-qty-inc]");
+      if (incBtn) {
+        e.preventDefault();
+        cart.updateQty(incBtn.dataset.cardQtyInc, 1);
+      }
+    });
+
+    window.addEventListener("storage", (e) => {
+      if (e.key && e.key.startsWith("chipakk_cart_")) {
+        cart.items = cart.load();
+        renderGlobalCart();
+        syncProductQtyControls();
+      }
+    });
+  }
+
   /* =========================================================
      7. PANELS & OVERLAYS (Drawer, Search, Cart)
      ========================================================= */
@@ -1681,18 +1778,6 @@
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape" && activePanel) closePanel();
     });
-
-    // Mobile Drawer
-    const drawer = $("#mobileDrawer");
-    const hamburger = $("#hamburgerBtn");
-    const drawerClose = $("#drawerCloseBtn");
-
-    if (hamburger && drawer) {
-      hamburger.addEventListener("click", () => openPanel(drawer, { trigger: hamburger }));
-    }
-    if (drawerClose) {
-      drawerClose.addEventListener("click", closePanel);
-    }
 
     // Cart Drawer
     const cartDrawer = $("#cartDrawer");
@@ -2110,6 +2195,8 @@
     initHeaderAuth();
     initFooter();
     renderGlobalCart();
+    bindProductQtyControlEvents();
+    syncProductQtyControls();
     const releaseSettings = loader.hold("settings");
     getStoreSettings()
       .catch(err => console.warn("[CHIPAKK] Settings init notice:", err.message))
@@ -2180,6 +2267,7 @@
     getRatingTier,
     renderProductCard,
     renderProductGrid,
+    syncProductQtyControls,
     categoryMediaHtml: catalog.categoryMediaHtml,
     compareAtHtml: catalog.compareAtHtml,
     matchCategoryQuery: catalog.matchCategoryQuery,

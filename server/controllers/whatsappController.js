@@ -80,26 +80,26 @@ const processDueFeedbackHandler = async (req, res) => {
 };
 
 /**
- * Rejects requests that explicitly request Store 1 (CHIPAKK) context,
- * while allowing Store 2 or headerless Meta Cloud API webhook callbacks.
+ * Rejects requests that explicitly request an unknown store context,
+ * while allowing Store 1 (CHIPAKK), Store 2 (THE MARSHANS), or headerless Meta Cloud API webhook callbacks.
  */
 function hasExplicitUnsupportedStoreRequest(req) {
   const headerStore = req.headers['x-store-id'] || req.headers['x-store'];
   if (headerStore !== undefined && headerStore !== null && String(headerStore).trim() !== '') {
     const parsed = parseInt(headerStore, 10);
-    if (parsed !== 2) return true;
+    if (parsed !== 1 && parsed !== 2) return true;
   }
 
   const headerCode = req.headers['x-store-code'];
   if (headerCode && typeof headerCode === 'string') {
     const clean = headerCode.trim().toLowerCase();
-    if (clean !== 'marshans' && clean !== 'themarshans') return true;
+    if (clean !== 'chipakk' && clean !== 'marshans' && clean !== 'themarshans') return true;
   }
 
   const qStore = req.query?.store ?? req.query?.store_id;
   if (qStore !== undefined && qStore !== null && String(qStore).trim() !== '') {
     const cleanQ = String(qStore).trim().toLowerCase();
-    if (cleanQ !== '2' && cleanQ !== 'marshans' && cleanQ !== 'themarshans') return true;
+    if (cleanQ !== '1' && cleanQ !== 'chipakk' && cleanQ !== '2' && cleanQ !== 'marshans' && cleanQ !== 'themarshans') return true;
   }
 
   return false;
@@ -107,11 +107,11 @@ function hasExplicitUnsupportedStoreRequest(req) {
 
 /**
  * GET /api/whatsapp/webhook
- * Public Meta WhatsApp Cloud API webhook verification endpoint for THE MARSHANS (Store ID 2).
+ * Public Meta WhatsApp Cloud API webhook verification endpoint (shared Store IDs 1 & 2).
  */
 const verifyWhatsAppWebhookHandler = (req, res) => {
   if (hasExplicitUnsupportedStoreRequest(req)) {
-    return sendError(res, 'WhatsApp webhook is exclusively active for Store ID 2 (THE MARSHANS).', 403);
+    return sendError(res, 'WhatsApp webhook is active only for Store ID 1 (CHIPAKK) and Store ID 2 (THE MARSHANS).', 403);
   }
 
   const mode = req.query?.['hub.mode'] ?? req.query?.hub?.mode;
@@ -128,13 +128,13 @@ const verifyWhatsAppWebhookHandler = (req, res) => {
 
 /**
  * POST /api/whatsapp/webhook
- * Public Meta WhatsApp Cloud API webhook receiver for THE MARSHANS (Store ID 2).
+ * Public Meta WhatsApp Cloud API webhook receiver (shared Store IDs 1 & 2).
  * Verifies X-Hub-Signature-256 against rawBody using MARSHANS_WHATSAPP_APP_SECRET before processing.
  */
 const handleWhatsAppWebhookHandler = async (req, res) => {
   try {
     if (hasExplicitUnsupportedStoreRequest(req)) {
-      return sendError(res, 'WhatsApp webhook is exclusively active for Store ID 2 (THE MARSHANS).', 403);
+      return sendError(res, 'WhatsApp webhook is active only for Store ID 1 (CHIPAKK) and Store ID 2 (THE MARSHANS).', 403);
     }
 
     const signatureHeader = req.headers['x-hub-signature-256'];

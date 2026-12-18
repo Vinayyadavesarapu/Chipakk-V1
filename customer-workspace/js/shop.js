@@ -210,6 +210,7 @@
     const visibleItems = filtered.slice(0, visibleCount);
 
     grid.innerHTML = renderProductGrid(visibleItems, { isWishlisted: (p) => wishlist.has(p.id) });
+    window.CHIPAKK?.syncProductQtyControls?.();
 
     // Load more button state
     if (loadMoreBtn) {
@@ -263,19 +264,7 @@
         const pId = addBtn.dataset.addToCart;
         const product = allProducts.find(p => p.id === pId);
         if (product) {
-          const triggerAdded = () => {
-            addBtn.classList.add("is-added");
-            const origText = addBtn.innerHTML;
-            addBtn.innerHTML = "Added ✓";
-            setTimeout(() => {
-              addBtn.classList.remove("is-added");
-              addBtn.innerHTML = origText;
-            }, 1200);
-          };
-          const added = cart.addItem(product, 1, { onAdded: triggerAdded });
-          if (added) {
-            triggerAdded();
-          }
+          cart.addItem(product, 1);
         }
         return;
       }

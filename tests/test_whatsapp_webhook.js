@@ -66,14 +66,14 @@ let updateCallCount = 0;
 
 const fakePool = createFakePool([
   [/SELECT TABLE_NAME FROM INFORMATION_SCHEMA\.TABLES/i, () => [[{ TABLE_NAME: 'whatsapp_notification_logs' }]]],
-  [/SELECT id, status, error_message, sent_at FROM whatsapp_notification_logs WHERE meta_message_id = \? AND store_id = 2 LIMIT 1/i, (sql, params) => {
-    const row = mockLogs.find((r) => r.meta_message_id === params[0] && r.store_id === 2);
+  [/SELECT id, store_id, status, error_message, sent_at FROM whatsapp_notification_logs WHERE meta_message_id = \? AND store_id IN \(1, 2\) LIMIT 1/i, (sql, params) => {
+    const row = mockLogs.find((r) => r.meta_message_id === params[0] && (r.store_id === 1 || r.store_id === 2));
     return [[row].filter(Boolean)];
   }],
-  [/UPDATE whatsapp_notification_logs SET status = \?, error_message = \?, sent_at = COALESCE\(sent_at, \?\), updated_at = NOW\(\) WHERE id = \? AND store_id = 2/i, (sql, params) => {
+  [/UPDATE whatsapp_notification_logs SET status = \?, error_message = \?, sent_at = COALESCE\(sent_at, \?\), updated_at = NOW\(\) WHERE id = \? AND store_id = \?/i, (sql, params) => {
     updateCallCount++;
-    const [status, errorMessage, sentAt, id] = params;
-    const row = mockLogs.find((r) => r.id === id && r.store_id === 2);
+    const [status, errorMessage, sentAt, id, storeId] = params;
+    const row = mockLogs.find((r) => r.id === id && r.store_id === storeId);
     if (row) {
       row.status = status;
       row.error_message = errorMessage;
@@ -81,10 +81,10 @@ const fakePool = createFakePool([
     }
     return [{ affectedRows: row ? 1 : 0 }];
   }],
-  [/UPDATE whatsapp_notification_logs SET status = \?, error_message = \?, updated_at = NOW\(\) WHERE id = \? AND store_id = 2/i, (sql, params) => {
+  [/UPDATE whatsapp_notification_logs SET status = \?, error_message = \?, updated_at = NOW\(\) WHERE id = \? AND store_id = \?/i, (sql, params) => {
     updateCallCount++;
-    const [status, errorMessage, id] = params;
-    const row = mockLogs.find((r) => r.id === id && r.store_id === 2);
+    const [status, errorMessage, id, storeId] = params;
+    const row = mockLogs.find((r) => r.id === id && r.store_id === storeId);
     if (row) {
       row.status = status;
       row.error_message = errorMessage;
@@ -222,13 +222,20 @@ async function runTests() {
       assert.strictEqual(noChallengeRes.status, 403);
     });
 
-    await check('1.5 Rejects Store 1 (CHIPAKK) explicit header on GET verification with 403', async () => {
+    await check('1.5 Accepts Store 1 (CHIPAKK) explicit header and rejects unknown store (3) with 403', async () => {
       configureValidEnv();
-      const res = await fetch(
+      const okRes = await fetch(
         `${baseUrl}/api/whatsapp/webhook?hub.mode=subscribe&hub.verify_token=${encodeURIComponent(VERIFY_TOKEN)}&hub.challenge=ch_111`,
         { headers: { 'X-Store-ID': '1' } }
       );
-      assert.strictEqual(res.status, 403);
+      assert.strictEqual(okRes.status, 200);
+      assert.strictEqual(await okRes.text(), 'ch_111');
+
+      const badRes = await fetch(
+        `${baseUrl}/api/whatsapp/webhook?hub.mode=subscribe&hub.verify_token=${encodeURIComponent(VERIFY_TOKEN)}&hub.challenge=ch_111`,
+        { headers: { 'X-Store-ID': '3' } }
+      );
+      assert.strictEqual(badRes.status, 403);
     });
 
     // -------------------------------------------------------------------------
@@ -279,10 +286,21 @@ async function runTests() {
       assert.strictEqual(mockLogs[0].status, 'queued');
     });
 
-    await check('2.3 Rejects Store 1 (CHIPAKK) explicit header on POST with 403', async () => {
+    await check('2.3 Rejects unsupported store (X-Store-ID: 3) on POST with 403 while accepting Store 1', async () => {
       configureValidEnv();
       const rawBody = JSON.stringify(makeMarshansWebhookPayload());
-      const res = await fetch(`${baseUrl}/api/whatsapp/webhook`, {
+      const resBad = await fetch(`${baseUrl}/api/whatsapp/webhook`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Store-ID': '3',
+          'X-Hub-Signature-256': signPayload(rawBody, APP_SECRET)
+        },
+        body: rawBody
+      });
+      assert.strictEqual(resBad.status, 403);
+
+      const resOk = await fetch(`${baseUrl}/api/whatsapp/webhook`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -291,7 +309,7 @@ async function runTests() {
         },
         body: rawBody
       });
-      assert.strictEqual(res.status, 403);
+      assert.strictEqual(resOk.status, 200);
     });
 
     // -------------------------------------------------------------------------
@@ -507,10 +525,11 @@ async function runTests() {
       assert.strictEqual(mockLogs[2].status, 'queued');
     });
 
-    await check('5.2 Store 1 database row is never mutated even with matching MARSHANS account wrapper', async () => {
+    await check('5.2 Store 1 database row updates cleanly on shared account webhook delivery without mutating Store 2 rows', async () => {
       configureValidEnv();
       whatsappService.clearWebhookEventCache();
       const beforeUpdates = updateCallCount;
+      const beforeStore2Status = mockLogs[0].status;
 
       const rawBody = JSON.stringify(makeMarshansWebhookPayload({
         statuses: [{ id: mockLogs[2].meta_message_id, status: 'delivered', timestamp: '1700001100' }]
@@ -525,9 +544,10 @@ async function runTests() {
       });
       assert.strictEqual(res.status, 200);
       const body = await res.json();
-      assert.strictEqual(body.data.statuses_unmatched, 1);
-      assert.strictEqual(updateCallCount, beforeUpdates);
-      assert.strictEqual(mockLogs[2].status, 'queued');
+      assert.strictEqual(body.data.statuses_updated, 1);
+      assert.strictEqual(updateCallCount, beforeUpdates + 1);
+      assert.strictEqual(mockLogs[2].status, 'delivered');
+      assert.strictEqual(mockLogs[0].status, beforeStore2Status);
     });
 
     await check('5.3 getWhatsAppStatus exposes webhook readiness booleans without leaking secrets', async () => {

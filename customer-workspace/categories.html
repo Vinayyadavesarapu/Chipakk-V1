@@ -40,12 +40,14 @@
 
   <link rel="icon" type="image/png" href="assets/images/logo.png" />
   <link rel="stylesheet" href="css/style.css?v=1.2.0" />
+  <link rel="stylesheet" href="css/home-clay.css?v=1.0.0" />
+  <link rel="stylesheet" href="css/storefront-clay.css?v=1.0.0" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link rel="preconnect" href="https://api.chipakk.shop" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Baloo+2:wght@500;600;700;800&family=Archivo+Black&family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
 </head>
-<body>
+<body class="home-clay-ui store-page-categories">
 
   <a class="skip-link" href="#main">Skip to content</a>
 
@@ -76,10 +78,6 @@
       </div>
     </div>
     <div class="header-inner">
-      <button class="btn-icon hamburger" id="hamburgerBtn" aria-label="Open menu" aria-expanded="false" aria-controls="mobileDrawer">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
-      </button>
-
       <a href="index.html" class="logo-link" aria-label="CHIPAKK home">
         <img src="assets/images/logo.png" alt="CHIPAKK" width="180" height="90" />
       </a>
@@ -131,33 +129,6 @@
       </div>
     </div>
   </header>
-
-  <!-- Mobile Drawer -->
-  <nav class="mobile-drawer" id="mobileDrawer" aria-label="Mobile" hidden>
-    <div class="drawer-top">
-      <img src="assets/images/logo.png" alt="CHIPAKK" width="140" height="70" />
-      <button class="panel-close" id="drawerCloseBtn" aria-label="Close menu">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><line x1="5" y1="5" x2="19" y2="19"/><line x1="19" y1="5" x2="5" y2="19"/></svg>
-      </button>
-    </div>
-    <div class="drawer-storefront-switcher">
-      <span class="drawer-store-label">OUR BRANDS</span>
-      <div class="drawer-store-links">
-        <span class="drawer-store-btn is-current">⚡ CHIPAKK</span>
-        <a href="https://themarshans.shop" target="_blank" rel="noopener" class="drawer-store-btn">🪐 THE MARSHANS →</a>
-      </div>
-    </div>
-    <ul class="drawer-nav">
-      <li><a href="index.html">Home</a></li>
-      <li><a href="shop.html">Shop</a></li>
-      <li><a href="custom-stickers.html" class="is-accent">Custom Stickers</a></li>
-      <li><a href="categories.html" class="is-active">Categories</a></li>
-      <li><a href="account.html" id="drawerAccountLink">My Account / Sign In</a></li>
-    </ul>
-    <div class="drawer-cta">
-      <a href="custom-stickers.html" class="btn btn-blue btn-block">Create Your Sticker</a>
-    </div>
-  </nav>
 
   <div class="overlay-backdrop" id="overlayBackdrop" hidden></div>
 
@@ -297,6 +268,30 @@
     </div>
   </aside>
 
+  <!-- Mobile App Bottom Navigation (Mobile <= 767px) -->
+  <nav class="mobile-bottom-nav" id="mobileBottomNav" aria-label="Quick navigation">
+    <a class="mobile-bottom-link" href="index.html">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 10.5L12 3l9 7.5" /><path d="M5 9.5V20a1 1 0 0 0 1 1h4v-6h4v6h4a1 1 0 0 0 1-1V9.5" /></svg>
+      <span>Home</span>
+    </a>
+    <a class="mobile-bottom-link" href="shop.html">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 2L3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4z" /><line x1="3" y1="6" x2="21" y2="6" /><path d="M16 10a4 4 0 0 1-8 0" /></svg>
+      <span>Shop</span>
+    </a>
+    <a class="mobile-bottom-link is-active" href="categories.html" aria-current="page">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5" /><rect x="14" y="3" width="7" height="7" rx="1.5" /><rect x="14" y="14" width="7" height="7" rx="1.5" /><rect x="3" y="14" width="7" height="7" rx="1.5" /></svg>
+      <span>Categories</span>
+    </a>
+    <a class="mobile-bottom-link" href="custom-stickers.html">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9" /><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z" /></svg>
+      <span>Custom</span>
+    </a>
+    <button type="button" class="mobile-bottom-link" id="mobileBottomAccountBtn" aria-label="Account and orders">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" /><circle cx="12" cy="7" r="4" /></svg>
+      <span>Account</span>
+    </button>
+  </nav>
+
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
   <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
@@ -306,5 +301,6 @@
   <script src="js/catalog.js?v=1.2.0"></script>
   <script src="js/app.js?v=1.2.0"></script>
   <script src="js/categories.js?v=1.2.0"></script>
+  <script src="js/home-clay.js?v=1.0.0"></script>
 </body>
 </html>

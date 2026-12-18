@@ -34,9 +34,11 @@ RewriteRule ^js/(admin|api|firebase-config|migration)\.js$ web/js/$1.js [L]
 # Customer stylesheet
 # /css/style.css -> /customer-workspace/css/style.css
 RewriteRule ^css/style\.css$ customer-workspace/css/style.css [L]
+RewriteRule ^css/home-clay\.css$ customer-workspace/css/home-clay.css [L]
+RewriteRule ^css/storefront-clay\.css$ customer-workspace/css/storefront-clay.css [L]
 
 # Customer scripts
-RewriteRule ^js/(app|auth|media|catalog|tax|home|shop|categories|custom-stickers|product|checkout|account|reset-password|countdown)\.js$ customer-workspace/js/$1.js [L]
+RewriteRule ^js/(app|auth|media|catalog|tax|home|home-clay|shop|categories|custom-stickers|product|checkout|account|reset-password|countdown)\.js$ customer-workspace/js/$1.js [L]
 
 # ---------------------------------------------------------
 # 4. CUSTOMER MEDIA ASSETS

@@ -1,8 +1,9 @@
 /**
- * WhatsApp Notification Service — THE MARSHANS (Store ID 2)
+ * WhatsApp Notification Service — Multi-Store (Store ID 1: CHIPAKK, Store ID 2: THE MARSHANS)
  * server/services/whatsappNotificationService.js
  *
- * Implements server-side Meta WhatsApp Cloud API integration for THE MARSHANS.
+ * Implements server-side Meta WhatsApp Cloud API integration using the shared
+ * WhatsApp Business Phone Number & approved Meta templates for both stores.
  *
  * Supported Approved Meta Templates:
  * 1. marshans_order_confirmation  (Triggered on verified Razorpay payment)
@@ -12,12 +13,13 @@
  * 5. marshans_customer_feedback    (Triggered ~24h after confirmed delivery)
  *
  * Architectural & Safety Guarantees:
- * - Multi-Store Isolation: Exclusively activated for Store ID 2. Store ID 1 (CHIPAKK)
- *   is strictly excluded and never receives WhatsApp notifications or THE MARSHANS branding.
+ * - Multi-Store Isolation: Supports Store ID 1 (CHIPAKK) and Store ID 2 (THE MARSHANS)
+ *   on shared Meta Cloud API credentials while preventing cross-store order/customer leaks
+ *   and enforcing brand-specific URLs, currency units, and labels.
  * - Payment Gate: Order confirmation is sent ONLY for verified PAID payments.
  *   Pending and failed payments NEVER receive the order-placed confirmation.
  * - Meta Template Approval Gating: Gated by MARSHANS_WHATSAPP_TEMPLATE_APPROVAL_STATUS.
- *   Live API calls are withheld unless status is 'APPROVED' and MARSHANS_WHATSAPP_ENABLED is true.
+ *   Live API calls are withheld unless status is 'APPROVED' and store WhatsApp toggle is active.
  * - Phone Validation: Normalizes Indian phone numbers (+91, leading 0, 10-digit mobile).
  * - Idempotency & Deduplication: In-memory lock and database unique constraint
  *   (store_id, event_type, order_id, is_custom_forge) prevent duplicate messages.
@@ -30,6 +32,9 @@ const https = require('https');
 const crypto = require('crypto');
 const { pool } = require('../config/database');
 const { normalizeIndianPhoneNumber } = require('../utils/phoneUtils');
+
+// Supported Store IDs sharing the Meta Cloud API number (1 = CHIPAKK, 2 = THE MARSHANS)
+const SUPPORTED_WHATSAPP_STORES = new Set([1, 2]);
 
 // Supported Event Types
 const EVENT_TYPES = {
@@ -68,10 +73,45 @@ function getLockKey(storeId, eventType, orderId, isCustomForge) {
 }
 
 /**
- * Resolves current WhatsApp configuration from environment variables
+ * Resolves store metadata for Store ID 1 (CHIPAKK) or Store ID 2 (THE MARSHANS)
  */
-function getConfig() {
-  const isEnabled = process.env.MARSHANS_WHATSAPP_ENABLED === 'true' || process.env.MARSHANS_WHATSAPP_ENABLED === true;
+function resolveStoreMeta(storeId = 2) {
+  const sId = parseInt(storeId, 10) === 1 ? 1 : 2;
+  if (sId === 1) {
+    const storefrontUrl = (process.env.CHIPAKK_STOREFRONT_URL || 'https://chipakk.shop').replace(/\/$/, '');
+    return {
+      storeId: 1,
+      storeName: 'CHIPAKK',
+      storefrontUrl,
+      orderUrl: `${storefrontUrl}/account.html`,
+      buildReviewUrl: (orderNumber) => `${storefrontUrl}/account.html?review_order=${encodeURIComponent(orderNumber)}`
+    };
+  }
+  const storefrontUrl = (process.env.MARSHANS_STOREFRONT_URL || 'https://themarshans.shop').replace(/\/$/, '');
+  return {
+    storeId: 2,
+    storeName: 'THE MARSHANS',
+    storefrontUrl,
+    orderUrl: `${storefrontUrl}/account/orders`,
+    buildReviewUrl: (orderNumber) => `${storefrontUrl}/review?order=${encodeURIComponent(orderNumber)}`
+  };
+}
+
+/**
+ * Resolves current WhatsApp configuration from environment variables (supports Store 1 & Store 2)
+ */
+function getConfig(storeId = 2) {
+  const sId = parseInt(storeId, 10) === 1 ? 1 : 2;
+  const storeMeta = resolveStoreMeta(sId);
+
+  const marshansEnabled = process.env.MARSHANS_WHATSAPP_ENABLED === 'true' || process.env.MARSHANS_WHATSAPP_ENABLED === true;
+  const rawChipakkToggle = process.env.CHIPAKK_WHATSAPP_ENABLED;
+  // Store 1 inherits active shared sending unless explicitly set to 'false'
+  const chipakkEnabled = rawChipakkToggle === undefined || rawChipakkToggle === ''
+    ? marshansEnabled
+    : (rawChipakkToggle === 'true' || rawChipakkToggle === true);
+  const isEnabled = sId === 1 ? chipakkEnabled : marshansEnabled;
+
   const rawApproval = (process.env.MARSHANS_WHATSAPP_TEMPLATE_APPROVAL_STATUS || 'PENDING').trim().toUpperCase();
   const isApproved = rawApproval === 'APPROVED';
 
@@ -80,16 +120,28 @@ function getConfig() {
   const wabaId = (process.env.MARSHANS_WHATSAPP_WABA_ID || process.env.MARSHANS_WHATSAPP_BUSINESS_ACCOUNT_ID || '').trim();
   const webhookVerifyToken = (process.env.MARSHANS_WHATSAPP_WEBHOOK_VERIFY_TOKEN || '').trim();
   const appSecret = (process.env.MARSHANS_WHATSAPP_APP_SECRET || '').trim();
-  const languageCode = (process.env.MARSHANS_WHATSAPP_TEMPLATE_LANG || 'en').trim();
-  const storefrontUrl = (process.env.MARSHANS_STOREFRONT_URL || 'https://themarshans.shop').replace(/\/$/, '');
+  const languageCode = (
+    (sId === 1 && process.env.CHIPAKK_WHATSAPP_TEMPLATE_LANG) ||
+    process.env.MARSHANS_WHATSAPP_TEMPLATE_LANG ||
+    'en'
+  ).trim();
+  const storefrontUrl = storeMeta.storefrontUrl;
 
-  const templates = {
+  const sharedTemplates = {
     [EVENT_TYPES.ORDER_CONFIRMATION]: (process.env.MARSHANS_WHATSAPP_TEMPLATE_ORDER_CONFIRMATION || process.env.MARSHANS_WHATSAPP_TEMPLATE_NAME || 'marshans_order_confirmation').trim(),
     [EVENT_TYPES.SHIPPING_UPDATE]: (process.env.MARSHANS_WHATSAPP_TEMPLATE_SHIPPING_UPDATE || 'marshans_shipping_update').trim(),
     [EVENT_TYPES.OUT_FOR_DELIVERY]: (process.env.MARSHANS_WHATSAPP_TEMPLATE_OUT_FOR_DELIVERY || 'marshans_out_for_delivery').trim(),
     [EVENT_TYPES.ORDER_DELIVERED]: (process.env.MARSHANS_WHATSAPP_TEMPLATE_ORDER_DELIVERED || 'marshans_order_delivered').trim(),
     [EVENT_TYPES.CUSTOMER_FEEDBACK]: (process.env.MARSHANS_WHATSAPP_TEMPLATE_CUSTOMER_FEEDBACK || 'marshans_customer_feedback').trim()
   };
+
+  const templates = sId === 1 ? {
+    [EVENT_TYPES.ORDER_CONFIRMATION]: (process.env.CHIPAKK_WHATSAPP_TEMPLATE_ORDER_CONFIRMATION || sharedTemplates[EVENT_TYPES.ORDER_CONFIRMATION]).trim(),
+    [EVENT_TYPES.SHIPPING_UPDATE]: (process.env.CHIPAKK_WHATSAPP_TEMPLATE_SHIPPING_UPDATE || sharedTemplates[EVENT_TYPES.SHIPPING_UPDATE]).trim(),
+    [EVENT_TYPES.OUT_FOR_DELIVERY]: (process.env.CHIPAKK_WHATSAPP_TEMPLATE_OUT_FOR_DELIVERY || sharedTemplates[EVENT_TYPES.OUT_FOR_DELIVERY]).trim(),
+    [EVENT_TYPES.ORDER_DELIVERED]: (process.env.CHIPAKK_WHATSAPP_TEMPLATE_ORDER_DELIVERED || sharedTemplates[EVENT_TYPES.ORDER_DELIVERED]).trim(),
+    [EVENT_TYPES.CUSTOMER_FEEDBACK]: (process.env.CHIPAKK_WHATSAPP_TEMPLATE_CUSTOMER_FEEDBACK || sharedTemplates[EVENT_TYPES.CUSTOMER_FEEDBACK]).trim()
+  } : sharedTemplates;
 
   const hasCredentials = Boolean(phoneNumberId && accessToken);
   const isSendingActive = isEnabled && isApproved && hasCredentials;
@@ -104,6 +156,8 @@ function getConfig() {
   }
 
   return {
+    storeId: sId,
+    storeName: storeMeta.storeName,
     isEnabled,
     approvalStatus: rawApproval,
     isApproved,
@@ -117,16 +171,19 @@ function getConfig() {
     appSecret,
     languageCode,
     storefrontUrl,
+    orderUrl: storeMeta.orderUrl,
+    buildReviewUrl: storeMeta.buildReviewUrl,
     templates
   };
 }
 
 /**
- * Checks if live outbound sending is active for Store 2
+ * Checks if live outbound sending is active for Store 1 (CHIPAKK) or Store 2 (THE MARSHANS)
  */
 function isSendingActive(storeId) {
-  if (parseInt(storeId, 10) !== 2) return false;
-  const cfg = getConfig();
+  const sId = parseInt(storeId, 10);
+  if (!SUPPORTED_WHATSAPP_STORES.has(sId)) return false;
+  const cfg = getConfig(sId);
   return cfg.isSendingActive;
 }
 
@@ -154,28 +211,30 @@ function resolveCustomerName(order) {
 
 /**
  * Formats rupee amount string from order data
+ * Store 1 (CHIPAKK) stores total_price in whole rupees; Store 2 (THE MARSHANS) in paise.
  */
-function formatOrderTotalRupees(order, isCustomForge = false) {
+function formatOrderTotalRupees(order, isCustomForge = false, storeId = null) {
   if (!order) return '₹0';
   if (order.total_price_rupees !== undefined) {
     return `₹${Number(order.total_price_rupees).toLocaleString('en-IN')}`;
   }
+  const sId = parseInt(storeId !== null ? storeId : (order.store_id ?? 2), 10);
   const rawTotal = parseInt(order.total_price, 10) || 0;
-  // Store 2 prices are in paise
-  const rupees = Math.round(rawTotal / 100);
+  const rupees = sId === 1 ? Math.round(rawTotal) : Math.round(rawTotal / 100);
   return `₹${rupees.toLocaleString('en-IN')}`;
 }
 
 /**
- * Formats payment method for customer notification
+ * Formats payment method for customer notification, tagging CHIPAKK brand for Store 1.
  */
-function formatPaymentMethod(paymentMethod) {
+function formatPaymentMethod(paymentMethod, storeId = 2) {
   const method = String(paymentMethod || '').trim().toUpperCase();
-  if (method === 'UPI') return 'UPI (Prepaid)';
-  if (method === 'CARD') return 'Debit/Credit Card (Prepaid)';
-  if (method === 'NETBANKING') return 'Net Banking (Prepaid)';
-  if (method === 'RAZORPAY' || method === 'ONLINE') return 'Online Payment (Prepaid)';
-  return 'Prepaid';
+  let label = 'Prepaid';
+  if (method === 'UPI') label = 'UPI (Prepaid)';
+  else if (method === 'CARD') label = 'Debit/Credit Card (Prepaid)';
+  else if (method === 'NETBANKING') label = 'Net Banking (Prepaid)';
+  else if (method === 'RAZORPAY' || method === 'ONLINE') label = 'Online Payment (Prepaid)';
+  return parseInt(storeId, 10) === 1 ? `CHIPAKK — ${label}` : label;
 }
 
 /**
@@ -298,17 +357,18 @@ async function logNotificationRecord({
 /**
  * Builds Meta Cloud API template parameters according to template event type
  */
-function buildTemplateBodyParameters(eventType, order, isCustomForge = false, extraData = {}) {
+function buildTemplateBodyParameters(eventType, order, isCustomForge = false, extraData = {}, storeId = null) {
+  const sId = parseInt(storeId !== null ? storeId : (order?.store_id ?? 2), 10) === 1 ? 1 : 2;
   const customerName = resolveCustomerName(order);
   const orderNumber = String(order.order_number || '');
-  const cfg = getConfig();
-  const orderUrl = `${cfg.storefrontUrl}/account/orders`;
+  const cfg = getConfig(sId);
+  const orderUrl = cfg.orderUrl;
 
   switch (eventType) {
     case EVENT_TYPES.ORDER_CONFIRMATION: {
-      const orderTotal = formatOrderTotalRupees(order, isCustomForge);
-      const paymentMethod = formatPaymentMethod(order.payment_method);
-      const paymentStatus = 'Paid';
+      const orderTotal = formatOrderTotalRupees(order, isCustomForge, sId);
+      const paymentMethod = formatPaymentMethod(order.payment_method, sId);
+      const paymentStatus = sId === 1 ? 'Paid (CHIPAKK)' : 'Paid';
       return [
         { type: 'text', text: customerName },
         { type: 'text', text: orderNumber },
@@ -320,7 +380,7 @@ function buildTemplateBodyParameters(eventType, order, isCustomForge = false, ex
     }
 
     case EVENT_TYPES.SHIPPING_UPDATE: {
-      const courier = (extraData.courier || order.courier || 'Velocity Express').trim();
+      const courier = (extraData.courier || order.courier || (sId === 1 ? 'CHIPAKK Partner Courier' : 'Velocity Express')).trim();
       const trackingNo = (extraData.tracking_no || order.tracking_no || orderNumber).trim();
       const trackingUrl = extraData.tracking_url || orderUrl;
       return [
@@ -360,7 +420,7 @@ function buildTemplateBodyParameters(eventType, order, isCustomForge = false, ex
     }
 
     case EVENT_TYPES.CUSTOMER_FEEDBACK: {
-      const reviewUrl = `${cfg.storefrontUrl}/review?order=${encodeURIComponent(orderNumber)}`;
+      const reviewUrl = cfg.buildReviewUrl(orderNumber);
       return [
         { type: 'text', text: customerName },
         { type: 'text', text: orderNumber },
@@ -465,13 +525,13 @@ async function dispatchNotification({
   try {
     const sId = parseInt(storeId, 10);
 
-    // 1. Multi-Store Isolation Gate: Exclusively for Store 2 (THE MARSHANS)
-    if (sId !== 2) {
+    // 1. Multi-Store Isolation Gate: Only Store 1 (CHIPAKK) and Store 2 (THE MARSHANS)
+    if (!SUPPORTED_WHATSAPP_STORES.has(sId)) {
       return {
         success: true,
         status: 'skipped',
         reason: 'STORE_ISOLATION_EXCLUDED',
-        message: 'WhatsApp notifications are exclusively active for Store ID 2 (THE MARSHANS).'
+        message: 'WhatsApp notifications are active only for Store ID 1 (CHIPAKK) and Store ID 2 (THE MARSHANS).'
       };
     }
 
@@ -481,6 +541,24 @@ async function dispatchNotification({
         status: 'skipped',
         reason: 'ORDER_DATA_MISSING',
         message: 'Order data is required to dispatch WhatsApp notification.'
+      };
+    }
+
+    if (order.store_id !== undefined && order.store_id !== null && parseInt(order.store_id, 10) !== sId) {
+      return {
+        success: true,
+        status: 'skipped',
+        reason: 'STORE_ISOLATION_MISMATCH',
+        message: `Order store (${order.store_id}) does not match dispatch target store (${sId}).`
+      };
+    }
+
+    if (order.whatsapp_opt_in === false || order.whatsapp_opt_out === true || order.whatsapp_opt_out === 1) {
+      return {
+        success: true,
+        status: 'skipped',
+        reason: 'CUSTOMER_OPTED_OUT',
+        message: 'Customer opted out of WhatsApp order notifications.'
       };
     }
 
@@ -541,11 +619,11 @@ async function dispatchNotification({
         };
       }
 
-      // 5. Check configuration and gating
-      const cfg = getConfig();
+      // 5. Check configuration and gating for this store
+      const cfg = getConfig(sId);
       const templateName = cfg.templates[eventType];
       const customerName = resolveCustomerName(order);
-      const parameters = buildTemplateBodyParameters(eventType, order, isCustomForge, extraData);
+      const parameters = buildTemplateBodyParameters(eventType, order, isCustomForge, extraData, sId);
       const metaPayload = buildMetaMessagePayload({
         recipientPhone,
         templateName,
@@ -661,7 +739,7 @@ async function dispatchNotification({
 async function notifyOrderConfirmation({ order, orderId, storeId = 2, isCustomForge = false, paymentUpdated = false }) {
   try {
     const sId = parseInt(storeId, 10);
-    if (sId !== 2) {
+    if (!SUPPORTED_WHATSAPP_STORES.has(sId)) {
       return { success: true, status: 'skipped', reason: 'STORE_ISOLATION_EXCLUDED' };
     }
 
@@ -698,7 +776,7 @@ async function notifyOrderConfirmation({ order, orderId, storeId = 2, isCustomFo
 async function notifyShippingUpdate({ order, orderId, storeId = 2, isCustomForge = false, trackingInfo = {} }) {
   try {
     const sId = parseInt(storeId, 10);
-    if (sId !== 2) {
+    if (!SUPPORTED_WHATSAPP_STORES.has(sId)) {
       return { success: true, status: 'skipped', reason: 'STORE_ISOLATION_EXCLUDED' };
     }
 
@@ -723,7 +801,7 @@ async function notifyShippingUpdate({ order, orderId, storeId = 2, isCustomForge
 async function notifyOutForDelivery({ order, orderId, storeId = 2, isCustomForge = false }) {
   try {
     const sId = parseInt(storeId, 10);
-    if (sId !== 2) {
+    if (!SUPPORTED_WHATSAPP_STORES.has(sId)) {
       return { success: true, status: 'skipped', reason: 'STORE_ISOLATION_EXCLUDED' };
     }
 
@@ -747,7 +825,7 @@ async function notifyOutForDelivery({ order, orderId, storeId = 2, isCustomForge
 async function notifyOrderDelivered({ order, orderId, storeId = 2, isCustomForge = false, deliveryDate = null }) {
   try {
     const sId = parseInt(storeId, 10);
-    if (sId !== 2) {
+    if (!SUPPORTED_WHATSAPP_STORES.has(sId)) {
       return { success: true, status: 'skipped', reason: 'STORE_ISOLATION_EXCLUDED' };
     }
 
@@ -772,7 +850,7 @@ async function notifyOrderDelivered({ order, orderId, storeId = 2, isCustomForge
         if (recipientPhone) {
           const numOrderId = parseInt(orderId || order.id, 10);
           const orderNumber = String(order.order_number || '');
-          const cfg = getConfig();
+          const cfg = getConfig(sId);
           const templateName = cfg.templates[EVENT_TYPES.CUSTOMER_FEEDBACK];
 
           await logNotificationRecord({
@@ -809,7 +887,7 @@ async function notifyOrderDelivered({ order, orderId, storeId = 2, isCustomForge
 async function notifyCustomerFeedback({ order, orderId, storeId = 2, isCustomForge = false }) {
   try {
     const sId = parseInt(storeId, 10);
-    if (sId !== 2) {
+    if (!SUPPORTED_WHATSAPP_STORES.has(sId)) {
       return { success: true, status: 'skipped', reason: 'STORE_ISOLATION_EXCLUDED' };
     }
 
@@ -848,20 +926,21 @@ async function processDueFeedbackNotifications() {
 
     for (const row of dueRows) {
       try {
+        const rowStoreId = parseInt(row.store_id, 10) || 2;
         let order = null;
         if (row.is_custom_forge) {
           const { getCustomForgeOrderByIdInternal } = require('./customForgeService');
           order = await getCustomForgeOrderByIdInternal(row.order_id);
         } else {
           const { getOrderById } = require('./orderService');
-          order = await getOrderById(row.order_id, 2);
+          order = await getOrderById(row.order_id, rowStoreId);
         }
 
         if (order) {
           await dispatchNotification({
             order,
             orderId: row.order_id,
-            storeId: 2,
+            storeId: rowStoreId,
             isCustomForge: Boolean(row.is_custom_forge),
             eventType: EVENT_TYPES.CUSTOMER_FEEDBACK
           });
@@ -883,7 +962,8 @@ async function processDueFeedbackNotifications() {
  * Returns safe diagnostic information for the Admin Panel
  */
 async function getWhatsAppStatus() {
-  const cfg = getConfig();
+  const cfg = getConfig(2);
+  const chipakkCfg = getConfig(1);
   let recentLogs = [];
   const hasTable = await checkTableExists();
 
@@ -903,9 +983,30 @@ async function getWhatsAppStatus() {
   }
 
   return {
-    service: 'marshans-whatsapp-cloud-api',
+    service: 'shared-whatsapp-cloud-api',
     store_id: 2,
     store_name: 'THE MARSHANS',
+    supported_stores: [1, 2],
+    stores: {
+      1: {
+        store_id: 1,
+        store_name: 'CHIPAKK',
+        is_enabled: chipakkCfg.isEnabled,
+        is_active: chipakkCfg.isSendingActive,
+        activation_state: chipakkCfg.activationState,
+        storefront_url: chipakkCfg.storefrontUrl,
+        templates: chipakkCfg.templates
+      },
+      2: {
+        store_id: 2,
+        store_name: 'THE MARSHANS',
+        is_enabled: cfg.isEnabled,
+        is_active: cfg.isSendingActive,
+        activation_state: cfg.activationState,
+        storefront_url: cfg.storefrontUrl,
+        templates: cfg.templates
+      }
+    },
     activation_state: cfg.activationState,
     is_active: cfg.isSendingActive,
     template_approval_status: cfg.approvalStatus,
@@ -1099,9 +1200,9 @@ async function processWebhookStatusItem(statusItem, accountMeta = {}) {
 
   try {
     const [rows] = await pool.execute(
-      `SELECT id, status, error_message, sent_at
+      `SELECT id, store_id, status, error_message, sent_at
        FROM whatsapp_notification_logs
-       WHERE meta_message_id = ? AND store_id = 2
+       WHERE meta_message_id = ? AND store_id IN (1, 2)
        LIMIT 1`,
       [wamid]
     );
@@ -1111,6 +1212,7 @@ async function processWebhookStatusItem(statusItem, accountMeta = {}) {
     }
 
     const existing = rows[0];
+    const rowStoreId = parseInt(existing.store_id, 10) === 1 ? 1 : 2;
     const currentStatus = String(existing.status || '').trim().toLowerCase();
 
     if (currentStatus === incomingStatus) {
@@ -1137,19 +1239,19 @@ async function processWebhookStatusItem(statusItem, accountMeta = {}) {
       await pool.execute(
         `UPDATE whatsapp_notification_logs
          SET status = ?, error_message = ?, sent_at = COALESCE(sent_at, ?), updated_at = NOW()
-         WHERE id = ? AND store_id = 2`,
-        [incomingStatus, errorMessage, sentAtValue, existing.id]
+         WHERE id = ? AND store_id = ?`,
+        [incomingStatus, errorMessage, sentAtValue, existing.id, rowStoreId]
       );
     } else {
       await pool.execute(
         `UPDATE whatsapp_notification_logs
          SET status = ?, error_message = ?, updated_at = NOW()
-         WHERE id = ? AND store_id = 2`,
-        [incomingStatus, errorMessage, existing.id]
+         WHERE id = ? AND store_id = ?`,
+        [incomingStatus, errorMessage, existing.id, rowStoreId]
       );
     }
 
-    return { outcome: 'updated', meta_message_id: wamid, status: incomingStatus };
+    return { outcome: 'updated', meta_message_id: wamid, store_id: rowStoreId, status: incomingStatus };
   } catch (err) {
     console.warn('[WhatsApp Webhook] Status log update warning:', err.message);
     return { outcome: 'error', meta_message_id: wamid, status: incomingStatus };

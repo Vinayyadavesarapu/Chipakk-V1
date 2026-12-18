@@ -117,7 +117,7 @@ const invoiceService = require('../server/services/invoiceService');
 
 const buyer = { uid: 'u1', email: 'u@x.com' };
 const addr = (state = 'Maharashtra') => ({ name: 'Test User', phone: '9876543210', address: '12 Some Street', city: 'Pune', state, pincode: '411001' });
-const place = (items, state, extra = {}) => orderService.createCustomerOrder({ items, shipping_address: addr(state), store_id: 1, payment_method: 'COD', ...extra }, buyer);
+const place = (items, state, extra = {}) => orderService.createCustomerOrder({ items, shipping_address: addr(state), store_id: 1, payment_method: 'ONLINE', ...extra }, buyer);
 const lastOrder = () => db.orders[db.orders.length - 1];
 const lastItems = (n) => db.items.slice(-n);
 
@@ -374,7 +374,7 @@ const lastItems = (n) => db.items.slice(-n);
   /* ======================= 7. THE MARSHANS (Store 2, integer paise) ======================= */
   await test('MARSHANS', 'Store 2: paise money model unchanged, trade name THE MARSHANS, GST inactive (0 tax)', async () => {
     resetDb();
-    await orderService.createCustomerOrder({ items: [{ product_id: 10, quantity: 1 }], shipping_address: addr('Maharashtra'), store_id: 2, payment_method: 'COD' }, buyer);
+    await orderService.createCustomerOrder({ items: [{ product_id: 10, quantity: 1 }], shipping_address: addr('Maharashtra'), store_id: 2, payment_method: 'ONLINE' }, buyer);
     const o = lastOrder(); const it = lastItems(1)[0];
     assert.strictEqual(o.store_id, 2); assert.strictEqual(o.subtotal, 129900); assert.strictEqual(o.shipping_charge, 8000); assert.strictEqual(o.total_price, 137900, 'paise, not rupees');
     assert.strictEqual(o.tax_amount, 0);
@@ -405,7 +405,7 @@ const lastItems = (n) => db.items.slice(-n);
     const again = await invoiceService.issueInvoice(o1, { now: IST('2026-07-01T10:00:00Z') }); assert.strictEqual(again.invoice_number, 'CHP/26-27/000001'); assert.strictEqual(again.already_issued, true); assert.strictEqual(db.invoices.length, 3, 'no duplicate invoice');
     assert.strictEqual(new Set(db.invoices.map((i) => i.invoice_number)).size, 3);
     await place([{ product_id: 5, quantity: 1 }], 'Maharashtra'); const d = await invoiceService.issueInvoice(db.orders[3].id, { now: IST('2027-04-02T05:00:00Z') }); assert.strictEqual(d.invoice_number, 'CHP/27-28/000001', 'a new financial year restarts the sequence');
-    await orderService.createCustomerOrder({ items: [{ product_id: 10, quantity: 1 }], shipping_address: addr('Maharashtra'), store_id: 2, payment_method: 'COD' }, buyer);
+    await orderService.createCustomerOrder({ items: [{ product_id: 10, quantity: 1 }], shipping_address: addr('Maharashtra'), store_id: 2, payment_method: 'ONLINE' }, buyer);
     const m = await invoiceService.issueInvoice(db.orders[4].id, { now: IST('2026-06-15T10:00:00Z') }); assert.strictEqual(m.invoice_number, 'MRS/26-27/000001', 'THE MARSHANS has its own series under the same registration');
   });
   await test('INVOICE', 'the invoice carries supplier legal name, trade name, GSTIN, HSN, taxable value, rate, CGST/SGST or IGST and reconciles', async () => {
@@ -426,7 +426,7 @@ const lastItems = (n) => db.items.slice(-n);
     assert.strictEqual(inv.totals_rupees.total_value, 180);
   });
   await test('INVOICE', 'Store 2 invoice keeps paise as the unit and also gives rupee figures', async () => {
-    resetDb(); await orderService.createCustomerOrder({ items: [{ product_id: 10, quantity: 1 }], shipping_address: addr('Delhi'), store_id: 2, payment_method: 'COD' }, buyer);
+    resetDb(); await orderService.createCustomerOrder({ items: [{ product_id: 10, quantity: 1 }], shipping_address: addr('Delhi'), store_id: 2, payment_method: 'ONLINE' }, buyer);
     const inv = await invoiceService.issueInvoice(lastOrder().id, { now: IST('2026-08-01T10:00:00Z') });
     assert.strictEqual(inv.money_unit, 'paise'); assert.strictEqual(inv.totals.total_value, 137900); assert.strictEqual(inv.totals_rupees.total_value, 1379); assert.strictEqual(inv.supplier.trade_name, 'THE MARSHANS');
   });

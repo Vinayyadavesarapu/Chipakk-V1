@@ -565,15 +565,15 @@ function assertBalancedHtml(html, label) {
   });
   await test('SHIPPING', 'server order: ₹315 gross - ₹35 coupon = ₹280 net still ships FREE; total = 280', async () => {
     dbState.inserts.orders = null; dbState.inserts.items.length = 0;
-    await orderService.createCustomerOrder({ items: [{ product_id: 1, quantity: 3 }], shipping_address: addr, coupon_code: 'FLAT35', store_id: 1, payment_method: 'COD' }, buyer);
+    await orderService.createCustomerOrder({ items: [{ product_id: 1, quantity: 3 }], shipping_address: addr, coupon_code: 'FLAT35', store_id: 1, payment_method: 'ONLINE' }, buyer);
     const o = dbState.inserts.orders;
     assert.strictEqual(o.subtotal, 315); assert.strictEqual(o.discount_total, 35); assert.strictEqual(o.shipping_charge, 0); assert.strictEqual(o.total_price, 280);
   });
   await test('SHIPPING', 'server order: ₹299 -> ₹50 shipping; ₹300 -> free (gross)', async () => {
     dbState.products[1].price = 299; dbState.products[2].price = 300;
-    await orderService.createCustomerOrder({ items: [{ product_id: 1, quantity: 1 }], shipping_address: addr, store_id: 1, payment_method: 'COD' }, buyer);
+    await orderService.createCustomerOrder({ items: [{ product_id: 1, quantity: 1 }], shipping_address: addr, store_id: 1, payment_method: 'ONLINE' }, buyer);
     assert.strictEqual(dbState.inserts.orders.shipping_charge, 50); assert.strictEqual(dbState.inserts.orders.total_price, 349);
-    await orderService.createCustomerOrder({ items: [{ product_id: 2, quantity: 1 }], shipping_address: addr, store_id: 1, payment_method: 'COD' }, buyer);
+    await orderService.createCustomerOrder({ items: [{ product_id: 2, quantity: 1 }], shipping_address: addr, store_id: 1, payment_method: 'ONLINE' }, buyer);
     assert.strictEqual(dbState.inserts.orders.shipping_charge, 0); assert.strictEqual(dbState.inserts.orders.total_price, 300);
     dbState.products[1].price = 105; dbState.products[2].price = 15;
   });
@@ -582,7 +582,7 @@ function assertBalancedHtml(html, label) {
     const coupons = [null, { code: 'FLAT35', type: 'fixed', value: 35 }];
     for (const sub of subtotals) for (const cp of coupons) {
       dbState.products[1].price = sub; dbState.inserts.orders = null;
-      await orderService.createCustomerOrder({ items: [{ product_id: 1, quantity: 1 }], shipping_address: addr, coupon_code: cp ? cp.code : null, store_id: 1, payment_method: 'COD' }, buyer);
+      await orderService.createCustomerOrder({ items: [{ product_id: 1, quantity: 1 }], shipping_address: addr, coupon_code: cp ? cp.code : null, store_id: 1, payment_method: 'ONLINE' }, buyer);
       const o = dbState.inserts.orders;
       const { tools, sf } = loadCheckout([item({ price: sub, qty: 1 })]); setStoreSettings(sf, { freeShippingThreshold: 300, shippingFee: 50, gstRate: 18 });
       if (cp) tools.setAppliedCoupon({ discountType: 'fixed', discountValue: 35, discountRupees: Math.min(35, sub), minOrderValueRupees: 0, maxDiscountRupees: null });
@@ -617,17 +617,17 @@ function assertBalancedHtml(html, label) {
   });
   await test('GST', 'order snapshot: GST inactive yields ₹0 tax and order succeeds without supplier requirement', async () => {
     dbState.products[1].price = 355; dbState.inserts.orders = null; // >= ₹300 => free shipping, total == 355
-    await orderService.createCustomerOrder({ items: [{ product_id: 1, quantity: 1 }], shipping_address: { ...addr, state: 'Maharashtra' }, store_id: 1, payment_method: 'COD' }, buyer);
+    await orderService.createCustomerOrder({ items: [{ product_id: 1, quantity: 1 }], shipping_address: { ...addr, state: 'Maharashtra' }, store_id: 1, payment_method: 'ONLINE' }, buyer);
     let o = dbState.inserts.orders;
     assert.strictEqual(o.total_price, 355); assert.strictEqual(o.tax_amount, 0); assert.strictEqual(o.cgst_amount + o.sgst_amount, 0); assert.strictEqual(o.igst_amount, 0);
     try {
-      await orderService.createCustomerOrder({ items: [{ product_id: 1, quantity: 1 }], shipping_address: { ...addr, state: 'Delhi' }, store_id: 1, payment_method: 'COD' }, buyer);
+      await orderService.createCustomerOrder({ items: [{ product_id: 1, quantity: 1 }], shipping_address: { ...addr, state: 'Delhi' }, store_id: 1, payment_method: 'ONLINE' }, buyer);
       o = dbState.inserts.orders; assert.strictEqual(o.tax_amount, 0); assert.strictEqual(o.cgst_amount, 0); assert.strictEqual(o.sgst_amount, 0); assert.strictEqual(o.igst_amount, 0);
     } finally { dbState.products[1].price = 105; }
   });
   await test('GST', 'stored units: CHIPAKK order money is whole rupees; Razorpay boundary is the only x100', async () => {
     dbState.inserts.orders = null;
-    await orderService.createCustomerOrder({ items: [{ product_id: 2, quantity: 1 }], shipping_address: addr, store_id: 1, payment_method: 'COD' }, buyer);
+    await orderService.createCustomerOrder({ items: [{ product_id: 2, quantity: 1 }], shipping_address: addr, store_id: 1, payment_method: 'ONLINE' }, buyer);
     assert.strictEqual(dbState.inserts.orders.total_price, 65); // ₹15 + ₹50 shipping, stored as 65 (not 6500)
     const paymentSrc = fs.readFileSync(path.join(ROOT, 'server/services/paymentService.js'), 'utf8');
     assert.ok(/isStore2 \? rawTotalPrice : \(rawTotalPrice \* 100\)/.test(paymentSrc), 'x100 only for store 1 at the gateway boundary');

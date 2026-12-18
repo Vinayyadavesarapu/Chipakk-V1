@@ -61,7 +61,7 @@ const MIN_ITEM_QUANTITY = 1;
 const MAX_ITEM_QUANTITY = 10000;
 const MAX_ORDER_ITEMS = 50;
 const MAX_ORDER_TOTAL_RUPEES = 50000;
-const ALLOWED_PAYMENT_METHODS = ['COD', 'UPI', 'CARD', 'NETBANKING', 'ONLINE', 'WALLET'];
+const ALLOWED_PAYMENT_METHODS = ['RAZORPAY', 'ONLINE', 'UPI', 'CARD', 'NETBANKING', 'WALLET'];
 
 const CUSTOM_STICKER_TIERS = {
   10: 499,
@@ -632,15 +632,16 @@ const updateOrderStatus = async (id, status, options = {}) => {
 
   const updatedOrder = await getOrderById(numId, options.store_id);
 
-  // Trigger WhatsApp lifecycle notifications for Store 2
-  if (updatedOrder && parseInt(updatedOrder.store_id, 10) === 2) {
+  // Trigger WhatsApp lifecycle notifications for Store 1 (CHIPAKK) and Store 2 (THE MARSHANS)
+  const notifyStoreId = updatedOrder ? parseInt(updatedOrder.store_id, 10) : null;
+  if (updatedOrder && (notifyStoreId === 1 || notifyStoreId === 2)) {
     try {
       const whatsappNotificationService = require('./whatsappNotificationService');
       if (normalizedStatus === 'SHIPPED') {
         whatsappNotificationService.notifyShippingUpdate({
           order: updatedOrder,
           orderId: numId,
-          storeId: 2,
+          storeId: notifyStoreId,
           isCustomForge: false,
           trackingInfo: {
             courier: updatedOrder.courier,
@@ -651,14 +652,14 @@ const updateOrderStatus = async (id, status, options = {}) => {
         whatsappNotificationService.notifyOutForDelivery({
           order: updatedOrder,
           orderId: numId,
-          storeId: 2,
+          storeId: notifyStoreId,
           isCustomForge: false
         }).catch(() => {});
       } else if (normalizedStatus === 'DELIVERED') {
         whatsappNotificationService.notifyOrderDelivered({
           order: updatedOrder,
           orderId: numId,
-          storeId: 2,
+          storeId: notifyStoreId,
           isCustomForge: false
         }).catch(() => {});
       }
@@ -709,14 +710,15 @@ const updateOrderShipping = async (id, shippingData = {}, storeId = null) => {
 
   const updatedOrder = await getOrderById(numId, storeId);
 
-  // Trigger WhatsApp shipping update for Store 2 if courier/tracking is provided
-  if (updatedOrder && parseInt(updatedOrder.store_id, 10) === 2 && (safeCourier || safeTrackingNo)) {
+  // Trigger WhatsApp shipping update for Store 1 & Store 2 if courier/tracking is provided
+  const shipStoreId = updatedOrder ? parseInt(updatedOrder.store_id, 10) : null;
+  if (updatedOrder && (shipStoreId === 1 || shipStoreId === 2) && (safeCourier || safeTrackingNo)) {
     try {
       const whatsappNotificationService = require('./whatsappNotificationService');
       whatsappNotificationService.notifyShippingUpdate({
         order: updatedOrder,
         orderId: numId,
-        storeId: 2,
+        storeId: shipStoreId,
         isCustomForge: false,
         trackingInfo: {
           courier: safeCourier,
@@ -764,8 +766,9 @@ const createCustomerOrder = async (orderPayload, firebaseUser) => {
   } = orderPayload || {};
 
   const activeStoreId = parseInt(orderPayload?.store_id, 10) === 2 ? 2 : 1;
-  if (activeStoreId === 2 && String(payment_method || '').toUpperCase() === 'COD') {
-    const err = new Error('THE MARSHANS does not offer Cash on Delivery. Please pay securely using Razorpay.');
+  if (String(payment_method || '').trim().toUpperCase() === 'COD') {
+    const storeName = activeStoreId === 2 ? 'THE MARSHANS' : 'CHIPAKK';
+    const err = new Error(`${storeName} does not offer Cash on Delivery. Please pay securely using Razorpay.`);
     err.statusCode = 400;
     throw err;
   }
@@ -1226,13 +1229,14 @@ const createCustomerOrder = async (orderPayload, firebaseUser) => {
       throw err;
     }
 
-    if (activeStoreId === 2 && String(payment_method || '').toUpperCase() === 'COD') {
-      const err = new Error('THE MARSHANS does not offer Cash on Delivery. Please pay securely using Razorpay.');
+    if (String(payment_method || '').trim().toUpperCase() === 'COD') {
+      const storeName = activeStoreId === 2 ? 'THE MARSHANS' : 'CHIPAKK';
+      const err = new Error(`${storeName} does not offer Cash on Delivery. Please pay securely using Razorpay.`);
       err.statusCode = 400;
       throw err;
     }
 
-    const defaultPaymentMethod = activeStoreId === 2 ? 'ONLINE' : 'COD';
+    const defaultPaymentMethod = 'ONLINE';
     const rawPaymentMethod = String(payment_method || defaultPaymentMethod).toUpperCase();
     const safePaymentMethod = ALLOWED_PAYMENT_METHODS.includes(rawPaymentMethod)
       ? rawPaymentMethod
@@ -1503,14 +1507,14 @@ const createCustomerOrder = async (orderPayload, firebaseUser) => {
 
     const createdOrder = await getOrderById(orderId, activeStoreId);
 
-    // Asynchronously dispatch WhatsApp order confirmation for Store 2 if paid (non-blocking)
-    if (activeStoreId === 2) {
+    // Asynchronously dispatch WhatsApp order confirmation for Store 1 & Store 2 if paid (non-blocking)
+    if (activeStoreId === 1 || activeStoreId === 2) {
       try {
         const whatsappNotificationService = require('./whatsappNotificationService');
         whatsappNotificationService.notifyOrderConfirmation({
           order: createdOrder,
           orderId,
-          storeId: 2,
+          storeId: activeStoreId,
           isCustomForge: false
         }).catch(() => {});
       } catch (_) {}

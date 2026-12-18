@@ -666,16 +666,16 @@ const verifyPayment = async (params, firebaseUser, reqStoreId) => {
     connection.release();
   }
 
-  // Asynchronously dispatch WhatsApp order confirmation for Store 2 verified payment
-  if (orderStoreId === 2) {
+  // Asynchronously dispatch WhatsApp order confirmation for verified payment (Store 1 & Store 2)
+  if (orderStoreId === 1 || orderStoreId === 2) {
     try {
       const whatsappNotificationService = require('./whatsappNotificationService');
       const orderService = require('./orderService');
-      const updatedOrder = await orderService.getOrderById(order.id, 2).catch(() => null);
+      const updatedOrder = await orderService.getOrderById(order.id, orderStoreId).catch(() => null);
       whatsappNotificationService.notifyOrderConfirmation({
         order: updatedOrder || order,
         orderId: order.id,
-        storeId: 2,
+        storeId: orderStoreId,
         isCustomForge: false,
         paymentUpdated: true
       }).catch(() => {});
@@ -901,15 +901,16 @@ const handleWebhook = async (rawBody, signatureHeader) => {
       await connection.commit();
       console.log(`[Payment Webhook] Successfully reconciled order #${order.order_number} to PAID.`);
 
-      if (isStore2) {
+      const webhookStoreId = parseInt(order.store_id, 10) || 1;
+      if (webhookStoreId === 1 || webhookStoreId === 2) {
         try {
           const whatsappNotificationService = require('./whatsappNotificationService');
           const orderService = require('./orderService');
-          const updatedOrder = await orderService.getOrderById(order.id, 2).catch(() => null);
+          const updatedOrder = await orderService.getOrderById(order.id, webhookStoreId).catch(() => null);
           whatsappNotificationService.notifyOrderConfirmation({
             order: updatedOrder || order,
             orderId: order.id,
-            storeId: 2,
+            storeId: webhookStoreId,
             isCustomForge: false,
             paymentUpdated: true
           }).catch(() => {});

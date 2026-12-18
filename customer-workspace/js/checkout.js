@@ -28,7 +28,7 @@
 
   let appliedCoupon = null;
   let selectedShipping = "standard"; // "standard" or "express"
-  let selectedPayment = "upi";
+  let selectedPayment = "ONLINE";
   let isSubmitting = false;
   let pendingOnlineOrder = null;
   let activeIdempotencyKey = null;
@@ -361,22 +361,13 @@
 
   function initShippingAndPayment() {
     selectedShipping = "standard";
+    selectedPayment = "ONLINE";
 
     // Shipping options
     const standardRadio = $("#shipStandard");
     standardRadio?.addEventListener("change", () => {
       selectedShipping = "standard";
       renderCheckoutSummary();
-    });
-
-    // Payment method cards
-    const paymentCards = $$(".payment-card");
-    paymentCards.forEach(card => {
-      card.addEventListener("click", () => {
-        paymentCards.forEach(c => c.classList.remove("is-active"));
-        card.classList.add("is-active");
-        selectedPayment = card.dataset.paymentMethod || "upi";
-      });
     });
   }
 
@@ -471,10 +462,10 @@
       // 5. Single-flight submission guard — lock immediately before any asynchronous operations
       isSubmitting = true;
       placeBtn.disabled = true;
-      placeBtn.textContent = selectedPayment === "cod" ? "Placing Order…" : "Initiating Payment…";
+      placeBtn.textContent = "Initiating Payment…";
 
       // If customer previously created an order that is pending online payment and hasn't changed cart/address, reuse it!
-      if (selectedPayment !== "cod" && pendingOnlineOrder && pendingOnlineOrder.id) {
+      if (pendingOnlineOrder && pendingOnlineOrder.id) {
         await launchOnlinePayment(pendingOnlineOrder, {
           name,
           email,
@@ -500,7 +491,7 @@
                 showToast(`"${item.name}" is currently out of stock.`, "error");
                 isSubmitting = false;
                 placeBtn.disabled = false;
-                placeBtn.textContent = "Place Order 🚀";
+                placeBtn.textContent = "Pay Now";
                 return;
               }
               if (liveProd && typeof liveProd.price === 'number' && liveProd.price !== item.price) {
@@ -514,7 +505,7 @@
               showToast("Some item prices updated. Please review your total.", "info");
               isSubmitting = false;
               placeBtn.disabled = false;
-              placeBtn.textContent = "Place Order 🚀";
+              placeBtn.textContent = "Pay Now";
               return;
             }
           }
@@ -575,7 +566,7 @@
           showToast(errMsg, "error");
           isSubmitting = false;
           placeBtn.disabled = false;
-          placeBtn.textContent = "Place Order 🚀";
+          placeBtn.textContent = "Pay Now";
           return;
         }
 
@@ -588,49 +579,29 @@
           city,
           state,
           pin: cleanPin,
-          paymentPreference: selectedPayment,
+          paymentPreference: "ONLINE",
           updatedAt: new Date().toISOString()
         };
         try {
           localStorage.setItem("chipakk_shipping_address_v1", JSON.stringify(shippingAddressSnapshot));
         } catch (err) {}
 
-        // 8. Handle Payment Method: COD vs Online Gateway
-        if (selectedPayment === "cod") {
-          // Cash on Delivery — Clear cart and show COD confirmation
-          cart.clear();
-          isSubmitting = false;
-          pendingOnlineOrder = null;
-          activeIdempotencyKey = null;
-          placeBtn.disabled = false;
-          placeBtn.textContent = "Place Order 🚀";
-          showConfirmationModal(realOrder, {
-            isCod: true,
-            customerName: name,
-            customerPhone: cleanPhone,
-            city,
-            state,
-            cleanPin
-          });
-        } else {
-          // Store created online order for retry deduplication
-          pendingOnlineOrder = realOrder;
-          // Online Payment (UPI, Card, Net Banking) via Razorpay
-          await launchOnlinePayment(realOrder, {
-            name,
-            email,
-            phone: cleanPhone,
-            city,
-            state,
-            cleanPin
-          });
-        }
+        // 8. Online Payment via Razorpay Standard Checkout
+        pendingOnlineOrder = realOrder;
+        await launchOnlinePayment(realOrder, {
+          name,
+          email,
+          phone: cleanPhone,
+          city,
+          state,
+          cleanPin
+        });
       } catch (orderErr) {
         console.error("Order placement error:", orderErr);
         showToast(extractCheckoutErrorMessage(orderErr, "Network error while placing order."), "error");
         isSubmitting = false;
         placeBtn.disabled = false;
-        placeBtn.textContent = "Place Order 🚀";
+        placeBtn.textContent = "Pay Now";
       }
     });
 
@@ -665,7 +636,7 @@
             });
             isSubmitting = false;
             placeBtn.disabled = false;
-            placeBtn.textContent = "Place Order 🚀";
+            placeBtn.textContent = "Pay Now";
             return;
           }
           throw new Error((payRes && payRes.error) || (paymentData && paymentData.error) || "Unable to initiate payment with gateway.");
@@ -804,7 +775,7 @@
         console.error("Payment initiation error:", payErr);
         isSubmitting = false;
         placeBtn.disabled = false;
-        placeBtn.textContent = "Place Order 🚀";
+        placeBtn.textContent = "Pay Now";
         showToast(payErr.message || "Failed to start payment.", "error");
         showConfirmationModal(realOrder, {
           isFailed: true,

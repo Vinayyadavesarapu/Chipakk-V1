@@ -346,49 +346,92 @@
     // Initial price & availability sync
     updatePriceAndAvailability();
 
-    // Quantity Counter
+    // Synchronized Cart Quantity Control for the Product Detail Page
     const qtyValEl = $("#qtyVal");
+    const addBtn = $("#addToCartBtn");
+    const buyBtn = $("#buyNowBtn");
+    const actionsRow = document.querySelector(".product-actions-row");
+    const activeVariantKey = typeof cart.computeVariantKey === "function"
+      ? cart.computeVariantKey(currentProduct)
+      : "";
+
+    function syncPdpCartControl() {
+      const cartItem = activeVariantKey && typeof cart.getItemByVariantKey === "function"
+        ? cart.getItemByVariantKey(activeVariantKey)
+        : null;
+      const inCartQty = cartItem ? cartItem.qty : 0;
+
+      if (inCartQty > 0) {
+        quantity = inCartQty;
+        if (qtyValEl) qtyValEl.textContent = String(inCartQty);
+        if (addBtn) addBtn.hidden = true;
+        if (actionsRow) actionsRow.classList.add("is-in-cart");
+      } else {
+        if (quantity < 1) quantity = 1;
+        if (qtyValEl) qtyValEl.textContent = String(quantity);
+        if (addBtn) addBtn.hidden = false;
+        if (actionsRow) actionsRow.classList.remove("is-in-cart");
+      }
+    }
+
+    syncPdpCartControl();
+    window.addEventListener("chipakk-cart-updated", syncPdpCartControl);
+
+    // Quantity Counter (adjusts live cart item when in cart, or pending qty before adding)
     $("#qtyDecBtn")?.addEventListener("click", () => {
-      if (quantity > 1) {
+      const cartItem = activeVariantKey && typeof cart.getItemByVariantKey === "function"
+        ? cart.getItemByVariantKey(activeVariantKey)
+        : null;
+      if (cartItem) {
+        if (cartItem.qty <= 1) {
+          quantity = 1;
+        }
+        cart.updateQty(activeVariantKey, -1);
+      } else if (quantity > 1) {
         quantity--;
         if (qtyValEl) qtyValEl.textContent = String(quantity);
       }
     });
     $("#qtyIncBtn")?.addEventListener("click", () => {
-      quantity++;
-      if (qtyValEl) qtyValEl.textContent = String(quantity);
+      const cartItem = activeVariantKey && typeof cart.getItemByVariantKey === "function"
+        ? cart.getItemByVariantKey(activeVariantKey)
+        : null;
+      if (cartItem) {
+        cart.updateQty(activeVariantKey, 1);
+      } else {
+        quantity++;
+        if (qtyValEl) qtyValEl.textContent = String(quantity);
+      }
     });
 
     // Add to Cart Button
-    const addBtn = $("#addToCartBtn");
     if (addBtn) {
       addBtn.onclick = () => {
         if (addBtn.disabled) return;
-        const triggerAdded = () => {
-          addBtn.textContent = "Added to Cart ✓";
-          setTimeout(() => {
-            updatePriceAndAvailability();
-          }, 1400);
-        };
-
         const added = cart.addItem(currentProduct, quantity, {
           price: currentProduct.price,
-          onAdded: triggerAdded
+          onAdded: syncPdpCartControl
         });
         if (added) {
-          triggerAdded();
+          syncPdpCartControl();
         }
       };
     }
 
     // Buy Now Button
-    const buyBtn = $("#buyNowBtn");
     if (buyBtn) {
       buyBtn.onclick = () => {
         if (buyBtn.disabled) return;
         const proceedToCheckout = () => {
           window.location.href = "checkout.html";
         };
+        const existingInCart = activeVariantKey && typeof cart.getItemByVariantKey === "function"
+          ? cart.getItemByVariantKey(activeVariantKey)
+          : null;
+        if (existingInCart && existingInCart.qty > 0) {
+          proceedToCheckout();
+          return;
+        }
         const added = cart.addItem(currentProduct, quantity, {
           price: currentProduct.price,
           onAdded: proceedToCheckout
@@ -438,6 +481,7 @@
     const related = [...sameCategory, ...rest].slice(0, 4);
 
     grid.innerHTML = renderProductGrid(related, { isWishlisted: (p) => wishlist.has(p.id), priorityCount: 0 });
+    window.CHIPAKK?.syncProductQtyControls?.();
 
     grid.addEventListener("click", (e) => {
       // Add to cart delegation
@@ -446,15 +490,7 @@
         const pId = btn.dataset.addToCart || btn.dataset.quickAdd;
         const target = all.find(x => String(x.id) === String(pId));
         if (target) {
-          const triggerAdded = () => {
-            const origHtml = btn.innerHTML;
-            btn.textContent = "Added ✓";
-            setTimeout(() => { btn.innerHTML = origHtml; }, 1200);
-          };
-          const added = cart.addItem(target, 1, { onAdded: triggerAdded });
-          if (added) {
-            triggerAdded();
-          }
+          cart.addItem(target, 1);
         }
       }
 

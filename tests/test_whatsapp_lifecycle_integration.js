@@ -49,38 +49,62 @@ async function runTestSuite() {
     // -------------------------------------------------------------------------
     // SUITE 1: STORE ISOLATION & BOUNDARY ENFORCEMENT
     // -------------------------------------------------------------------------
-    console.log('--- SUITE 1: STORE ISOLATION & BOUNDARY ENFORCEMENT ---');
+    console.log('--- SUITE 1: MULTI-STORE ROUTING & ISOLATION ENFORCEMENT ---');
 
-    check('1.1 Store 1 (CHIPAKK) is rejected by isSendingActive', () => {
+    check('1.1 Store 1 (CHIPAKK) and Store 2 (THE MARSHANS) share active credentials while unknown stores are rejected', () => {
       process.env.MARSHANS_WHATSAPP_ENABLED = 'true';
       process.env.MARSHANS_WHATSAPP_TEMPLATE_APPROVAL_STATUS = 'APPROVED';
       process.env.MARSHANS_WHATSAPP_PHONE_NUMBER_ID = 'test_phone_id';
       process.env.MARSHANS_WHATSAPP_ACCESS_TOKEN = 'test_access_token';
 
-      assert.strictEqual(whatsappService.isSendingActive(1), false);
+      assert.strictEqual(whatsappService.isSendingActive(1), true);
+      assert.strictEqual(whatsappService.isSendingActive(2), true);
+      assert.strictEqual(whatsappService.isSendingActive(3), false);
       assert.strictEqual(whatsappService.isSendingActive(null), false);
     });
 
-    await asyncCheck('1.2 notifyOrderConfirmation strictly skips Store 1 orders', async () => {
+    await asyncCheck('1.2 Store mismatch (Store 2 order dispatched as Store 1) is strictly rejected', async () => {
       const res = await whatsappService.notifyOrderConfirmation({
-        order: { id: 101, store_id: 1, payment_status: 'paid' },
+        order: { id: 101, store_id: 2, payment_status: 'paid' },
         orderId: 101,
         storeId: 1
       });
       assert.strictEqual(res.success, true);
       assert.strictEqual(res.status, 'skipped');
-      assert.strictEqual(res.reason, 'STORE_ISOLATION_EXCLUDED');
+      assert.strictEqual(res.reason, 'STORE_ISOLATION_MISMATCH');
     });
 
-    await asyncCheck('1.3 notifyShippingUpdate strictly skips Store 1 orders', async () => {
-      const res = await whatsappService.notifyShippingUpdate({
-        order: { id: 102, store_id: 1 },
-        orderId: 102,
+    await asyncCheck('1.3 Store 1 (CHIPAKK) whole-rupee formatting & brand identity in parameters', async () => {
+      const chipakkOrder = {
+        id: 103,
+        store_id: 1,
+        order_number: 'CHP-2026-103',
+        customer_name: 'Neha Verma',
+        total_price: 250, // Whole rupees (₹250, NOT paise)
+        payment_method: 'ONLINE',
+        payment_status: 'paid'
+      };
+      const params = whatsappService.buildTemplateBodyParameters(
+        whatsappService.EVENT_TYPES.ORDER_CONFIRMATION,
+        chipakkOrder,
+        false,
+        {},
+        1
+      );
+      assert.strictEqual(params[0].text, 'Neha Verma');
+      assert.strictEqual(params[1].text, 'CHP-2026-103');
+      assert.strictEqual(params[2].text, '₹250');
+      assert.ok(params[3].text.includes('CHIPAKK'), 'Payment method label must identify CHIPAKK');
+      assert.ok(params[4].text.includes('CHIPAKK'), 'Status label must identify CHIPAKK');
+      assert.ok(params[5].text.includes('chipakk.shop/account.html'), 'Order URL must route to CHIPAKK storefront');
+
+      const pendingChipakk = await whatsappService.notifyOrderConfirmation({
+        order: { id: 104, store_id: 1, payment_status: 'pending' },
+        orderId: 104,
         storeId: 1
       });
-      assert.strictEqual(res.success, true);
-      assert.strictEqual(res.status, 'skipped');
-      assert.strictEqual(res.reason, 'STORE_ISOLATION_EXCLUDED');
+      assert.strictEqual(pendingChipakk.status, 'skipped');
+      assert.strictEqual(pendingChipakk.reason, 'PAYMENT_NOT_PAID');
     });
 
     // -------------------------------------------------------------------------
