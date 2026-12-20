@@ -2036,7 +2036,7 @@ const createStore2DirectOrder = async ({ payload = {}, firebaseUser = null, gues
       shippingSubsidyPaise: isCod ? (quote.cod_subsidy_paise || 0) : (quote.prepaid_subsidy_paise || 0),
       paymentMethod: isCod ? 'COD' : 'ONLINE',
       paymentStatus: 'pending',
-      customerNotes
+      customerNotes: customer_notes
     });
 
     await connection.commit();

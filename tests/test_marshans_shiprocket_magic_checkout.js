@@ -1766,3 +1766,176 @@ test('24. Regression: custom_forge_order_status_history uses real column "note" 
 
   assert.equal(recordedHistorySql.length >= 6, true, 'All Custom Forge history paths must be exercised with schema column "note"');
 });
+
+test('25. MARSHANS_COD_CUSTOM_FORGE_ALLOWED=true enables Lady Justice COD within ₹10,000 while keeping QC/ready_to_ship dispatch safeguards & Store 1 isolation', async () => {
+  process.env.MARSHANS_COD_ENABLED = 'true';
+  process.env.MARSHANS_COD_CUSTOM_FORGE_ALLOWED = 'true';
+  process.env.MARSHANS_COD_MAX_AMOUNT_PAISE = '1000000';
+  process.env.MARSHANS_CUSTOMER_SHIPPING_FEE_PAISE = '8000';
+  process.env.MARSHANS_CUSTOMER_COD_FEE_PAISE = '4000';
+  process.env.MARSHANS_SHIPROCKET_EMAIL = 'api@themarshans.shop';
+  process.env.MARSHANS_SHIPROCKET_PASSWORD = 'secret-password';
+  process.env.MARSHANS_SHIPROCKET_PICKUP_PINCODE = '500090';
+  shiprocketService.clearCaches();
+
+  const pol = magicCheckoutService.getStore2CodPolicy();
+  assert.equal(pol.customForgeAllowed, true);
+
+  let srCodFlag = 1;
+  let srCreateCalls = 0;
+  global.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes('/v1/external/auth/login')) return { ok: true, status: 200, json: async () => ({ token: 'tok-cf-cod' }) };
+    if (u.includes('/v1/external/courier/serviceability')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          data: {
+            available_courier_companies: [
+              { courier_company_id: 24, courier_name: 'Delhivery Surface 5kg', freight_charge: 95, cod: srCodFlag, cod_charges: 45, etd: 'Dec 24, 2026' }
+            ]
+          }
+        })
+      };
+    }
+    if (u.includes('/v1/external/orders/create/adhoc')) {
+      srCreateCalls += 1;
+      return { ok: true, status: 200, json: async () => ({ order_id: 991122, shipment_id: 882211, courier_name: 'Delhivery Surface 5kg' }) };
+    }
+    return { ok: true, status: 200, json: async () => ({}) };
+  };
+
+  let insertedCfOrderParams = null;
+  let updatedProdStatus = null;
+  const mockConn = {
+    async beginTransaction() {},
+    async commit() {},
+    async rollback() {},
+    release() {},
+    async execute(sql, params) {
+      const q = String(sql);
+      if (q.includes('INFORMATION_SCHEMA.COLUMNS')) return [[{ COLUMN_NAME: 'cod_fee' }, { COLUMN_NAME: 'actual_shipping_cost' }, { COLUMN_NAME: 'actual_cod_cost' }, { COLUMN_NAME: 'shipping_subsidy' }, { COLUMN_NAME: 'checkout_session_id' }, { COLUMN_NAME: 'coupon_code' }, { COLUMN_NAME: 'discount_total' }, { COLUMN_NAME: 'second_customer_name' }]];
+      if (q.includes('FROM custom_forge_products WHERE slug =')) return [[{ id: 1, name: 'Lady Justice' }]];
+      if (q.includes('FROM custom_forge_product_variants')) return [[{ id: 2, product_id: 1, product_name: 'Lady Justice', variant_sku: 'MRSH-CF-LJ-1FT', size_label: '1 FT', height_mm: 305, price: 369900, custom_mode_allowed: 1, active: 1 }]];
+      if (q.includes('SELECT id, email, name, phone FROM users')) return [[{ id: 55, email: 'guest@example.com', name: 'Rahul', phone: '9876543210' }]];
+      if (q.includes('INSERT INTO custom_forge_orders')) {
+        insertedCfOrderParams = params;
+        return [{ insertId: 909 }];
+      }
+      if (q.includes('INSERT INTO custom_forge_order_items')) return [{ insertId: 1201 }];
+      if (q.includes('FROM custom_forge_orders WHERE (id = ? OR order_number = ?)')) {
+        return [[{ id: 909, order_number: 'CF-MRSH-2026-COD1', production_status: 'order_placed', payment_status: 'pending', payment_method: 'COD' }]];
+      }
+      if (q.includes('UPDATE custom_forge_orders SET production_status = ?')) {
+        updatedProdStatus = params[0];
+        return [{ affectedRows: 1 }];
+      }
+      return [[]];
+    }
+  };
+  pool.getConnection = async () => mockConn;
+  pool.execute = async (sql, params) => {
+    const q = String(sql);
+    if (q.includes('INFORMATION_SCHEMA.COLUMNS')) return [[{ COLUMN_NAME: 'cod_fee' }, { COLUMN_NAME: 'shiprocket_order_id' }, { COLUMN_NAME: 'shiprocket_shipment_id' }, { COLUMN_NAME: 'awb_code' }, { COLUMN_NAME: 'courier_name' }, { COLUMN_NAME: 'shiprocket_status' }]];
+    if (q.includes('FROM custom_forge_products WHERE slug =')) return [[{ id: 1, name: 'Lady Justice' }]];
+    if (q.includes('FROM custom_forge_product_variants')) return [[{ id: 2, product_id: 1, product_name: 'Lady Justice', variant_sku: 'MRSH-CF-LJ-1FT', size_label: '1 FT', height_mm: 305, price: 369900, custom_mode_allowed: 1, active: 1 }]];
+    if (q.includes('SELECT * FROM custom_forge_orders WHERE id = ? AND store_id = 2')) {
+      return [[{
+        id: 909,
+        store_id: 2,
+        order_number: 'CF-MRSH-2026-COD1',
+        customer_name: 'Rahul',
+        customer_email: 'rahul@example.com',
+        customer_phone: '9876543210',
+        shipping_address: JSON.stringify({ name: 'Rahul', phone: '9876543210', address_line1: 'Flat 101', city: 'Hyderabad', state: 'Telangana', pincode: '500001', country: 'India' }),
+        subtotal: 369900,
+        shipping_charge: 8000,
+        cod_fee: 4000,
+        discount_total: 0,
+        total_price: 381900,
+        payment_method: 'COD',
+        payment_status: 'pending',
+        production_status: updatedProdStatus || 'order_placed'
+      }]];
+    }
+    if (q.includes('FROM custom_forge_order_items')) {
+      return [[{ product_name_snapshot: 'Lady Justice', size_label_snapshot: '1 FT', variant_sku_snapshot: 'MRSH-CF-LJ-1FT', unit_price: 369900, quantity: 1 }]];
+    }
+    return [{ affectedRows: 1 }];
+  };
+
+  // A. Eligible 1 FT Lady Justice quote returns cod_available: true, ₹80 + ₹40
+  const rCfOk = makeMockRes();
+  await magicCheckoutController.quoteDeliveryHandler(
+    { storeId: 2, headers: {}, body: { pincode: '500001', state: 'Telangana', custom_forge_items: [{ variant_id: 2, quantity: 1, custom_mode: 0 }], subtotal_paise: 369900, allow_cod: true } },
+    rCfOk,
+    (e) => { throw e; }
+  );
+  assert.equal(rCfOk.out.statusCode, 200);
+  assert.equal(rCfOk.out.body.data.serviceable, true);
+  assert.equal(rCfOk.out.body.data.cod_available, true);
+  assert.equal(rCfOk.out.body.data.shipping_fee_rupees, 80);
+  assert.equal(rCfOk.out.body.data.cod_fee_rupees, 40);
+
+  // B. Over ₹10,000 Custom Forge quote still enforces COD cap (cod_limit_exceeded)
+  const rCfCap = makeMockRes();
+  await magicCheckoutController.quoteDeliveryHandler(
+    { storeId: 2, headers: {}, body: { pincode: '500001', state: 'Telangana', custom_forge_items: [{ variant_id: 2, quantity: 3, custom_mode: 0 }], subtotal_paise: 1109700, allow_cod: true } },
+    rCfCap,
+    (e) => { throw e; }
+  );
+  assert.equal(rCfCap.out.statusCode, 200);
+  assert.equal(rCfCap.out.body.data.cod_available, false);
+  assert.equal(rCfCap.out.body.data.cod_unavailable_reason, 'cod_limit_exceeded');
+
+  // C. Shiprocket PIN with cod=0 still hides COD even when MARSHANS_COD_CUSTOM_FORGE_ALLOWED=true
+  srCodFlag = 0;
+  const rPinNoCod = makeMockRes();
+  await magicCheckoutController.quoteDeliveryHandler(
+    { storeId: 2, headers: {}, body: { pincode: '799001', state: 'Tripura', custom_forge_items: [{ variant_id: 2, quantity: 1, custom_mode: 0 }], subtotal_paise: 369900, allow_cod: true } },
+    rPinNoCod,
+    (e) => { throw e; }
+  );
+  assert.equal(rPinNoCod.out.body.data.serviceable, true);
+  assert.equal(rPinNoCod.out.body.data.cod_available, false);
+  srCodFlag = 1;
+
+  // D. Direct Custom Forge COD order creation: payable = ₹3,699 + ₹80 + ₹40 = ₹3,819 & Shiprocket dispatch deferred while order_placed
+  const created = await magicCheckoutService.createStore2DirectOrder({
+    payload: {
+      customer_email: 'rahul@example.com',
+      customer_name: 'Rahul',
+      customer_phone: '9876543210',
+      payment_method: 'COD',
+      custom_forge_items: [{ variant_id: 2, quantity: 1, custom_mode: 0 }],
+      shipping_address: {
+        name: 'Rahul',
+        phone: '9876543210',
+        address_line1: 'Flat 101, Example Street',
+        city: 'Hyderabad',
+        state: 'Telangana',
+        pincode: '500001'
+      }
+    }
+  });
+  assert.equal(created.is_custom_forge, true);
+  assert.equal(created.payment_method, 'COD');
+  assert.equal(created.payment_status, 'pending');
+  assert.equal(created.shipping_charge_paise, 8000);
+  assert.equal(created.cod_fee_paise, 4000);
+  assert.equal(created.total_price_paise, 381900);
+  assert.equal(created.shiprocket_synced, false, 'Custom Forge COD must NOT dispatch Shiprocket before ready_to_ship');
+  assert.equal(srCreateCalls, 0);
+  assert.ok(insertedCfOrderParams && insertedCfOrderParams.includes('COD'));
+
+  // E. Admin advancing confirmed Custom Forge COD order to ready_to_ship triggers Shiprocket dispatch
+  const customForgeService = require('../server/services/customForgeService');
+  await customForgeService.updateCustomForgeOrderStatus(909, { status: 'ready_to_ship', note: 'QC passed' }, { role: 'admin', email: 'ops@themarshans.shop' });
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(updatedProdStatus, 'ready_to_ship');
+  assert.equal(srCreateCalls, 1, 'Advancing confirmed COD Custom Forge order to ready_to_ship must trigger Shiprocket dispatch');
+
+  // Restore defaults
+  delete process.env.MARSHANS_COD_CUSTOM_FORGE_ALLOWED;
+});
