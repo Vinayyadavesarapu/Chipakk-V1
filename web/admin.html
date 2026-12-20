@@ -2852,8 +2852,12 @@
                         <small class="form-hint" style="margin-top: 4px;">Update order lifecycle state (Pending → Processing → Shipped → Delivered / Cancelled).</small>
                     </div>
                     <div style="margin-top: 6px;"><strong>Payment Status:</strong> <span id="ord-detail-pay-status"
-                            class="status-badge"></span></div>
+                            class="status-badge"></span>
+                        <button id="ord-issue-refund-btn" class="retro-btn"
+                            style="display: none; margin-left: 8px; padding: 2px 8px; font-size: 0.72rem; background: #dc2626; color: #fff;">ISSUE REFUND</button>
+                    </div>
                     <div id="ord-detail-pay-meta" style="margin-top: 4px; font-size: 0.8rem; color: #555;"></div>
+                    <div id="ord-detail-refund-meta" style="display: none; margin-top: 4px; font-size: 0.78rem; color: #b91c1c; font-weight: bold;"></div>
                     <div style="margin-top: 6px;"><strong>Total Amount:</strong> <strong id="ord-detail-total"
                             style="font-size: 1.1rem; color: #059669;"></strong></div>
                 </div>
@@ -2939,12 +2943,33 @@
                     </div>
                 </div>
 
-                <div style="display: flex; gap: 12px; margin-top: 15px; align-items: center;">
+                <div style="display: flex; flex-wrap: wrap; gap: 12px; margin-top: 15px; align-items: center;">
                     <button id="save-ord-shipment-btn" class="retro-btn retro-btn-primary">SAVE COURIER
                         TRACKING</button>
                     <a id="track-shipment-external-btn" href="#" target="_blank" class="retro-btn"
                         style="display: none; background: #2563eb; color: #fff; text-decoration: none;">🔗 TRACK
                         SHIPMENT</a>
+                </div>
+
+                <!-- Store 2 (THE MARSHANS) Shiprocket Operations Console -->
+                <div id="ord-shiprocket-ops-panel" style="display: none; margin-top: 16px; padding: 12px; background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 4px;">
+                    <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 10px;">
+                        <strong style="font-size: 0.82rem; color: #0f172a;">🚀 SHIPROCKET DISPATCH &amp; LOGISTICS (STORE 2)</strong>
+                        <span id="ord-sr-status-badge" class="status-badge" style="background: #e2e8f0; color: #0f172a;">NOT SYNCED</span>
+                    </div>
+                    <div id="ord-sr-meta-grid" style="display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 8px; font-size: 0.78rem; margin-bottom: 10px;"></div>
+                    <div id="ord-sr-gate-note" style="display: none; font-size: 0.76rem; color: #b45309; background: #fffbeb; border: 1px solid #fcd34d; padding: 6px 8px; margin-bottom: 10px;"></div>
+                    <div style="display: flex; flex-wrap: wrap; gap: 8px; align-items: center;">
+                        <button id="ord-sr-dispatch-btn" class="retro-btn" style="padding: 4px 10px; font-size: 0.75rem; background: #0f172a; color: #fff;">DISPATCH TO SHIPROCKET</button>
+                        <button id="ord-sr-awb-btn" class="retro-btn" style="padding: 4px 10px; font-size: 0.75rem; background: #2563eb; color: #fff;">ASSIGN AWB</button>
+                        <button id="ord-sr-pickup-btn" class="retro-btn" style="padding: 4px 10px; font-size: 0.75rem; background: #7c3aed; color: #fff;">SCHEDULE PICKUP</button>
+                        <button id="ord-sr-label-btn" class="retro-btn" style="padding: 4px 10px; font-size: 0.75rem; background: #059669; color: #fff;">GENERATE LABEL</button>
+                        <button id="ord-sr-manifest-btn" class="retro-btn" style="padding: 4px 10px; font-size: 0.75rem; background: #0d9488; color: #fff;">MANIFEST</button>
+                        <button id="ord-sr-track-btn" class="retro-btn" style="padding: 4px 10px; font-size: 0.75rem; background: #334155; color: #fff;">REFRESH TRACKING</button>
+                        <button id="ord-sr-cancel-btn" class="retro-btn" style="padding: 4px 10px; font-size: 0.75rem; background: #dc2626; color: #fff;">CANCEL SHIPMENT</button>
+                        <a id="ord-sr-label-link" href="#" target="_blank" rel="noopener noreferrer" class="retro-btn" style="display: none; padding: 4px 10px; font-size: 0.75rem; background: #1d4ed8; color: #fff; text-decoration: none;">⬇ OPEN LABEL</a>
+                        <a id="ord-sr-manifest-link" href="#" target="_blank" rel="noopener noreferrer" class="retro-btn" style="display: none; padding: 4px 10px; font-size: 0.75rem; background: #0f766e; color: #fff; text-decoration: none;">⬇ OPEN MANIFEST</a>
+                    </div>
                 </div>
             </div>
         </div>
@@ -3260,9 +3285,37 @@
                         <div>Subtotal: <span id="cf-detail-subtotal"></span></div>
                         <div id="cf-detail-discount-row" style="display: none; color: #15803d; font-weight: bold;">Coupon Discount <span id="cf-detail-coupon-code" style="font-size: 0.75rem; background: #dcfce7; padding: 1px 4px; border-radius: 2px;"></span>: <span id="cf-detail-discount"></span></div>
                         <div>Shipping Fee: <span id="cf-detail-shipping"></span></div>
+                        <div id="cf-detail-cod-row" style="display: none;">COD Handling Fee: <span id="cf-detail-cod-fee"></span></div>
                         <div style="font-size: 1.05rem; font-weight: 900; color: #059669; margin-top: 4px;">Total: <span id="cf-detail-total"></span></div>
-                        <div>Payment Status: <span id="cf-detail-pay-status" class="status-badge"></span></div>
+                        <div style="margin-top: 4px;">
+                            Payment Status: <span id="cf-detail-pay-status" class="status-badge"></span>
+                            <button id="cf-issue-refund-btn" class="retro-btn"
+                                style="display: none; margin-left: 8px; padding: 2px 8px; font-size: 0.72rem; background: #dc2626; color: #fff;">ISSUE REFUND</button>
+                        </div>
+                        <div id="cf-detail-pay-meta" style="margin-top: 4px; font-size: 0.78rem; color: #555;"></div>
+                        <div id="cf-detail-refund-meta" style="display: none; margin-top: 4px; font-size: 0.78rem; color: #b91c1c; font-weight: bold;"></div>
                     </div>
+                </div>
+            </div>
+
+            <!-- Custom Forge Shiprocket Operations Console (Only enabled at ready_to_ship) -->
+            <div id="cf-shiprocket-ops-panel" class="retro-panel" style="background: #f8fafc; margin-bottom: 15px; border-top: 3px solid #0284c7;">
+                <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 10px;">
+                    <strong style="font-size: 0.84rem; color: #0f172a;">🚀 SHIPROCKET DISPATCH &amp; LOGISTICS</strong>
+                    <span id="cf-sr-status-badge" class="status-badge" style="background: #e2e8f0; color: #0f172a;">NOT SYNCED</span>
+                </div>
+                <div id="cf-sr-meta-grid" style="display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 8px; font-size: 0.78rem; margin-bottom: 10px;"></div>
+                <div id="cf-sr-gate-note" style="display: none; font-size: 0.76rem; color: #b45309; background: #fffbeb; border: 1px solid #fcd34d; padding: 6px 8px; margin-bottom: 10px;"></div>
+                <div style="display: flex; flex-wrap: wrap; gap: 8px; align-items: center;">
+                    <button id="cf-sr-dispatch-btn" class="retro-btn" style="padding: 4px 10px; font-size: 0.75rem; background: #0f172a; color: #fff;">DISPATCH TO SHIPROCKET</button>
+                    <button id="cf-sr-awb-btn" class="retro-btn" style="padding: 4px 10px; font-size: 0.75rem; background: #2563eb; color: #fff;">ASSIGN AWB</button>
+                    <button id="cf-sr-pickup-btn" class="retro-btn" style="padding: 4px 10px; font-size: 0.75rem; background: #7c3aed; color: #fff;">SCHEDULE PICKUP</button>
+                    <button id="cf-sr-label-btn" class="retro-btn" style="padding: 4px 10px; font-size: 0.75rem; background: #059669; color: #fff;">GENERATE LABEL</button>
+                    <button id="cf-sr-manifest-btn" class="retro-btn" style="padding: 4px 10px; font-size: 0.75rem; background: #0d9488; color: #fff;">MANIFEST</button>
+                    <button id="cf-sr-track-btn" class="retro-btn" style="padding: 4px 10px; font-size: 0.75rem; background: #334155; color: #fff;">REFRESH TRACKING</button>
+                    <button id="cf-sr-cancel-btn" class="retro-btn" style="padding: 4px 10px; font-size: 0.75rem; background: #dc2626; color: #fff;">CANCEL SHIPMENT</button>
+                    <a id="cf-sr-label-link" href="#" target="_blank" rel="noopener noreferrer" class="retro-btn" style="display: none; padding: 4px 10px; font-size: 0.75rem; background: #1d4ed8; color: #fff; text-decoration: none;">⬇ OPEN LABEL</a>
+                    <a id="cf-sr-manifest-link" href="#" target="_blank" rel="noopener noreferrer" class="retro-btn" style="display: none; padding: 4px 10px; font-size: 0.75rem; background: #0f766e; color: #fff; text-decoration: none;">⬇ OPEN MANIFEST</a>
                 </div>
             </div>
 

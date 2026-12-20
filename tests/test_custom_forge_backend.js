@@ -1313,7 +1313,7 @@ async function runCustomForgeTests() {
         assert.strictEqual(res.status, 400, `Expected 400 for unpaid order advancing to ${stage}, got ${res.status}`);
         assert.strictEqual(res.body.success, false);
         assert.ok(/Cannot advance unpaid Custom Forge order/i.test(getErrMsg(res)));
-        assert.ok(/Only paid orders can enter production/i.test(getErrMsg(res)));
+        assert.ok(/Only paid(?: or confirmed COD)? orders can enter production/i.test(getErrMsg(res)));
       });
     }
 

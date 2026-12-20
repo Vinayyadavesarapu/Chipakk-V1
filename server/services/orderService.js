@@ -38,6 +38,74 @@ const checkHasCustomerPhoneCol = async () => {
   return hasCustomerPhoneColCached;
 };
 
+let opsColsCache = {};
+const checkTableOpsCols = async (tableName = 'orders') => {
+  if (opsColsCache[tableName]) return opsColsCache[tableName];
+  const wanted = [
+    'cod_fee',
+    'shiprocket_order_id',
+    'shiprocket_shipment_id',
+    'awb_code',
+    'courier_name',
+    'courier',
+    'tracking_no',
+    'ship_date',
+    'shiprocket_status',
+    'pickup_status',
+    'pickup_scheduled_date',
+    'pickup_token_number',
+    'label_url',
+    'manifest_url',
+    'refund_id',
+    'refund_amount',
+    'refund_status',
+    'refunded_at'
+  ];
+  const map = {};
+  for (const col of wanted) map[col] = false;
+  try {
+    const [rows] = await pool.execute(
+      `SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?`,
+      [tableName]
+    );
+    for (const r of rows || []) {
+      if (Object.prototype.hasOwnProperty.call(map, r.COLUMN_NAME)) {
+        map[r.COLUMN_NAME] = true;
+      }
+    }
+    opsColsCache[tableName] = map;
+  } catch (_) {
+    return map;
+  }
+  return map;
+};
+
+const buildOpsSelectSql = (alias, colsMap, { includeLegacyCourierCols = false } = {}) => {
+  const cols = [
+    ['cod_fee', '0'],
+    ['shiprocket_order_id', 'NULL'],
+    ['shiprocket_shipment_id', 'NULL'],
+    ['awb_code', 'NULL'],
+    ['courier_name', 'NULL'],
+    ['shiprocket_status', 'NULL'],
+    ['pickup_status', 'NULL'],
+    ['pickup_scheduled_date', 'NULL'],
+    ['pickup_token_number', 'NULL'],
+    ['label_url', 'NULL'],
+    ['manifest_url', 'NULL'],
+    ['refund_id', 'NULL'],
+    ['refund_amount', '0'],
+    ['refund_status', 'NULL'],
+    ['refunded_at', 'NULL']
+  ];
+  if (includeLegacyCourierCols) {
+    cols.push(['courier', 'NULL'], ['tracking_no', 'NULL'], ['ship_date', 'NULL']);
+  }
+  return cols
+    .map(([c, def]) => (colsMap[c] ? `${alias}.${c} AS ${c}` : `${def} AS ${c}`))
+    .join(', ');
+};
+
 /** Which of the optional GST configuration / snapshot columns exist yet (migration 017). */
 const getTaxSchemaSupport = async (db) => {
   const support = { products: false, categories: false, marshans_products: false, marshans_categories: false, orderSnapshot: false, itemSplit: false };
@@ -295,6 +363,8 @@ const getOrders = async ({
   const total = countRows[0].total || 0;
 
   const hasTax = await checkHasTaxCols();
+  const opsCols = await checkTableOpsCols('orders');
+  const opsSelectSql = buildOpsSelectSql('o', opsCols);
   const phoneSql = hasPhone
     ? 'COALESCE(NULLIF(TRIM(o.customer_phone), ""), NULLIF(TRIM(JSON_UNQUOTE(JSON_EXTRACT(o.shipping_address, "$.phone"))), ""), NULLIF(TRIM(JSON_UNQUOTE(JSON_EXTRACT(o.shipping_address, "$.phoneNumber"))), ""), "") AS customer_phone,'
     : 'COALESCE(NULLIF(TRIM(JSON_UNQUOTE(JSON_EXTRACT(o.shipping_address, "$.phone"))), ""), NULLIF(TRIM(JSON_UNQUOTE(JSON_EXTRACT(o.shipping_address, "$.phoneNumber"))), ""), "") AS customer_phone,';
@@ -321,6 +391,7 @@ const getOrders = async ({
       o.tracking_no,
       o.ship_date,
       o.ship_notes,
+      ${opsSelectSql},
       COALESCE(o.store_id, 1) AS store_id,
       o.created_at,
       o.updated_at
@@ -347,6 +418,7 @@ const getOrders = async ({
     const rawSubtotal = parseInt(r.subtotal, 10) || 0;
     const rawDiscount = parseInt(r.discount_total, 10) || 0;
     const rawShipping = parseInt(r.shipping_charge, 10) || 0;
+    const rawCodFee = parseInt(r.cod_fee, 10) || 0;
     const rawTax = parseInt(r.tax_amount, 10) || 0;
     const rawCgst = parseInt(r.cgst_amount, 10) || 0;
     const rawSgst = parseInt(r.sgst_amount, 10) || 0;
@@ -365,6 +437,20 @@ const getOrders = async ({
       subtotal_rupees: isStore2 ? Math.round(rawSubtotal / 100) : rawSubtotal,
       discount_total_rupees: isStore2 ? Math.round(rawDiscount / 100) : rawDiscount,
       shipping_charge_rupees: isStore2 ? Math.round(rawShipping / 100) : rawShipping,
+      cod_fee: rawCodFee,
+      cod_fee_rupees: isStore2 ? Math.round(rawCodFee / 100) : 0,
+      refund_id: r.refund_id || null,
+      refund_amount: parseInt(r.refund_amount, 10) || 0,
+      refund_amount_rupees: isStore2 ? Math.round((parseInt(r.refund_amount, 10) || 0) / 100) : (parseInt(r.refund_amount, 10) || 0),
+      refund_status: r.refund_status || null,
+      refunded_at: r.refunded_at || null,
+      shiprocket_status: r.shiprocket_status || null,
+      pickup_status: r.pickup_status || null,
+      pickup_scheduled_date: r.pickup_scheduled_date || null,
+      label_url: r.label_url || null,
+      manifest_url: r.manifest_url || null,
+      awb_code: r.awb_code || r.tracking_no || null,
+      courier_name: r.courier_name || r.courier || null,
       tax_amount: 0,
       cgst_amount: 0,
       sgst_amount: 0,
@@ -411,6 +497,8 @@ const getOrderById = async (orderIdOrNumber, storeId = null) => {
 
   const hasTax = await checkHasTaxCols();
   const hasPhone = await checkHasCustomerPhoneCol();
+  const opsCols = await checkTableOpsCols('orders');
+  const opsSelectSql = buildOpsSelectSql('o', opsCols);
   const phoneSql = hasPhone
     ? 'COALESCE(NULLIF(TRIM(o.customer_phone), ""), NULLIF(TRIM(JSON_UNQUOTE(JSON_EXTRACT(o.shipping_address, "$.phone"))), ""), NULLIF(TRIM(JSON_UNQUOTE(JSON_EXTRACT(o.shipping_address, "$.phoneNumber"))), ""), "") AS customer_phone,'
     : 'COALESCE(NULLIF(TRIM(JSON_UNQUOTE(JSON_EXTRACT(o.shipping_address, "$.phone"))), ""), NULLIF(TRIM(JSON_UNQUOTE(JSON_EXTRACT(o.shipping_address, "$.phoneNumber"))), ""), "") AS customer_phone,';
@@ -437,6 +525,7 @@ const getOrderById = async (orderIdOrNumber, storeId = null) => {
       o.tracking_no,
       o.ship_date,
       o.ship_notes,
+      ${opsSelectSql},
       COALESCE(o.store_id, 1) AS store_id,
       o.created_at,
       o.updated_at
@@ -495,6 +584,7 @@ const getOrderById = async (orderIdOrNumber, storeId = null) => {
   const rawSubtotal = parseInt(order.subtotal, 10) || 0;
   const rawDiscount = parseInt(order.discount_total, 10) || 0;
   const rawShipping = parseInt(order.shipping_charge, 10) || 0;
+  const rawCodFee = parseInt(order.cod_fee, 10) || 0;
   const rawTax = parseInt(order.tax_amount, 10) || 0;
   const rawCgst = parseInt(order.cgst_amount, 10) || 0;
   const rawSgst = parseInt(order.sgst_amount, 10) || 0;
@@ -504,6 +594,21 @@ const getOrderById = async (orderIdOrNumber, storeId = null) => {
   order.subtotal_rupees = isStore2 ? Math.round(rawSubtotal / 100) : rawSubtotal;
   order.discount_total_rupees = isStore2 ? Math.round(rawDiscount / 100) : rawDiscount;
   order.shipping_charge_rupees = isStore2 ? Math.round(rawShipping / 100) : rawShipping;
+  order.cod_fee = rawCodFee;
+  order.cod_fee_rupees = isStore2 ? Math.round(rawCodFee / 100) : 0;
+  order.refund_id = order.refund_id || null;
+  order.refund_amount = parseInt(order.refund_amount, 10) || 0;
+  order.refund_amount_rupees = isStore2 ? Math.round(order.refund_amount / 100) : order.refund_amount;
+  order.refund_status = order.refund_status || null;
+  order.refunded_at = order.refunded_at || null;
+  order.awb_code = order.awb_code || order.tracking_no || null;
+  order.courier_name = order.courier_name || order.courier || null;
+  order.shiprocket_status = order.shiprocket_status || null;
+  order.pickup_status = order.pickup_status || null;
+  order.pickup_scheduled_date = order.pickup_scheduled_date || null;
+  order.pickup_token_number = order.pickup_token_number || null;
+  order.label_url = order.label_url || null;
+  order.manifest_url = order.manifest_url || null;
   order.tax_amount = 0;
   order.cgst_amount = 0;
   order.sgst_amount = 0;
@@ -622,6 +727,13 @@ const updateOrderStatus = async (id, status, options = {}) => {
         [numId]
       );
     } catch (_) {}
+
+    if (parseInt(existing.store_id, 10) === 2 && existing.shiprocket_order_id) {
+      try {
+        const shiprocketService = require('./shiprocketService');
+        shiprocketService.cancelShiprocketOrder(existing.shiprocket_order_id).catch(() => {});
+      } catch (_) {}
+    }
   }
 
   // Record status history transition
@@ -1211,12 +1323,48 @@ const createCustomerOrder = async (orderPayload, firebaseUser) => {
     // 6. Server-side shipping fee calculation (store-scoped)
     // CRITICAL COMMERCIAL RULE: Free shipping eligibility is based strictly on the
     // GROSS MERCHANDISE SUBTOTAL (subtotalPaise) BEFORE any coupon/product discounts.
-    const shippingCheck = await shippingService.calculateShippingFee({
-      subtotal: subtotalPaise,
-      region: state.trim(),
-      storeId: activeStoreId
-    });
-    const shippingChargePaise = shippingCheck.shipping_fee || 0;
+    let shippingChargePaise = 0;
+    let actualShippingCostPaise = 0;
+    let shippingSubsidyPaise = 0;
+    if (activeStoreId === 2) {
+      const shiprocketService = require('./shiprocketService');
+      if (shiprocketService.getShiprocketConfig().configured) {
+        const magicCheckoutService = require('./magicCheckoutService');
+        const quote = await magicCheckoutService.resolveStore2DeliveryQuote({
+          deliveryPincode: cleanPin,
+          region: state.trim(),
+          subtotalPaise,
+          allowCod: false
+        });
+        if (!quote.available) {
+          const err = new Error(quote.message || 'Live Shiprocket serviceability is temporarily unavailable.');
+          err.statusCode = 503;
+          throw err;
+        }
+        if (!quote.serviceable) {
+          const err = new Error(`Delivery is not serviceable for PIN code ${cleanPin}.`);
+          err.statusCode = 400;
+          throw err;
+        }
+        shippingChargePaise = quote.shipping_fee_paise || 0;
+        actualShippingCostPaise = quote.actual_shipping_cost_paise || 0;
+        shippingSubsidyPaise = quote.prepaid_subsidy_paise || 0;
+      } else {
+        const shippingCheck = await shippingService.calculateShippingFee({
+          subtotal: subtotalPaise,
+          region: state.trim(),
+          storeId: activeStoreId
+        });
+        shippingChargePaise = shippingCheck.shipping_fee || 0;
+      }
+    } else {
+      const shippingCheck = await shippingService.calculateShippingFee({
+        subtotal: subtotalPaise,
+        region: state.trim(),
+        storeId: activeStoreId
+      });
+      shippingChargePaise = shippingCheck.shipping_fee || 0;
+    }
 
     // 7. Server-side GST and total calculation
     const discountedSubtotalPaise = Math.max(0, subtotalPaise - discountPaise);
@@ -1290,6 +1438,7 @@ const createCustomerOrder = async (orderPayload, firebaseUser) => {
     let hasStoreIdCol = true;
     let hasTaxCols = false;
     let hasShippingMethodCol = false;
+    let hasActualShippingCols = false;
 
     try {
       const [orderCols] = await connection.execute(
@@ -1300,6 +1449,7 @@ const createCustomerOrder = async (orderPayload, firebaseUser) => {
       hasStoreIdCol = colNames.includes('store_id');
       hasTaxCols = colNames.includes('tax_amount');
       hasShippingMethodCol = colNames.includes('shipping_method');
+      hasActualShippingCols = colNames.includes('actual_shipping_cost') && colNames.includes('shipping_subsidy');
     } catch (e) { }
     const hasSnapshotCols = taxSupport.orderSnapshot;
 
@@ -1334,6 +1484,12 @@ const createCustomerOrder = async (orderPayload, firebaseUser) => {
       orderColumns.push('shipping_method');
       orderPlaceholders.push('?');
       orderParams.push('standard');
+    }
+
+    if (hasActualShippingCols && activeStoreId === 2) {
+      orderColumns.push('actual_shipping_cost', 'actual_cod_cost', 'shipping_subsidy');
+      orderPlaceholders.push('?', '0', '?');
+      orderParams.push(actualShippingCostPaise, shippingSubsidyPaise);
     }
 
     const initialFulfillmentStatus = activeStoreId === 2 ? 'pending_payment' : 'pending';
@@ -1533,11 +1689,15 @@ const createCustomerOrder = async (orderPayload, firebaseUser) => {
  */
 const normalizeCustomForgeOrder = (cfOrder) => {
   if (!cfOrder) return null;
+  const isRefunded = cfOrder.payment_status === 'refunded';
   const isPaid = cfOrder.payment_status === 'paid';
+  const isConfirmedCod = String(cfOrder.payment_method || '').toUpperCase() === 'COD' && cfOrder.payment_status !== 'failed' && !isRefunded;
   const rawStatus = cfOrder.production_status || cfOrder.fulfillment_status || 'order_placed';
-  const authoritativeStatus = isPaid
-    ? rawStatus
-    : (cfOrder.payment_status === 'failed' ? 'payment_failed' : 'pending_payment');
+  const authoritativeStatus = isRefunded
+    ? (rawStatus || 'refunded')
+    : (isPaid || isConfirmedCod)
+      ? rawStatus
+      : (cfOrder.payment_status === 'failed' ? 'payment_failed' : 'pending_payment');
 
   const shippingAddr = typeof cfOrder.shipping_address === 'string'
     ? safeJsonParse(cfOrder.shipping_address, null)
@@ -1545,10 +1705,11 @@ const normalizeCustomForgeOrder = (cfOrder) => {
 
   const rawSubtotal = parseInt(cfOrder.subtotal, 10) || 0;
   const rawShipping = parseInt(cfOrder.shipping_charge, 10) || 0;
+  const rawCodFee = parseInt(cfOrder.cod_fee, 10) || 0;
   const rawTotal = parseInt(cfOrder.total_price, 10) || 0;
   let rawDiscount = parseInt(cfOrder.discount_total, 10);
   if (isNaN(rawDiscount)) {
-    rawDiscount = Math.max(0, (rawSubtotal + rawShipping) - rawTotal);
+    rawDiscount = Math.max(0, (rawSubtotal + rawShipping + rawCodFee) - rawTotal);
   }
 
   return {
@@ -1571,12 +1732,24 @@ const normalizeCustomForgeOrder = (cfOrder) => {
     discount_total_rupees: cfOrder.discount_total_rupees !== undefined ? cfOrder.discount_total_rupees : Math.round(rawDiscount / 100),
     shipping_charge: rawShipping,
     shipping_charge_rupees: cfOrder.shipping_charge_rupees !== undefined ? cfOrder.shipping_charge_rupees : Math.round(rawShipping / 100),
+    cod_fee: rawCodFee,
+    cod_fee_rupees: cfOrder.cod_fee_rupees !== undefined ? cfOrder.cod_fee_rupees : Math.round(rawCodFee / 100),
     total_price: rawTotal,
     total_price_rupees: cfOrder.total_price_rupees !== undefined ? cfOrder.total_price_rupees : Math.round(rawTotal / 100),
     coupon_code: cfOrder.coupon_code || null,
-    courier: cfOrder.courier || null,
-    tracking_no: cfOrder.tracking_no || null,
-    ship_date: cfOrder.ship_date || null,
+    courier: cfOrder.courier_name || cfOrder.courier || null,
+    courier_name: cfOrder.courier_name || cfOrder.courier || null,
+    tracking_no: cfOrder.awb_code || cfOrder.tracking_no || null,
+    awb_code: cfOrder.awb_code || cfOrder.tracking_no || null,
+    ship_date: cfOrder.pickup_scheduled_date || cfOrder.ship_date || null,
+    shiprocket_status: cfOrder.shiprocket_status || null,
+    pickup_status: cfOrder.pickup_status || null,
+    pickup_scheduled_date: cfOrder.pickup_scheduled_date || null,
+    refund_id: cfOrder.refund_id || null,
+    refund_amount: parseInt(cfOrder.refund_amount, 10) || 0,
+    refund_amount_rupees: cfOrder.refund_amount_rupees !== undefined ? cfOrder.refund_amount_rupees : Math.round((parseInt(cfOrder.refund_amount, 10) || 0) / 100),
+    refund_status: cfOrder.refund_status || null,
+    refunded_at: cfOrder.refunded_at || null,
     created_at: cfOrder.created_at,
     updated_at: cfOrder.updated_at,
     is_custom_forge: true,
@@ -1972,6 +2145,8 @@ const getCustomerOrders = async (firebaseUserOrUid, { limit = 20, offset = 0, st
            .replace(/\bid\b/g, 'o.id')
         ).join(' OR ');
 
+        const retailOpsCols = await checkTableOpsCols('orders');
+        const retailOpsSql = buildOpsSelectSql('o', retailOpsCols);
         const [rows] = await pool.execute(`
           SELECT
             o.id,
@@ -1992,6 +2167,7 @@ const getCustomerOrders = async (firebaseUserOrUid, { limit = 20, offset = 0, st
             o.courier,
             o.tracking_no,
             o.ship_date,
+            ${retailOpsSql},
             o.created_at,
             2 AS store_id,
             (SELECT COUNT(*) FROM order_items WHERE order_id = o.id) AS item_count
@@ -2056,12 +2232,17 @@ const getCustomerOrders = async (firebaseUserOrUid, { limit = 20, offset = 0, st
       const rawSubtotal = parseInt(r.subtotal, 10) || 0;
       const rawDiscount = parseInt(r.discount_total, 10) || 0;
       const rawShipping = parseInt(r.shipping_charge, 10) || 0;
+      const rawCodFee = parseInt(r.cod_fee, 10) || 0;
       const orderItems = itemsByOrderId[r.id] || [];
       const parsedAddr = safeJsonParse(r.shipping_address, null);
+      const isRefunded = r.payment_status === 'refunded';
       const isPaid = r.payment_status === 'paid';
-      const authoritativeFulfillment = isPaid
-        ? (r.fulfillment_status || 'order_placed')
-        : (r.payment_status === 'failed' ? 'payment_failed' : 'pending_payment');
+      const isConfirmedCod = String(r.payment_method || '').toUpperCase() === 'COD' && r.payment_status !== 'failed' && !isRefunded;
+      const authoritativeFulfillment = isRefunded
+        ? (r.fulfillment_status && String(r.fulfillment_status).toUpperCase() !== 'PENDING_PAYMENT' ? r.fulfillment_status : 'refunded')
+        : (isPaid || isConfirmedCod)
+          ? (r.fulfillment_status || 'order_placed')
+          : (r.payment_status === 'failed' ? 'payment_failed' : 'pending_payment');
 
       return {
         ...r,
@@ -2073,6 +2254,21 @@ const getCustomerOrders = async (firebaseUserOrUid, { limit = 20, offset = 0, st
         subtotal_rupees: Math.round(rawSubtotal / 100),
         discount_total_rupees: Math.round(rawDiscount / 100),
         shipping_charge_rupees: Math.round(rawShipping / 100),
+        cod_fee: rawCodFee,
+        cod_fee_rupees: Math.round(rawCodFee / 100),
+        courier: r.courier_name || r.courier || null,
+        courier_name: r.courier_name || r.courier || null,
+        tracking_no: r.awb_code || r.tracking_no || null,
+        awb_code: r.awb_code || r.tracking_no || null,
+        ship_date: r.pickup_scheduled_date || r.ship_date || null,
+        shiprocket_status: r.shiprocket_status || null,
+        pickup_status: r.pickup_status || null,
+        pickup_scheduled_date: r.pickup_scheduled_date || null,
+        refund_id: r.refund_id || null,
+        refund_amount: parseInt(r.refund_amount, 10) || 0,
+        refund_amount_rupees: Math.round((parseInt(r.refund_amount, 10) || 0) / 100),
+        refund_status: r.refund_status || null,
+        refunded_at: r.refunded_at || null,
         is_custom_forge: false,
         items: orderItems.map(item => ({
           ...item,
@@ -2123,6 +2319,8 @@ const getCustomerOrders = async (firebaseUserOrUid, { limit = 20, offset = 0, st
            .replace(/\bid\b/g, 'o.id')
         ).join(' OR ');
 
+        const cfOpsCols = await checkTableOpsCols('custom_forge_orders');
+        const cfOpsSql = buildOpsSelectSql('o', cfOpsCols, { includeLegacyCourierCols: true });
         const [rows] = await pool.execute(`
           SELECT
             o.id,
@@ -2139,6 +2337,7 @@ const getCustomerOrders = async (firebaseUserOrUid, { limit = 20, offset = 0, st
             o.shipping_charge,
             o.total_price,
             o.gateway_order_id,
+            ${cfOpsSql},
             o.created_at,
             2 AS store_id
           FROM custom_forge_orders o
@@ -2256,15 +2455,20 @@ const getCustomerOrders = async (firebaseUserOrUid, { limit = 20, offset = 0, st
           const rawTotalPrice = parseInt(r.total_price, 10) || 0;
           const rawSubtotal = parseInt(r.subtotal, 10) || 0;
           const rawShipping = parseInt(r.shipping_charge, 10) || 0;
+          const rawCodFee = parseInt(r.cod_fee, 10) || 0;
           const couponInfo = couponsByOrderId[r.id];
-          const rawDiscount = couponInfo?.discount || Math.max(0, (rawSubtotal + rawShipping) - rawTotalPrice);
+          const rawDiscount = couponInfo?.discount || Math.max(0, (rawSubtotal + rawShipping + rawCodFee) - rawTotalPrice);
           const couponCode = couponInfo?.code || r.coupon_code || null;
           const cfItems = cfItemsByOrderId[r.id] || [];
 
+          const isRefunded = r.payment_status === 'refunded';
           const isPaid = r.payment_status === 'paid';
-          const authoritativeProductionStatus = isPaid
-            ? (r.production_status || 'order_placed')
-            : (r.payment_status === 'failed' ? 'payment_failed' : 'pending_payment');
+          const isConfirmedCod = String(r.payment_method || '').toUpperCase() === 'COD' && r.payment_status !== 'failed' && !isRefunded;
+          const authoritativeProductionStatus = isRefunded
+            ? (r.production_status || 'refunded')
+            : (isPaid || isConfirmedCod)
+              ? (r.production_status || 'order_placed')
+              : (r.payment_status === 'failed' ? 'payment_failed' : 'pending_payment');
 
           return {
             id: r.id,
@@ -2282,11 +2486,22 @@ const getCustomerOrders = async (firebaseUserOrUid, { limit = 20, offset = 0, st
             subtotal: rawSubtotal,
             discount_total: rawDiscount,
             shipping_charge: rawShipping,
+            cod_fee: rawCodFee,
             total_price: rawTotalPrice,
             coupon_code: couponCode,
-            courier: r.courier || null,
-            tracking_no: r.tracking_no || null,
-            ship_date: r.ship_date || null,
+            courier: r.courier_name || r.courier || null,
+            courier_name: r.courier_name || r.courier || null,
+            tracking_no: r.awb_code || r.tracking_no || null,
+            awb_code: r.awb_code || r.tracking_no || null,
+            ship_date: r.pickup_scheduled_date || r.ship_date || null,
+            shiprocket_status: r.shiprocket_status || null,
+            pickup_status: r.pickup_status || null,
+            pickup_scheduled_date: r.pickup_scheduled_date || null,
+            refund_id: r.refund_id || null,
+            refund_amount: parseInt(r.refund_amount, 10) || 0,
+            refund_amount_rupees: Math.round((parseInt(r.refund_amount, 10) || 0) / 100),
+            refund_status: r.refund_status || null,
+            refunded_at: r.refunded_at || null,
             created_at: r.created_at,
             store_id: 2,
             is_custom_forge: true,
@@ -2294,6 +2509,7 @@ const getCustomerOrders = async (firebaseUserOrUid, { limit = 20, offset = 0, st
             subtotal_rupees: Math.round(rawSubtotal / 100),
             discount_total_rupees: Math.round(rawDiscount / 100),
             shipping_charge_rupees: Math.round(rawShipping / 100),
+            cod_fee_rupees: Math.round(rawCodFee / 100),
             item_count: cfItems.length,
             items: cfItems
           };
@@ -2426,10 +2642,14 @@ const getCustomerOrderById = async (orderIdOrNumber, firebaseUserOrUid, storeId 
                     (shipEmail && customerEmail && shipEmail === customerEmail);
     if (isOwner) {
       if (activeStoreId === 2) {
+        const isRefunded = order.payment_status === 'refunded';
         const isPaid = order.payment_status === 'paid';
-        const authoritativeStatus = isPaid
-          ? (order.fulfillment_status || 'order_placed')
-          : (order.payment_status === 'failed' ? 'payment_failed' : 'pending_payment');
+        const isConfirmedCod = String(order.payment_method || '').toUpperCase() === 'COD' && order.payment_status !== 'failed' && !isRefunded;
+        const authoritativeStatus = isRefunded
+          ? (order.fulfillment_status || 'refunded')
+          : (isPaid || isConfirmedCod)
+            ? (order.fulfillment_status || 'order_placed')
+            : (order.payment_status === 'failed' ? 'payment_failed' : 'pending_payment');
         return {
           ...order,
           fulfillment_status: authoritativeStatus,
@@ -2481,6 +2701,7 @@ const getCustomerOrderById = async (orderIdOrNumber, firebaseUserOrUid, storeId 
 
 module.exports = {
   ALLOWED_FULFILLMENT_STATUSES,
+  recordOrderStatusHistory,
   getOrders,
   getOrderById,
   updateOrderStatus,

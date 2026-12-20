@@ -1,6 +1,7 @@
 const settingsService = require('../services/settingsService');
 const shippingService = require('../services/shippingService');
 const taxProfileService = require('../services/taxProfileService');
+const magicCheckoutService = require('../services/magicCheckoutService');
 const { pool } = require('../config/database');
 const { writeAuditLog } = require('../services/auditService');
 const { sendSuccess, sendError } = require('../utils/responseHandler');
@@ -15,14 +16,14 @@ const getSettingsHandler = async (req, res, next) => {
     const storeId = req.storeId || 1;
     const settings = await settingsService.getStoreSettings(storeId);
 
-    // Shipping shown to customers comes from the SAME resolver that prices orders
-    // (shippingService.getShippingPolicy), so display and charge cannot disagree.
     const policy = await shippingService.getShippingPolicy(storeId);
-    const activeShippingFee = policy.standard_fee;
-    const activeShippingThreshold = policy.free_shipping_threshold;
-    const isFreeShippingEnabled = policy.free_shipping_enabled;
-    const shippingFeeRupees = policy.standard_fee_rupees;
-    const freeShippingThresholdRupees = policy.free_shipping_threshold_rupees;
+    const isStore2 = Number(storeId) === 2;
+    const store2Tariff = isStore2 ? magicCheckoutService.getStore2CustomerTariff() : null;
+    const activeShippingFee = isStore2 ? store2Tariff.shippingFeePaise : policy.standard_fee;
+    const activeShippingThreshold = isStore2 ? 0 : policy.free_shipping_threshold;
+    const isFreeShippingEnabled = isStore2 ? false : policy.free_shipping_enabled;
+    const shippingFeeRupees = isStore2 ? Math.round(store2Tariff.shippingFeePaise / 100) : policy.standard_fee_rupees;
+    const freeShippingThresholdRupees = isStore2 ? 0 : policy.free_shipping_threshold_rupees;
 
     // GST facts come from the same resolver the order service uses (never a second, drifting copy)
     let tax = null;
@@ -47,6 +48,10 @@ const getSettingsHandler = async (req, res, next) => {
       checkout_tax_ready: true,
       shipping_fee: activeShippingFee,
       shipping_fee_rupees: shippingFeeRupees,
+      ...(isStore2 ? {
+        cod_fee: store2Tariff.codFeePaise,
+        cod_fee_rupees: Math.round(store2Tariff.codFeePaise / 100)
+      } : {}),
       free_shipping_enabled: isFreeShippingEnabled,
       free_shipping_threshold: activeShippingThreshold,
       free_shipping_threshold_rupees: freeShippingThresholdRupees,
@@ -90,8 +95,9 @@ const getSettingsHandler = async (req, res, next) => {
         gst_rate: 0,
         gst_enabled: false,
         checkout_tax_ready: true,
-        shipping_fee: isMarshans ? 10000 : 50,
-        shipping_fee_rupees: isMarshans ? 100 : 50,
+        shipping_fee: isMarshans ? 8000 : 50,
+        shipping_fee_rupees: isMarshans ? 80 : 50,
+        ...(isMarshans ? { cod_fee: 4000, cod_fee_rupees: 40 } : {}),
         free_shipping_enabled: !isMarshans,
         free_shipping_threshold: isMarshans ? 0 : 300,
         free_shipping_threshold_rupees: isMarshans ? 0 : 300,
@@ -116,6 +122,8 @@ const getAdminSettingsHandler = async (req, res, next) => {
   try {
     const storeId = req.storeId || 1;
     const settings = await settingsService.getStoreSettings(storeId);
+    const isStore2 = Number(storeId) === 2;
+    const shippingFeePaise = isStore2 ? 8000 : (Number(settings.shipping_fee) || 50);
 
     res.set('Cache-Control', 'no-cache, no-store, must-revalidate');
     res.set('Pragma', 'no-cache');
@@ -123,8 +131,12 @@ const getAdminSettingsHandler = async (req, res, next) => {
 
     return sendSuccess(res, {
       store_id: storeId,
-      store_code: req.storeCode || (storeId === 2 ? 'marshans' : 'chipakk'),
-      settings
+      store_code: req.storeCode || (isStore2 ? 'marshans' : 'chipakk'),
+      settings: {
+        ...settings,
+        shipping_fee: shippingFeePaise,
+        shipping_fee_rupees: isStore2 ? 80 : shippingFeePaise
+      }
     }, 'Admin store settings retrieved successfully');
   } catch (error) {
     console.warn('[Settings Admin Handler Fallback]', error.message);
@@ -142,8 +154,9 @@ const getAdminSettingsHandler = async (req, res, next) => {
         store_name: isMarshans ? 'THE MARSHANS' : 'CHIPAKK',
         store_status: 'OPEN',
         order_acceptance: 'ACCEPTING ORDERS',
-        gst_pct: 18,
-        shipping_fee: isMarshans ? 10000 : 50,
+        gst_pct: 0,
+        shipping_fee: isMarshans ? 8000 : 50,
+        shipping_fee_rupees: isMarshans ? 80 : 50,
         free_shipping_enabled: !isMarshans,
         free_shipping_threshold: isMarshans ? 0 : 300
       }

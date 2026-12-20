@@ -13,6 +13,77 @@ const ALLOWED_NAMEPLATE_MATERIALS = ['Vinyl', 'Plastic', 'MDF'];
 const MAX_CUSTOMER_NAME_LENGTH = 35;
 const MAX_DESIGNATION_LENGTH = 50;
 
+let cfOpsColsCache = null;
+const checkCustomForgeOpsCols = async (conn = pool) => {
+  if (cfOpsColsCache) return cfOpsColsCache;
+  const wanted = [
+    'cod_fee',
+    'coupon_code',
+    'discount_total',
+    'shiprocket_order_id',
+    'shiprocket_shipment_id',
+    'awb_code',
+    'courier_name',
+    'courier',
+    'tracking_no',
+    'ship_date',
+    'shiprocket_status',
+    'pickup_status',
+    'pickup_scheduled_date',
+    'pickup_token_number',
+    'label_url',
+    'manifest_url',
+    'refund_id',
+    'refund_amount',
+    'refund_status',
+    'refunded_at'
+  ];
+  const map = {};
+  for (const col of wanted) map[col] = false;
+  try {
+    const [rows] = await conn.execute(
+      "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'custom_forge_orders'"
+    );
+    for (const r of rows || []) {
+      if (Object.prototype.hasOwnProperty.call(map, r.COLUMN_NAME)) {
+        map[r.COLUMN_NAME] = true;
+      }
+    }
+    cfOpsColsCache = map;
+  } catch (_) {
+    return map;
+  }
+  return map;
+};
+
+const buildCfOpsSelectSql = (alias, map) => {
+  const cols = [
+    ['cod_fee', '0'],
+    ['coupon_code', 'NULL'],
+    ['discount_total', '0'],
+    ['shiprocket_order_id', 'NULL'],
+    ['shiprocket_shipment_id', 'NULL'],
+    ['awb_code', 'NULL'],
+    ['courier_name', 'NULL'],
+    ['courier', 'NULL'],
+    ['tracking_no', 'NULL'],
+    ['ship_date', 'NULL'],
+    ['shiprocket_status', 'NULL'],
+    ['pickup_status', 'NULL'],
+    ['pickup_scheduled_date', 'NULL'],
+    ['pickup_token_number', 'NULL'],
+    ['label_url', 'NULL'],
+    ['manifest_url', 'NULL'],
+    ['refund_id', 'NULL'],
+    ['refund_amount', '0'],
+    ['refund_status', 'NULL'],
+    ['refunded_at', 'NULL']
+  ];
+  return cols
+    .map(([c, def]) => (map[c] ? `${alias}.${c} AS ${c}` : `${def} AS ${c}`))
+    .join(', ');
+};
+
 /**
  * Lady Justice Customization Pricing (Authoritative Server-Side Constants)
  * - Name / Designation / Second Person: FREE (0 paise)
@@ -807,13 +878,48 @@ const createCustomForgeOrder = async (orderPayload, firebaseUser, requestStoreId
       validatedCoupon = couponValidation.coupon;
     }
 
-    // 8.2 Calculate shipping on aggregate gross subtotal using existing Marshans shipping logic
-    const shippingCheck = await shippingService.calculateShippingFee({
-      subtotal: subtotalPaise,
-      region: state.trim(),
-      storeId: 2
-    });
-    const shippingChargePaise = shippingCheck.shipping_fee || 0;
+    // 8.2 Calculate shipping on aggregate gross subtotal using Shiprocket (when configured) or Store 2 rule fallback
+    let shippingChargePaise = 0;
+    let actualShippingCostPaise = 0;
+    let shippingSubsidyPaise = 0;
+    const shiprocketService = require('./shiprocketService');
+    if (shiprocketService.getShiprocketConfig().configured) {
+      const magicCheckoutService = require('./magicCheckoutService');
+      const totalCfWeight = preparedItems.reduce((sum, pi) => {
+        const sku = pi.variant.variant_sku;
+        const unitW = parseInt(pi.variant.weight_grams, 10) || (
+          sku === 'MRSH-CF-LJ-6IN' ? 400 : sku === 'MRSH-CF-LJ-1FT' ? 1000 : sku === 'MRSH-CF-LJ-1.5FT' ? 1500 : sku === 'MRSH-CF-LJ-2FT' ? 2000 : 1000
+        );
+        return sum + unitW * (pi.quantity || 1);
+      }, 0);
+      const quote = await magicCheckoutService.resolveStore2DeliveryQuote({
+        deliveryPincode: cleanPin,
+        region: state.trim(),
+        subtotalPaise,
+        weightGrams: Math.max(400, totalCfWeight),
+        allowCod: false
+      });
+      if (!quote.available) {
+        const err = new Error(quote.message || 'Live Shiprocket serviceability is temporarily unavailable.');
+        err.statusCode = 503;
+        throw err;
+      }
+      if (!quote.serviceable) {
+        const err = new Error(`Delivery is not serviceable for PIN code ${cleanPin}.`);
+        err.statusCode = 400;
+        throw err;
+      }
+      shippingChargePaise = quote.shipping_fee_paise || 0;
+      actualShippingCostPaise = quote.actual_shipping_cost_paise || 0;
+      shippingSubsidyPaise = quote.prepaid_subsidy_paise || 0;
+    } else {
+      const shippingCheck = await shippingService.calculateShippingFee({
+        subtotal: subtotalPaise,
+        region: state.trim(),
+        storeId: 2
+      });
+      shippingChargePaise = shippingCheck.shipping_fee || 0;
+    }
 
     // 8.3 Authoritative grand total calculation:
     // Net merchandise = max(0, subtotal - discount)
@@ -876,6 +982,7 @@ const createCustomForgeOrder = async (orderPayload, firebaseUser, requestStoreId
     // Check if optional columns (coupon_code, discount_total, discount_amount) exist in custom_forge_orders
     let hasCfCouponCodeCol = false;
     let hasCfDiscountTotalCol = false;
+    let hasCfSubsidyCols = false;
     let discountColName = 'discount_total';
     try {
       const [cfCols] = await connection.execute(
@@ -883,6 +990,7 @@ const createCustomForgeOrder = async (orderPayload, firebaseUser, requestStoreId
       );
       const colNames = (cfCols || []).map(c => c.COLUMN_NAME.toLowerCase());
       hasCfCouponCodeCol = colNames.includes('coupon_code');
+      hasCfSubsidyCols = colNames.includes('actual_shipping_cost') && colNames.includes('shipping_subsidy');
       if (colNames.includes('discount_total')) {
         hasCfDiscountTotalCol = true;
         discountColName = 'discount_total';
@@ -925,6 +1033,12 @@ const createCustomForgeOrder = async (orderPayload, firebaseUser, requestStoreId
       cfColumns.push(discountColName);
       cfPlaceholders.push('?');
       cfParams.push(discountPaise);
+    }
+
+    if (hasCfSubsidyCols) {
+      cfColumns.push('actual_shipping_cost', 'actual_cod_cost', 'shipping_subsidy');
+      cfPlaceholders.push('?', '0', '?');
+      cfParams.push(actualShippingCostPaise, shippingSubsidyPaise);
     }
 
     const [orderRes] = await connection.execute(
@@ -1052,11 +1166,13 @@ const createCustomForgeOrder = async (orderPayload, firebaseUser, requestStoreId
  * Internal Order Retrieval Helper
  */
 const getCustomForgeOrderByIdInternal = async (orderId, connection = pool) => {
+  const opsCols = await checkCustomForgeOpsCols(connection);
+  const opsSql = buildCfOpsSelectSql('o', opsCols);
   const [orders] = await connection.execute(
     `SELECT o.id, o.store_id, o.order_number, o.customer_id, o.customer_email, o.customer_name, o.customer_phone,
             o.shipping_address, o.shipping_charge, o.subtotal, o.tax_amount, o.cgst_amount, o.sgst_amount, o.igst_amount,
             o.total_price, o.payment_method, o.payment_status, o.production_status, o.customer_notes, o.admin_notes,
-            o.gateway_order_id, o.created_at, o.updated_at
+            o.gateway_order_id, ${opsSql}, o.created_at, o.updated_at
      FROM custom_forge_orders o
      WHERE o.id = ? AND o.store_id = 2
      LIMIT 1`,
@@ -1141,7 +1257,27 @@ const getCustomForgeOrderByIdInternal = async (orderId, connection = pool) => {
     shipping_address: parsedAddress,
     subtotal_rupees: Math.round(Number(order.subtotal) / 100),
     shipping_charge_rupees: Math.round(Number(order.shipping_charge) / 100),
+    cod_fee: Number(order.cod_fee || 0),
+    cod_fee_rupees: Math.round(Number(order.cod_fee || 0) / 100),
     total_price_rupees: Math.round(Number(order.total_price) / 100),
+    refund_id: order.refund_id || null,
+    refund_amount: Number(order.refund_amount || 0),
+    refund_amount_rupees: Math.round(Number(order.refund_amount || 0) / 100),
+    refund_status: order.refund_status || null,
+    refunded_at: order.refunded_at || null,
+    awb_code: order.awb_code || order.tracking_no || null,
+    tracking_no: order.awb_code || order.tracking_no || null,
+    courier_name: order.courier_name || order.courier || null,
+    courier: order.courier_name || order.courier || null,
+    shiprocket_order_id: order.shiprocket_order_id || null,
+    shiprocket_shipment_id: order.shiprocket_shipment_id || null,
+    shiprocket_status: order.shiprocket_status || null,
+    pickup_status: order.pickup_status || null,
+    pickup_scheduled_date: order.pickup_scheduled_date || order.ship_date || null,
+    pickup_token_number: order.pickup_token_number || null,
+    label_url: order.label_url || null,
+    manifest_url: order.manifest_url || null,
+    is_custom_forge: true,
     items: items.map(it => ({
       ...it,
       unit_price_rupees: Math.round(Number(it.unit_price) / 100),
@@ -1287,11 +1423,14 @@ const getAdminCustomForgeOrders = async ({
     ? 'oc.second_customer_name, oc.second_customer_designation,'
     : 'NULL AS second_customer_name, NULL AS second_customer_designation,';
 
+  const opsCols = await checkCustomForgeOpsCols(pool);
+  const opsSql = buildCfOpsSelectSql('o', opsCols);
   const query = `
     SELECT
       o.id, o.store_id, o.order_number, o.customer_name, o.customer_email, o.customer_phone,
-      o.shipping_address,
+      o.shipping_address, o.payment_method, o.subtotal, o.shipping_charge,
       o.total_price, o.payment_status, o.production_status, o.created_at,
+      ${opsSql},
       oi.size_label_snapshot, oi.variant_sku_snapshot,
       oc.custom_mode_enabled, oc.customer_name AS engraved_name,
       oc.customer_designation AS engraved_designation,
@@ -1322,6 +1461,12 @@ const getAdminCustomForgeOrders = async ({
         customer_name: r.customer_name || (parsedAddr && parsedAddr.name) || 'Customer',
         customer_email: r.customer_email || (parsedAddr && parsedAddr.email) || '',
         customer_phone: r.customer_phone || (parsedAddr && parsedAddr.phone) || '',
+        cod_fee: Number(r.cod_fee || 0),
+        cod_fee_rupees: Math.round(Number(r.cod_fee || 0) / 100),
+        shipping_charge_rupees: Math.round(Number(r.shipping_charge || 0) / 100),
+        refund_amount_rupees: Math.round(Number(r.refund_amount || 0) / 100),
+        awb_code: r.awb_code || r.tracking_no || null,
+        courier_name: r.courier_name || r.courier || null,
         total_price_rupees: Math.round(Number(r.total_price) / 100),
         customization: r.custom_mode_enabled ? {
           name: r.engraved_name,
@@ -1397,7 +1542,7 @@ const updateCustomForgeOrderStatus = async (orderId, { status, note } = {}, admi
     await connection.beginTransaction();
 
     const [orders] = await connection.execute(
-      'SELECT id, production_status, payment_status FROM custom_forge_orders WHERE (id = ? OR order_number = ?) AND store_id = 2 LIMIT 1 FOR UPDATE',
+      'SELECT id, production_status, payment_status, payment_method FROM custom_forge_orders WHERE (id = ? OR order_number = ?) AND store_id = 2 LIMIT 1 FOR UPDATE',
       [isNumeric ? numId : 0, String(orderId).trim()]
     );
 
@@ -1416,8 +1561,8 @@ const updateCustomForgeOrderStatus = async (orderId, { status, note } = {}, admi
     }
 
     // STRICT PAYMENT-TO-PRODUCTION ENFORCEMENT:
-    // Any production or fulfillment stage requires verified payment (payment_status === 'paid').
-    // An unpaid order (pending, failed, refunded) CANNOT enter production.
+    // Any production or fulfillment stage requires verified paid status OR confirmed COD.
+    // Unpaid online orders (pending, failed, refunded) CANNOT enter production.
     const PRODUCTION_STAGES = [
       '3d_printing',
       'post_processing',
@@ -1428,10 +1573,11 @@ const updateCustomForgeOrderStatus = async (orderId, { status, note } = {}, admi
       'delivered'
     ];
 
+    const isConfirmedCod = String(order.payment_method || '').toUpperCase() === 'COD' && order.payment_status !== 'failed' && order.payment_status !== 'refunded';
     if (PRODUCTION_STAGES.includes(cleanStatus)) {
-      if (order.payment_status !== 'paid') {
+      if (order.payment_status !== 'paid' && !isConfirmedCod) {
         const err = new Error(
-          `Cannot advance unpaid Custom Forge order to '${cleanStatus}'. Current payment status is '${order.payment_status}'. Only paid orders can enter production.`
+          `Cannot advance unpaid Custom Forge order to '${cleanStatus}'. Current payment status is '${order.payment_status}'. Only paid or confirmed COD orders can enter production.`
         );
         err.statusCode = 400;
         throw err;
@@ -1455,6 +1601,18 @@ const updateCustomForgeOrderStatus = async (orderId, { status, note } = {}, admi
 
     await connection.commit();
     const updatedOrder = await getCustomForgeOrderByIdInternal(order.id, connection);
+
+    // Sync Custom Forge order to Shiprocket when Admin advances to ready_to_ship or shipped
+    if (cleanStatus === 'ready_to_ship' || cleanStatus === 'shipped') {
+      try {
+        const magicCheckoutService = require('./magicCheckoutService');
+        magicCheckoutService.syncOrderToShiprocket({
+          orderId: order.id,
+          isCustomForge: true,
+          forceDispatch: true
+        }).catch(() => {});
+      } catch (_) {}
+    }
 
     // Asynchronously dispatch WhatsApp lifecycle notifications for Store 2 Custom Forge
     try {

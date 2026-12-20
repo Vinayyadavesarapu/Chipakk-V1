@@ -1,0 +1,374 @@
+const magicCheckoutService = require('../services/magicCheckoutService');
+const { sendSuccess, sendError } = require('../utils/responseHandler');
+
+const enforceMarshansStore = (req, res) => {
+  const sid = req.storeId ? parseInt(req.storeId, 10) : 2;
+  if (sid !== 2) {
+    sendError(res, 'This checkout endpoint is restricted exclusively to THE MARSHANS (Store 2).', 403);
+    return false;
+  }
+  return true;
+};
+
+/**
+ * Public Guest/Auth Shiprocket Quote & COD Eligibility Endpoint
+ * POST /api/marshans/shipping/quote
+ */
+const quoteDeliveryHandler = async (req, res, next) => {
+  try {
+    if (!enforceMarshansStore(req, res)) return;
+    const {
+      pincode,
+      state = '',
+      items,
+      custom_forge_items,
+      subtotal_paise,
+      weight_grams,
+      allow_cod = true
+    } = req.body || {};
+
+    const cleanPin = String(pincode || '').trim();
+    if (!/^\d{6}$/.test(cleanPin)) {
+      return sendError(res, 'A valid 6-digit PIN code is required.', 400);
+    }
+
+    let resolvedSubtotal = Math.max(0, parseInt(subtotal_paise, 10) || 0);
+    let resolvedWeight = Math.max(100, parseInt(weight_grams, 10) || 500);
+    let resolvedDims = null;
+    let codAllowedByItems = Boolean(allow_cod);
+    let codDenyReason = null;
+
+    if ((Array.isArray(items) && items.length > 0) || (Array.isArray(custom_forge_items) && custom_forge_items.length > 0)) {
+      try {
+        const snap = await magicCheckoutService.resolveStore2ItemsSnapshot({
+          items,
+          customForgeItems: custom_forge_items,
+          firebaseUser: req.user || null,
+          guestSessionId: req.headers['x-session-id'] || null
+        });
+        resolvedSubtotal = snap.subtotal_paise;
+        resolvedWeight = snap.total_weight_grams;
+        resolvedDims = snap.package_dimensions_cm;
+        codAllowedByItems = Boolean(allow_cod && snap.cod_eligible);
+        codDenyReason = snap.cod_unavailable_reason || null;
+      } catch (snapErr) {
+        if (snapErr.statusCode && snapErr.statusCode >= 400 && snapErr.statusCode < 500) {
+          return sendError(res, snapErr.message, snapErr.statusCode);
+        }
+        console.warn('[Marshans Quote Warning] DB snapshot unavailable; using payload item metadata for Shiprocket quote:', snapErr.message || snapErr.code || 'unknown');
+        const fallbackSnap = magicCheckoutService.resolveQuoteMetadataFromPayload({
+          items,
+          customForgeItems: custom_forge_items,
+          subtotalPaise: resolvedSubtotal,
+          weightGrams: resolvedWeight,
+          allowCod: Boolean(allow_cod)
+        });
+        resolvedSubtotal = fallbackSnap.subtotal_paise;
+        resolvedWeight = fallbackSnap.total_weight_grams;
+        resolvedDims = fallbackSnap.package_dimensions_cm;
+        codAllowedByItems = fallbackSnap.cod_eligible;
+        codDenyReason = fallbackSnap.cod_unavailable_reason;
+      }
+    }
+
+    const quote = await magicCheckoutService.resolveStore2DeliveryQuote({
+      deliveryPincode: cleanPin,
+      region: state,
+      subtotalPaise: resolvedSubtotal,
+      weightGrams: resolvedWeight,
+      dimensionsCm: resolvedDims,
+      allowCod: codAllowedByItems,
+      codUnavailableReason: codDenyReason
+    });
+
+    if (!quote.available) {
+      return res.status(503).json({
+        success: false,
+        error: {
+          message: quote.message || 'Shipping serviceability is temporarily unavailable. Please try again later.',
+          statusCode: 503
+        },
+        data: {
+          available: false,
+          pincode: cleanPin,
+          serviceable: false,
+          shipping_fee_paise: 0,
+          shipping_fee_rupees: 0,
+          cod_available: false,
+          cod_fee_paise: 0,
+          cod_fee_rupees: 0,
+          cod_unavailable_reason: null,
+          cod_max_amount_rupees: null,
+          courier_name: null,
+          etd: null,
+          rate_source: quote.rate_source,
+          configured: quote.configured
+        },
+        timestamp: new Date().toISOString()
+      });
+    }
+
+    return sendSuccess(res, {
+      available: true,
+      pincode: cleanPin,
+      serviceable: quote.serviceable,
+      shipping_fee_paise: quote.shipping_fee_paise,
+      shipping_fee_rupees: Math.round(quote.shipping_fee_paise / 100),
+      cod_available: quote.cod_available,
+      cod_fee_paise: quote.cod_fee_paise,
+      cod_fee_rupees: Math.round(quote.cod_fee_paise / 100),
+      cod_unavailable_reason: quote.cod_unavailable_reason || null,
+      cod_max_amount_rupees: quote.cod_max_amount_rupees || null,
+      courier_name: quote.courier_name || null,
+      etd: quote.etd || null,
+      rate_source: quote.rate_source,
+      configured: quote.configured
+    }, quote.serviceable ? 'Delivery rate calculated successfully' : `Delivery is not available for PIN code ${cleanPin}.`);
+  } catch (err) {
+    if (err.statusCode) return sendError(res, err.message, err.statusCode);
+    return next(err);
+  }
+};
+
+/**
+ * Create Razorpay Magic Checkout Session + Item-Only Razorpay Order
+ * POST /api/marshans/checkout/magic-order
+ */
+const createMagicOrderHandler = async (req, res, next) => {
+  try {
+    if (!enforceMarshansStore(req, res)) return;
+    const guestSessionId = req.headers['x-session-id'] || req.body?.guest_session_id || null;
+    const data = await magicCheckoutService.createMagicCheckoutSession({
+      payload: req.body || {},
+      firebaseUser: req.user || null,
+      guestSessionId
+    });
+    return sendSuccess(res, data, 'Magic Checkout session initialized successfully', 201);
+  } catch (err) {
+    if (err.statusCode || err.status) return sendError(res, err.message, err.statusCode || err.status);
+    return next(err);
+  }
+};
+
+/**
+ * Verify & Finalize Razorpay Magic Checkout Prepaid Order
+ * POST /api/marshans/checkout/magic-verify
+ */
+const verifyMagicOrderHandler = async (req, res, next) => {
+  try {
+    if (!enforceMarshansStore(req, res)) return;
+    const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body || {};
+    if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
+      return sendError(res, 'Missing Razorpay payment confirmation parameters.', 400);
+    }
+
+    const result = await magicCheckoutService.finalizeMagicCheckoutOrder({
+      razorpayOrderId: razorpay_order_id,
+      razorpayPaymentId: razorpay_payment_id,
+      razorpaySignature: razorpay_signature,
+      paymentMode: 'ONLINE',
+      source: 'frontend_verify'
+    });
+
+    if (!result.found) {
+      return sendError(res, 'Checkout session not found or expired.', 404);
+    }
+    return sendSuccess(res, result, 'Order verified and confirmed');
+  } catch (err) {
+    if (err.statusCode || err.status) return sendError(res, err.message, err.statusCode || err.status);
+    return next(err);
+  }
+};
+
+/**
+ * Create Direct Store 2 Order (Guest or Authenticated, Prepaid or COD)
+ * POST /api/marshans/checkout/order
+ */
+const createDirectOrderHandler = async (req, res, next) => {
+  try {
+    if (!enforceMarshansStore(req, res)) return;
+    const guestSessionId = req.headers['x-session-id'] || req.body?.guest_session_id || null;
+    const order = await magicCheckoutService.createStore2DirectOrder({
+      payload: req.body || {},
+      firebaseUser: req.user || null,
+      guestSessionId
+    });
+    return sendSuccess(res, order, 'Order created successfully', 201);
+  } catch (err) {
+    if (err.statusCode || err.status) return sendError(res, err.message, err.statusCode || err.status);
+    return next(err);
+  }
+};
+
+/**
+ * Create Razorpay Payment for Direct Store 2 Order (Guest token OR Firebase token)
+ * POST /api/marshans/checkout/payment/create
+ */
+const initiateDirectPaymentHandler = async (req, res, next) => {
+  try {
+    if (!enforceMarshansStore(req, res)) return;
+    const { order_id, guest_order_token } = req.body || {};
+    const result = await magicCheckoutService.initiateStore2DirectPayment({
+      orderId: order_id,
+      firebaseUser: req.user || null,
+      guestOrderToken: guest_order_token || req.headers['x-guest-order-token'] || null
+    });
+    return sendSuccess(res, result, 'Gateway order initialized');
+  } catch (err) {
+    if (err.statusCode || err.status) return sendError(res, err.message, err.statusCode || err.status);
+    return next(err);
+  }
+};
+
+/**
+ * Verify Razorpay Payment for Direct Store 2 Order (Guest token OR Firebase token)
+ * POST /api/marshans/checkout/payment/verify
+ */
+const verifyDirectPaymentHandler = async (req, res, next) => {
+  try {
+    if (!enforceMarshansStore(req, res)) return;
+    const {
+      order_id,
+      razorpay_order_id,
+      razorpay_payment_id,
+      razorpay_signature,
+      guest_order_token
+    } = req.body || {};
+
+    const result = await magicCheckoutService.verifyStore2DirectPayment({
+      orderId: order_id,
+      razorpay_order_id,
+      razorpay_payment_id,
+      razorpay_signature,
+      firebaseUser: req.user || null,
+      guestOrderToken: guest_order_token || req.headers['x-guest-order-token'] || null
+    });
+    return sendSuccess(res, result, 'Payment verified successfully');
+  } catch (err) {
+    if (err.statusCode || err.status) return sendError(res, err.message, err.statusCode || err.status);
+    return next(err);
+  }
+};
+
+// ---------------------------------------------------------------------------
+// Razorpay S2S Magic Checkout Callbacks (RAW JSON contract, NO {success,data} wrapper)
+// ---------------------------------------------------------------------------
+
+/**
+ * POST /api/razorpay/magic/promotions/list
+ */
+const magicGetPromotionsHandler = async (req, res, next) => {
+  try {
+    const result = await magicCheckoutService.getMagicPromotions(req.body || {});
+    return res.status(200).json(result);
+  } catch (err) {
+    console.error('[Magic Checkout Get Promotions Error]', err.message);
+    return res.status(200).json({ promotions: [] });
+  }
+};
+
+/**
+ * POST /api/razorpay/magic/promotions/apply
+ */
+const magicApplyPromotionHandler = async (req, res, next) => {
+  try {
+    const result = await magicCheckoutService.applyMagicPromotion(req.body || {});
+    if (!result.valid) {
+      return res.status(400).json({ failure_reason: result.failure_reason || 'Promotion code is invalid.' });
+    }
+    return res.status(200).json({ promotion: result.promotion });
+  } catch (err) {
+    console.error('[Magic Checkout Apply Promotion Error]', err.message);
+    return res.status(400).json({ failure_reason: 'Unable to validate promotion code at this moment.' });
+  }
+};
+
+/**
+ * POST /api/razorpay/magic/shipping-info
+ */
+const magicShippingInfoHandler = async (req, res, next) => {
+  try {
+    const result = await magicCheckoutService.getMagicShippingInfo(req.body || {});
+    return res.status(200).json(result);
+  } catch (err) {
+    console.error('[Magic Checkout Shipping Info Error]', err.message);
+    return next(err);
+  }
+};
+
+/**
+ * Inbound Shiprocket Tracking Webhook (x-api-key header verified)
+ * POST /api/shiprocket/webhook
+ */
+const shiprocketWebhookHandler = async (req, res, next) => {
+  try {
+    const headerToken = req.headers['x-api-key'] || req.headers['x-shiprocket-signature'] || '';
+    const result = await magicCheckoutService.handleShiprocketWebhook(req.body || {}, String(headerToken));
+    return res.status(200).json({ success: true, ...result });
+  } catch (err) {
+    if (err.statusCode) return res.status(err.statusCode).json({ success: false, error: err.message });
+    return next(err);
+  }
+};
+
+/**
+ * Retrieve Order Confirmation safely for Auth Owner or Guest Confirmation Token
+ * GET /api/marshans/checkout/order/:orderNumber
+ */
+const getCheckoutConfirmationOrderHandler = async (req, res, next) => {
+  try {
+    if (!enforceMarshansStore(req, res)) return;
+    const guestToken = req.headers['x-guest-order-token'] || req.query?.guestToken || null;
+    const order = await magicCheckoutService.getCheckoutConfirmationOrder({
+      orderNumber: req.params.orderNumber,
+      firebaseUser: req.user || null,
+      guestOrderToken: guestToken
+    });
+    if (!order) {
+      return sendError(res, 'Order not found.', 404);
+    }
+    return sendSuccess(res, order, 'Order confirmation retrieved');
+  } catch (err) {
+    if (err.statusCode) return sendError(res, err.message, err.statusCode);
+    return next(err);
+  }
+};
+
+/**
+ * Guest & Public Store 2 Order Tracking Lookup
+ * POST /api/marshans/orders/track
+ */
+const trackGuestOrderHandler = async (req, res, next) => {
+  try {
+    if (!enforceMarshansStore(req, res)) return;
+    const { order_number, orderNumber, contact, guest_order_token, guestOrderToken } = req.body || {};
+    const tokenHeader = req.headers['x-guest-order-token'] || guest_order_token || guestOrderToken || null;
+    const order = await magicCheckoutService.trackStore2GuestOrder({
+      orderNumber: order_number || orderNumber || '',
+      contact: contact || '',
+      guestOrderToken: tokenHeader
+    });
+    if (!order) {
+      return sendError(res, 'Order not found for Store 2 (THE MARSHANS). Check your order number.', 404);
+    }
+    return sendSuccess(res, order, 'Order tracking details retrieved');
+  } catch (err) {
+    if (err.statusCode) return sendError(res, err.message, err.statusCode);
+    return next(err);
+  }
+};
+
+module.exports = {
+  quoteDeliveryHandler,
+  createMagicOrderHandler,
+  verifyMagicOrderHandler,
+  createDirectOrderHandler,
+  initiateDirectPaymentHandler,
+  verifyDirectPaymentHandler,
+  getCheckoutConfirmationOrderHandler,
+  trackGuestOrderHandler,
+  magicGetPromotionsHandler,
+  magicApplyPromotionHandler,
+  magicShippingInfoHandler,
+  shiprocketWebhookHandler
+};

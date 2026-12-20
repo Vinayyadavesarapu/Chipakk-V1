@@ -682,6 +682,14 @@ const verifyPayment = async (params, firebaseUser, reqStoreId) => {
     } catch (_) {}
   }
 
+  // Sync Store 2 retail paid orders to Shiprocket idempotently (Store 1 untouched)
+  if (orderStoreId === 2) {
+    try {
+      const magicCheckoutService = require('./magicCheckoutService');
+      magicCheckoutService.syncOrderToShiprocket({ orderId: order.id, isCustomForge: false }).catch(() => {});
+    } catch (_) {}
+  }
+
   return {
     success: true,
     payment_status: 'paid',
@@ -796,6 +804,47 @@ const handleWebhook = async (rawBody, signatureHeader) => {
     }
 
     if (!order) {
+      // Fallback for Razorpay Magic Checkout sessions (Store 2): finalize order idempotently on webhook capture
+      try {
+        const [magicRows] = await pool.execute(
+          'SELECT id, store_id FROM magic_checkout_sessions WHERE razorpay_order_id = ? AND store_id = 2 LIMIT 1',
+          [gatewayOrderId]
+        );
+        if (magicRows && magicRows.length > 0) {
+          const isMagicWebhookValid = razorpayService.verifyWebhookSignature({
+            rawBody,
+            signature: signatureHeader,
+            storeId: 2
+          });
+          if (!isMagicWebhookValid) {
+            const err = new Error('Invalid webhook signature for store.');
+            err.status = 400;
+            throw err;
+          }
+          const magicCheckoutService = require('./magicCheckoutService');
+          const magicResult = await magicCheckoutService.finalizeMagicCheckoutOrder({
+            razorpayOrderId: gatewayOrderId,
+            razorpayPaymentId: gatewayPaymentId,
+            razorpaySignature: signatureHeader,
+            paymentMode: 'ONLINE',
+            source: eventType,
+            eventId
+          });
+          if (magicResult && magicResult.found) {
+            return {
+              status: 'reconciled',
+              order_number: magicResult.order_number,
+              payment_status: magicResult.payment_status
+            };
+          }
+        }
+      } catch (magicErr) {
+        if (magicErr.status || magicErr.code === 'WEBHOOK_SECRET_NOT_CONFIGURED') {
+          throw magicErr;
+        }
+        console.warn(`[Payment Webhook] Magic Checkout finalization warning for ${gatewayOrderId}:`, magicErr.message);
+      }
+
       console.warn(`[Payment Webhook] Order not found for gateway order: ${gatewayOrderId}`);
       return { status: 'order_not_found', gateway_order_id: gatewayOrderId };
     }
@@ -916,6 +965,12 @@ const handleWebhook = async (rawBody, signatureHeader) => {
           }).catch(() => {});
         } catch (_) {}
       }
+      if (webhookStoreId === 2) {
+        try {
+          const magicCheckoutService = require('./magicCheckoutService');
+          magicCheckoutService.syncOrderToShiprocket({ orderId: order.id, isCustomForge: false }).catch(() => {});
+        } catch (_) {}
+      }
     } catch (err) {
       await connection.rollback();
       throw err;
@@ -953,13 +1008,18 @@ const handleWebhook = async (rawBody, signatureHeader) => {
               amount, currency, status, error_code, error_description, raw_event_reference, created_at
             ) VALUES (?, 'razorpay', ?, ?, ?, 'INR', 'failed', ?, ?, ?, NOW())
             ON DUPLICATE KEY UPDATE
-              status = 'failed',
+              status = CASE WHEN status IN ('captured', 'refunded') THEN status ELSE 'failed' END,
               error_code = VALUES(error_code),
               error_description = VALUES(error_description),
               raw_event_reference = VALUES(raw_event_reference),
               updated_at = NOW()`,
             [ord.id, gatewayOrderId, gatewayPaymentId, paymentEntity.amount || 0, errorCode, errorDesc, eventId]
           );
+
+          await pool.execute(
+            "UPDATE orders SET payment_status = 'failed', updated_at = NOW() WHERE id = ? AND payment_status = 'pending' AND UPPER(COALESCE(payment_method, '')) != 'COD'",
+            [ord.id]
+          ).catch(() => {});
 
           // Release coupon reservation on payment failure
           await releaseCouponReservation(ord.id);
@@ -983,6 +1043,10 @@ const handleWebhook = async (rawBody, signatureHeader) => {
               ) VALUES (?, 'razorpay', ?, ?, ?, 'INR', 'failed', ?, ?, NOW())`,
               [cfOrd.id, gatewayOrderId, gatewayPaymentId, paymentEntity.amount || 0, errorCode, errorDesc]
             );
+            await pool.execute(
+              "UPDATE custom_forge_orders SET payment_status = 'failed', updated_at = NOW() WHERE id = ? AND payment_status = 'pending' AND UPPER(COALESCE(payment_method, '')) != 'COD'",
+              [cfOrd.id]
+            ).catch(() => {});
           }
         }
       } catch (e) {
@@ -995,7 +1059,356 @@ const handleWebhook = async (rawBody, signatureHeader) => {
     return { status: 'recorded_failure', event: eventType };
   }
 
+  if (eventType === 'order.placed') {
+    const orderEntity = event.payload?.order?.entity || {};
+    const paymentEntity = event.payload?.payment?.entity || {};
+    const gatewayOrderId = orderEntity.id || paymentEntity.order_id || '';
+
+    if (gatewayOrderId) {
+      const [magicRows] = await pool.execute(
+        'SELECT id, store_id, cod_eligible FROM magic_checkout_sessions WHERE razorpay_order_id = ? AND store_id = 2 LIMIT 1',
+        [gatewayOrderId]
+      ).catch(() => [[]]);
+
+      if (magicRows && magicRows.length > 0) {
+        if (!razorpayService.verifyWebhookSignature({ rawBody, signature: signatureHeader, storeId: 2 })) {
+          const err = new Error('Invalid webhook signature for store.');
+          err.status = 400;
+          throw err;
+        }
+        const magicCheckoutService = require('./magicCheckoutService');
+        const magicResult = await magicCheckoutService.finalizeMagicCheckoutOrder({
+          razorpayOrderId: gatewayOrderId,
+          razorpayPaymentId: paymentEntity.id || null,
+          razorpaySignature: signatureHeader,
+          paymentMode: 'COD',
+          source: 'order.placed',
+          eventId
+        });
+        if (magicResult && magicResult.found) {
+          return {
+            status: 'reconciled_cod',
+            order_number: magicResult.order_number,
+            payment_status: magicResult.payment_status
+          };
+        }
+      }
+    }
+    return { status: 'ignored', event: eventType };
+  }
+
+  if (eventType === 'refund.created' || eventType === 'refund.processed' || eventType === 'refund.failed') {
+    const refundEntity = event.payload?.refund?.entity || {};
+    const paymentEntity = event.payload?.payment?.entity || {};
+    const refundId = refundEntity.id || '';
+    const gatewayPaymentId = refundEntity.payment_id || paymentEntity.id || '';
+    const gatewayOrderId = paymentEntity.order_id || '';
+    const refundAmount = parseInt(refundEntity.amount || 0, 10) || 0;
+    const isFailed = eventType === 'refund.failed';
+    const nextRefundStatus = isFailed ? 'failed' : (eventType === 'refund.processed' ? 'processed' : (refundEntity.status || 'created'));
+
+    let targetTable = null;
+    let ordRow = null;
+
+    if (gatewayPaymentId || gatewayOrderId) {
+      const [payRows] = await pool.execute(
+        'SELECT order_id, gateway_order_id FROM payments WHERE gateway_payment_id = ? OR gateway_order_id = ? LIMIT 1',
+        [gatewayPaymentId || '__NONE__', gatewayOrderId || '__NONE__']
+      ).catch(() => [[]]);
+
+      if (payRows && payRows[0]?.order_id) {
+        const [oRows] = await pool.execute(
+          'SELECT id, order_number, COALESCE(store_id, 1) AS store_id, payment_status, total_price FROM orders WHERE id = ? LIMIT 1',
+          [payRows[0].order_id]
+        ).catch(() => [[]]);
+        if (oRows && oRows[0]) {
+          ordRow = oRows[0];
+          targetTable = 'orders';
+        }
+      }
+      if (!ordRow) {
+        const [oRows] = await pool.execute(
+          'SELECT id, order_number, COALESCE(store_id, 1) AS store_id, payment_status, total_price FROM orders WHERE gateway_order_id = ? LIMIT 1',
+          [gatewayOrderId || '__NONE__']
+        ).catch(() => [[]]);
+        if (oRows && oRows[0]) {
+          ordRow = oRows[0];
+          targetTable = 'orders';
+        }
+      }
+      if (!ordRow) {
+        const [cfPayRows] = await pool.execute(
+          'SELECT order_id FROM custom_forge_payments WHERE gateway_payment_id = ? OR gateway_order_id = ? LIMIT 1',
+          [gatewayPaymentId || '__NONE__', gatewayOrderId || '__NONE__']
+        ).catch(() => [[]]);
+        const cfLookupId = cfPayRows?.[0]?.order_id || 0;
+        const [cfRows] = await pool.execute(
+          'SELECT id, order_number, store_id, payment_status, total_price FROM custom_forge_orders WHERE id = ? OR gateway_order_id = ? LIMIT 1',
+          [cfLookupId, gatewayOrderId || '__NONE__']
+        ).catch(() => [[]]);
+        if (cfRows && cfRows[0]) {
+          ordRow = cfRows[0];
+          targetTable = 'custom_forge_orders';
+        }
+      }
+    }
+
+    if (!ordRow) {
+      return { status: 'order_not_found', event: eventType, gateway_payment_id: gatewayPaymentId };
+    }
+
+    const ordStoreId = parseInt(ordRow.store_id, 10) || 1;
+    if (!razorpayService.verifyWebhookSignature({ rawBody, signature: signatureHeader, storeId: ordStoreId })) {
+      const err = new Error('Invalid webhook signature for store.');
+      err.status = 400;
+      throw err;
+    }
+
+    // Deduplicate against already finalized refund
+    const [refCols] = await pool.execute(
+      `SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME IN ('refund_id', 'refund_amount', 'refund_status', 'refunded_at')`,
+      [targetTable]
+    ).catch(() => [[]]);
+    const hasRefundCols = new Set((refCols || []).map(c => c.COLUMN_NAME)).has('refund_id');
+
+    if (!isFailed) {
+      const totalAmt = parseInt(ordRow.total_price || 0, 10);
+      const isFullRefund = ordStoreId === 2
+        ? (refundAmount === 0 || refundAmount >= totalAmt)
+        : (refundAmount === 0 || refundAmount >= totalAmt * 100);
+      const newPayStatus = isFullRefund ? 'refunded' : 'paid';
+
+      if (hasRefundCols) {
+        await pool.execute(
+          `UPDATE ${targetTable}
+           SET payment_status = ?,
+               refund_id = COALESCE(NULLIF(?, ''), refund_id),
+               refund_amount = CASE WHEN ? > 0 THEN ? ELSE refund_amount END,
+               refund_status = ?,
+               refunded_at = COALESCE(refunded_at, NOW()),
+               updated_at = NOW()
+           WHERE id = ?`,
+          [newPayStatus, refundId, refundAmount, refundAmount, nextRefundStatus, ordRow.id]
+        ).catch(() => {});
+      } else {
+        await pool.execute(
+          `UPDATE ${targetTable} SET payment_status = ?, updated_at = NOW() WHERE id = ?`,
+          [newPayStatus, ordRow.id]
+        ).catch(() => {});
+      }
+
+      const payTable = targetTable === 'custom_forge_orders' ? 'custom_forge_payments' : 'payments';
+      if (isFullRefund && gatewayPaymentId) {
+        await pool.execute(
+          `UPDATE ${payTable} SET status = 'refunded', updated_at = NOW() WHERE gateway_payment_id = ?`,
+          [gatewayPaymentId]
+        ).catch(() => {});
+      }
+    } else if (hasRefundCols) {
+      await pool.execute(
+        `UPDATE ${targetTable} SET refund_id = COALESCE(NULLIF(?, ''), refund_id), refund_status = 'failed', updated_at = NOW() WHERE id = ?`,
+        [refundId, ordRow.id]
+      ).catch(() => {});
+    }
+
+    return {
+      status: 'reconciled_refund',
+      event: eventType,
+      order_number: ordRow.order_number,
+      refund_id: refundId || null,
+      refund_status: nextRefundStatus
+    };
+  }
+
   return { status: 'ignored', event: eventType };
+};
+
+/**
+ * Admin: Issue Razorpay Refund for a Paid Prepaid Order (Store 1 & Store 2 isolated).
+ * Safely enforces paid-only preconditions, prevents COD Razorpay refunds, prevents duplicate refunds,
+ * cancels unshipped Store 2 Shiprocket orders, and writes audit + status history records.
+ */
+const processOrderRefund = async ({
+  orderId,
+  isCustomForge = false,
+  amountPaise = null,
+  reason = 'Customer order refund',
+  adminUser = null,
+  storeId = 2
+} = {}) => {
+  const sId = parseInt(storeId, 10) || 1;
+  if (sId !== 1 && sId !== 2) {
+    throw Object.assign(new Error('Refunds are supported for Store 1 and Store 2 only.'), { status: 403, statusCode: 403 });
+  }
+
+  const cleanId = String(orderId || '').trim();
+  const numId = parseInt(cleanId, 10);
+  let targetTable = (isCustomForge || cleanId.startsWith('CF-')) ? 'custom_forge_orders' : 'orders';
+  let ord = null;
+
+  if (targetTable === 'custom_forge_orders') {
+    if (sId !== 2) {
+      throw Object.assign(new Error('Custom Forge orders belong exclusively to Store 2.'), { status: 403, statusCode: 403 });
+    }
+    const [rows] = await pool.execute(
+      'SELECT * FROM custom_forge_orders WHERE (id = ? OR order_number = ?) AND store_id = 2 LIMIT 1',
+      [!isNaN(numId) ? numId : 0, cleanId]
+    );
+    ord = rows?.[0] || null;
+  } else {
+    const [rows] = await pool.execute(
+      'SELECT * FROM orders WHERE (id = ? OR order_number = ?) AND COALESCE(store_id, 1) = ? LIMIT 1',
+      [!isNaN(numId) ? numId : 0, cleanId, sId]
+    );
+    ord = rows?.[0] || null;
+  }
+
+  if (!ord) {
+    throw Object.assign(new Error('Order not found for refund.'), { status: 404, statusCode: 404 });
+  }
+
+  const method = String(ord.payment_method || '').toUpperCase();
+  if (method === 'COD' && String(ord.payment_status || '').toLowerCase() !== 'paid') {
+    throw Object.assign(new Error('Cash on Delivery orders cannot be refunded through Razorpay.'), { status: 400, statusCode: 400 });
+  }
+  if (String(ord.payment_status || '').toLowerCase() === 'refunded') {
+    throw Object.assign(new Error('This order has already been refunded.'), { status: 400, statusCode: 400 });
+  }
+  if (String(ord.payment_status || '').toLowerCase() !== 'paid') {
+    throw Object.assign(new Error('Only paid prepaid orders can be refunded.'), { status: 400, statusCode: 400 });
+  }
+
+  // Locate captured gateway_payment_id
+  let gatewayPaymentId = null;
+  const payTable = targetTable === 'custom_forge_orders' ? 'custom_forge_payments' : 'payments';
+  const [payRows] = await pool.execute(
+    `SELECT gateway_payment_id, amount FROM ${payTable}
+     WHERE order_id = ? AND status IN ('captured', 'authorized') AND gateway_payment_id IS NOT NULL
+     ORDER BY id DESC LIMIT 1`,
+    [ord.id]
+  ).catch(() => [[]]);
+  gatewayPaymentId = payRows?.[0]?.gateway_payment_id || null;
+
+  if (!gatewayPaymentId && ord.gateway_order_id) {
+    try {
+      const rzpOrd = await razorpayService.fetchRazorpayOrder(ord.gateway_order_id, sId);
+      if (Array.isArray(rzpOrd?.payments?.items) && rzpOrd.payments.items[0]?.id) {
+        gatewayPaymentId = rzpOrd.payments.items[0].id;
+      }
+    } catch (_) {}
+  }
+
+  if (!gatewayPaymentId) {
+    throw Object.assign(new Error('Captured Razorpay payment reference not found for this order.'), { status: 400, statusCode: 400 });
+  }
+
+  const maxRefundPaise = sId === 2 ? (parseInt(ord.total_price, 10) || 0) : ((parseInt(ord.total_price, 10) || 0) * 100);
+  const reqRefundPaise = (amountPaise !== null && amountPaise !== undefined && Number(amountPaise) > 0)
+    ? Math.min(Math.round(Number(amountPaise)), maxRefundPaise)
+    : maxRefundPaise;
+
+  const refundResult = await razorpayService.createRefund({
+    paymentId: gatewayPaymentId,
+    amountPaise: reqRefundPaise,
+    notes: {
+      order_number: ord.order_number,
+      reason: String(reason || 'Admin refund').slice(0, 200),
+      admin_uid: adminUser?.uid || 'admin'
+    },
+    storeId: sId
+  });
+
+  const isFullRefund = reqRefundPaise >= maxRefundPaise;
+  const [refCols] = await pool.execute(
+    `SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME IN ('refund_id', 'refund_amount', 'refund_status', 'refunded_at')`,
+    [targetTable]
+  ).catch(() => [[]]);
+  const hasRefundCols = new Set((refCols || []).map(c => c.COLUMN_NAME)).has('refund_id');
+
+  const statusCol = targetTable === 'custom_forge_orders' ? 'production_status' : 'fulfillment_status';
+  const cancelVal = targetTable === 'custom_forge_orders' ? 'cancelled' : 'CANCELLED';
+
+  if (hasRefundCols) {
+    await pool.execute(
+      `UPDATE ${targetTable}
+       SET payment_status = ?,
+           ${isFullRefund ? `${statusCol} = ?,` : ''}
+           refund_id = ?,
+           refund_amount = ?,
+           refund_status = ?,
+           refunded_at = NOW(),
+           updated_at = NOW()
+       WHERE id = ?`,
+      isFullRefund
+        ? [isFullRefund ? 'refunded' : 'paid', cancelVal, refundResult.refund_id, refundResult.amount, refundResult.status || 'processed', ord.id]
+        : ['paid', refundResult.refund_id, refundResult.amount, refundResult.status || 'processed', ord.id]
+    );
+  } else {
+    await pool.execute(
+      `UPDATE ${targetTable} SET payment_status = ?${isFullRefund ? `, ${statusCol} = ?` : ''}, updated_at = NOW() WHERE id = ?`,
+      isFullRefund ? ['refunded', cancelVal, ord.id] : ['paid', ord.id]
+    );
+  }
+
+  if (isFullRefund) {
+    await pool.execute(
+      `UPDATE ${payTable} SET status = 'refunded', updated_at = NOW() WHERE gateway_payment_id = ?`,
+      [gatewayPaymentId]
+    ).catch(() => {});
+
+    // Cancel unshipped Shiprocket order on Store 2 full refund cancellation
+    if (sId === 2 && ord.shiprocket_order_id) {
+      try {
+        const shiprocketService = require('./shiprocketService');
+        shiprocketService.cancelShiprocketOrder(ord.shiprocket_order_id).catch(() => {});
+      } catch (_) {}
+    }
+  }
+
+  // Record timeline & audit log
+  const actor = (adminUser && (adminUser.email || adminUser.name)) || 'Admin';
+  const orderService = require('./orderService');
+  if (targetTable === 'orders') {
+    await orderService.recordOrderStatusHistory(ord.id, isFullRefund ? 'CANCELLED' : (ord.fulfillment_status || 'PROCESSING'), {
+      changed_by: actor,
+      note: `Refund ₹${Math.round(refundResult.amount / 100)} issued via Razorpay (${refundResult.refund_id}). Reason: ${reason}`
+    });
+  } else {
+    await pool.execute(
+      'INSERT INTO custom_forge_order_status_history (order_id, new_status, note, changed_by, created_at) VALUES (?, ?, ?, ?, NOW())',
+      [ord.id, isFullRefund ? 'cancelled' : (ord.production_status || 'order_placed'), `Refund ₹${Math.round(refundResult.amount / 100)} issued (${refundResult.refund_id}). ${reason}`, actor]
+    );
+  }
+  if (adminUser?.uid) {
+    const { writeAuditLog } = require('./auditService');
+    await writeAuditLog(
+      adminUser.uid,
+      adminUser.email || null,
+      'order.refund_issued',
+      targetTable === 'custom_forge_orders' ? 'custom_forge_order' : 'order',
+      ord.id,
+      {
+        order_number: ord.order_number,
+        store_id: sId,
+        old_payment_status: ord.payment_status,
+        new_payment_status: isFullRefund ? 'refunded' : 'paid',
+        refund_id: refundResult.refund_id,
+        refund_amount_paise: refundResult.amount,
+        reason
+      }
+    ).catch((auditErr) => console.error('[Audit Log Error]', auditErr.message));
+  }
+
+  return {
+    refunded: true,
+    order_id: ord.id,
+    order_number: ord.order_number,
+    payment_status: isFullRefund ? 'refunded' : 'paid',
+    refund_id: refundResult.refund_id,
+    refund_amount_paise: refundResult.amount,
+    refund_amount_rupees: Math.round(refundResult.amount / 100),
+    refund_status: refundResult.status
+  };
 };
 
 /**
@@ -1141,6 +1554,7 @@ module.exports = {
   createPaymentOrder,
   verifyPayment,
   handleWebhook,
+  processOrderRefund,
   getPaymentStatus,
   promoteCouponReservation,
   releaseCouponReservation,

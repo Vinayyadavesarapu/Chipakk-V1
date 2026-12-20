@@ -48,15 +48,22 @@ const buildInvoiceDocument = ({ invoice, order, items }) => {
     };
   });
   const shippingCharge = toUnits(invoice.shipping_charge);
+  const codFee = toUnits(order.cod_fee);
   const shipping = shippingCharge > 0 ? {
     description: 'Shipping / delivery charges', hsn_code: null,
     taxable_value: shippingCharge, tax_rate: 0,
     cgst: 0, sgst: 0, igst: 0,
     tax: 0, line_total: shippingCharge
   } : null;
+  const codFeeLine = codFee > 0 ? {
+    description: 'Cash on Delivery (COD) handling fee', hsn_code: null,
+    taxable_value: codFee, tax_rate: 0,
+    cgst: 0, sgst: 0, igst: 0,
+    tax: 0, line_total: codFee
+  } : null;
   const totals = {
     gross_merchandise: lines.reduce((a, l) => a + l.gross_value, 0), discount: toUnits(invoice.discount_total),
-    shipping: shippingCharge, taxable_value: toUnits(invoice.total_value),
+    shipping: shippingCharge, ...(codFee > 0 ? { cod_fee: codFee } : {}), taxable_value: toUnits(invoice.total_value),
     cgst: 0, sgst: 0, igst: 0,
     total_tax: 0, total_value: toUnits(invoice.total_value)
   };
@@ -69,7 +76,7 @@ const buildInvoiceDocument = ({ invoice, order, items }) => {
     recipient: { name: invoice.recipient_name, address: invoice.recipient_address, gstin: invoice.recipient_gstin || null,
       pincode: addr.pincode || null },
     place_of_supply: invoice.place_of_supply, place_of_supply_code: invoice.place_of_supply_code, supply_type: 'NONE',
-    lines, shipping, totals,
+    lines, shipping, ...(codFeeLine ? { cod_fee: codFeeLine } : {}), totals,
     totals_rupees: Object.fromEntries(Object.entries(totals).map(([k, v]) => [k, rupees(v, unit)]))
   };
 };
@@ -77,14 +84,14 @@ const buildInvoiceDocument = ({ invoice, order, items }) => {
 /** Every figure on an invoice must reconcile; a mismatch aborts issuing (nothing is stored). */
 const assertReconciles = (doc) => {
   const t = doc.totals; const errs = [];
-  const lineTax = doc.lines.reduce((a, l) => a + l.tax, 0) + (doc.shipping ? doc.shipping.tax : 0);
-  const lineTaxable = doc.lines.reduce((a, l) => a + l.taxable_value, 0) + (doc.shipping ? doc.shipping.taxable_value : 0);
-  const splitTotal = doc.lines.reduce((a, l) => a + l.cgst + l.sgst + l.igst, 0) + (doc.shipping ? doc.shipping.cgst + doc.shipping.sgst + doc.shipping.igst : 0);
+  const lineTax = doc.lines.reduce((a, l) => a + l.tax, 0) + (doc.shipping ? doc.shipping.tax : 0) + (doc.cod_fee ? doc.cod_fee.tax : 0);
+  const lineTaxable = doc.lines.reduce((a, l) => a + l.taxable_value, 0) + (doc.shipping ? doc.shipping.taxable_value : 0) + (doc.cod_fee ? doc.cod_fee.taxable_value : 0);
+  const splitTotal = doc.lines.reduce((a, l) => a + l.cgst + l.sgst + l.igst, 0) + (doc.shipping ? doc.shipping.cgst + doc.shipping.sgst + doc.shipping.igst : 0) + (doc.cod_fee ? doc.cod_fee.cgst + doc.cod_fee.sgst + doc.cod_fee.igst : 0);
   if (lineTaxable !== t.taxable_value) errs.push(`line taxable values (${lineTaxable}) != invoice taxable value (${t.taxable_value})`);
   if (t.taxable_value + t.total_tax !== t.total_value) errs.push('taxable value + tax != total');
   if (splitTotal !== t.total_tax) errs.push(`CGST/SGST/IGST (${splitTotal}) != total tax (${t.total_tax})`);
   if (lineTax !== t.total_tax && doc.supply_type !== 'NONE') errs.push(`line taxes (${lineTax}) != total tax (${t.total_tax})`);
-  if (t.gross_merchandise - t.discount + t.shipping !== t.total_value) errs.push('merchandise - discount + shipping != total');
+  if (t.gross_merchandise - t.discount + t.shipping + (t.cod_fee || 0) !== t.total_value) errs.push('merchandise - discount + shipping + cod_fee != total');
   if (errs.length) throw fail(`Invoice figures do not reconcile: ${errs.join('; ')}`, 500, 'INVOICE_RECONCILIATION');
 };
 

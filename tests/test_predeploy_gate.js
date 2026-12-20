@@ -316,9 +316,10 @@ check('2.7 findUserByFirebaseUid does not select non-existent "role" column from
 // =============================================================================
 // SUITE 3: VELOCITY INTEGRATION (ENDPOINT PATHS & AUTH RULES)
 // =============================================================================
-console.log('\n--- SUITE 3: VELOCITY SHIPPING INTEGRATION (STORE 2) ---');
+console.log('\n--- SUITE 3: VELOCITY (STORE 1 ONLY) & SHIPROCKET (STORE 2 ONLY) ---');
 
 const velocityServiceContent = fs.readFileSync(path.join(__dirname, '../server/services/velocityService.js'), 'utf8');
+const shiprocketServiceContent = fs.readFileSync(path.join(__dirname, '../server/services/shiprocketService.js'), 'utf8');
 
 // Check 3.1: Auth Token Endpoint is POST /custom/api/v1/auth-token
 check('3.1 Auth endpoint matches Velocity documentation: POST /custom/api/v1/auth-token',
@@ -343,7 +344,17 @@ check('3.4 Forward order endpoint matches Velocity documentation: POST /custom/a
 // Check 3.5: Credentials strictly server-side
 check('3.5 Credentials exclusively read from process.env server-side',
   velocityServiceContent.includes('process.env.VELOCITY_USERNAME') &&
-  velocityServiceContent.includes('process.env.VELOCITY_PASSWORD')
+  velocityServiceContent.includes('process.env.VELOCITY_PASSWORD') &&
+  velocityServiceContent.includes('VELOCITY_DISABLED_FOR_STORE_2')
+);
+
+check('3.6 Shiprocket service strictly handles Store 2 serviceability, order creation, AWB, cancel & tracking',
+  shiprocketServiceContent.includes('/v1/external/auth/login') &&
+  shiprocketServiceContent.includes('/v1/external/courier/serviceability/') &&
+  shiprocketServiceContent.includes('/v1/external/orders/create/adhoc') &&
+  shiprocketServiceContent.includes('/v1/external/courier/assign/awb') &&
+  shiprocketServiceContent.includes('/v1/external/orders/cancel') &&
+  shiprocketServiceContent.includes('/v1/external/courier/track/awb/')
 );
 
 

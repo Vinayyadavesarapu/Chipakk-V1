@@ -391,6 +391,21 @@ function normalizeOrder(o) {
         total_price: totalPriceRupees,
         total_price_rupees: totalPriceRupees,
         total_price_paise: totalPriceRupees * 100,
+        cod_fee_rupees: o.cod_fee_rupees !== undefined ? o.cod_fee_rupees : (isStore2 ? Math.round((parseInt(o.cod_fee, 10) || 0) / 100) : 0),
+        shiprocket_order_id: o.shiprocket_order_id || null,
+        shiprocket_shipment_id: o.shiprocket_shipment_id || null,
+        awb_code: o.awb_code || o.tracking_no || '',
+        courier_name: o.courier_name || o.courier || '',
+        shiprocket_status: o.shiprocket_status || null,
+        pickup_status: o.pickup_status || null,
+        pickup_scheduled_date: o.pickup_scheduled_date || null,
+        pickup_token_number: o.pickup_token_number || null,
+        label_url: o.label_url || null,
+        manifest_url: o.manifest_url || null,
+        refund_id: o.refund_id || null,
+        refund_amount_rupees: o.refund_amount_rupees !== undefined ? o.refund_amount_rupees : (isStore2 ? Math.round((parseInt(o.refund_amount, 10) || 0) / 100) : (parseInt(o.refund_amount, 10) || 0)),
+        refund_status: o.refund_status || null,
+        refunded_at: o.refunded_at || null,
         payment_status: String(o.payment_status || 'paid').toLowerCase() === 'paid' ? 'Paid' : (String(o.payment_status).charAt(0).toUpperCase() + String(o.payment_status).slice(1)),
         payment_method: o.payment_method || '',
         gateway_order_id: o.gateway_order_id || '',
@@ -4218,7 +4233,223 @@ async function openOrderDetailModal(orderId) {
     }
 }
 
+async function runAdminOrderAction(btn, endpoint, payload, successMessage, onDone) {
+    if (!btn) return;
+    const origText = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = 'PROCESSING...';
+    try {
+        const res = await apiClient.post(endpoint, payload || {});
+        const data = res?.data || res;
+        showToast(typeof successMessage === 'function' ? successMessage(data) : successMessage);
+        if (typeof onDone === 'function') await onDone(data);
+    } catch (err) {
+        showToast(`Action failed: ${err.message}`, 'error');
+    } finally {
+        btn.disabled = false;
+        btn.textContent = origText;
+    }
+}
+
+function bindShiprocketAndRefundControls({ prefix, order, isCustomForge, activeStoreId, onRefresh }) {
+    const orderKey = order.id || order.order_id || order.order_number;
+    const orderLabel = order.order_number || order.order_id || `#${order.id}`;
+    const apiPrefix = isCustomForge ? `/admin/custom-forge/orders/${orderKey}` : `/admin/orders/${orderKey}`;
+
+    const payStatusLower = String(order.payment_status || '').toLowerCase();
+    const payMethodUpper = String(order.payment_method || '').toUpperCase();
+    const refundBtn = document.getElementById(`${prefix === 'ord' ? 'ord' : 'cf'}-issue-refund-btn`);
+    const refundMetaEl = document.getElementById(`${prefix === 'ord' ? 'ord-detail' : 'cf-detail'}-refund-meta`);
+
+    if (refundMetaEl) {
+        if (order.refund_status || order.refund_id) {
+            const refAmt = order.refund_amount_rupees ? `₹${order.refund_amount_rupees}` : '';
+            const refIdStr = order.refund_id ? `ID: ${escapeHtml(order.refund_id)}` : '';
+            refundMetaEl.innerHTML = `Refund: <span>${escapeHtml(String(order.refund_status || 'initiated').toUpperCase())}</span> ${[refAmt, refIdStr].filter(Boolean).join(' · ')}`;
+            refundMetaEl.style.display = 'block';
+        } else {
+            refundMetaEl.style.display = 'none';
+        }
+    }
+
+    if (refundBtn) {
+        const canRefund = payStatusLower === 'paid' && payMethodUpper !== 'COD';
+        refundBtn.style.display = canRefund ? 'inline-block' : 'none';
+        refundBtn.onclick = () => {
+            showConfirmModal(
+                'Issue Razorpay Refund?',
+                `Initiate full Razorpay refund for paid online order ${orderLabel} (₹${order.total_price_rupees !== undefined ? order.total_price_rupees : order.total_price})? Unshipped Shiprocket shipments will be cancelled automatically.`,
+                async () => {
+                    await runAdminOrderAction(
+                        refundBtn,
+                        `${apiPrefix}/refund`,
+                        { is_custom_forge: isCustomForge, reason: 'Admin requested refund' },
+                        (d) => `Refund ${d?.refund_id || 'initiated'} (${d?.refund_status || 'processed'}) for ${orderLabel}`,
+                        onRefresh
+                    );
+                }
+            );
+        };
+    }
+
+    const panel = document.getElementById(`${prefix}-shiprocket-ops-panel`);
+    if (!panel) return;
+
+    if (!isCustomForge && parseInt(activeStoreId, 10) !== 2) {
+        panel.style.display = 'none';
+        return;
+    }
+    panel.style.display = 'block';
+
+    const statusBadge = document.getElementById(`${prefix}-sr-status-badge`);
+    const metaGrid = document.getElementById(`${prefix}-sr-meta-grid`);
+    const gateNote = document.getElementById(`${prefix}-sr-gate-note`);
+
+    const srOrderId = order.shiprocket_order_id || null;
+    const srShipmentId = order.shiprocket_shipment_id || null;
+    const awb = order.awb_code || order.tracking_no || null;
+    const courier = order.courier_name || order.courier || null;
+    const srStatus = order.shiprocket_status || (srOrderId ? 'CREATED (AWAITING AWB/PICKUP)' : 'NOT SYNCED');
+    const pickupStatus = order.pickup_status || (srShipmentId ? 'not_scheduled' : '-');
+    const pickupDate = order.pickup_scheduled_date || order.ship_date || '-';
+
+    if (statusBadge) {
+        statusBadge.textContent = String(srStatus).replace(/_/g, ' ').toUpperCase();
+        statusBadge.style.background = srStatus === 'DELIVERED' ? '#dcfce7' : (srStatus === 'CANCELLED' ? '#fee2e2' : '#dbeafe');
+        statusBadge.style.color = srStatus === 'DELIVERED' ? '#166534' : (srStatus === 'CANCELLED' ? '#991b1b' : '#1e40af');
+    }
+
+    if (metaGrid) {
+        metaGrid.innerHTML = `
+            <div><strong>SR Order ID:</strong> <span style="font-family:monospace;">${escapeHtml(srOrderId || '-')}</span></div>
+            <div><strong>Shipment ID:</strong> <span style="font-family:monospace;">${escapeHtml(srShipmentId || '-')}</span></div>
+            <div><strong>AWB Code:</strong> <span style="font-family:monospace;">${escapeHtml(awb || 'Not Assigned')}</span></div>
+            <div><strong>Courier:</strong> ${escapeHtml(courier || '-')}</div>
+            <div><strong>Pickup Status:</strong> ${escapeHtml(String(pickupStatus).replace(/_/g, ' ').toUpperCase())}</div>
+            <div><strong>Pickup Date:</strong> ${escapeHtml(pickupDate ? String(pickupDate).slice(0, 16) : '-')}</div>
+        `;
+    }
+
+    const cfProdStatus = String(order.production_status || '').toLowerCase();
+    const isCfReady = !isCustomForge || ['ready_to_ship', 'shipped', 'delivered'].includes(cfProdStatus);
+    if (gateNote) {
+        if (!isCfReady && !srOrderId) {
+            gateNote.style.display = 'block';
+            gateNote.textContent = `Custom Forge protection: Order is currently in '${cfProdStatus || 'order_placed'}'. Advance status to READY TO SHIP after QC before dispatching to Shiprocket.`;
+        } else {
+            gateNote.style.display = 'none';
+        }
+    }
+
+    const dispatchBtn = document.getElementById(`${prefix}-sr-dispatch-btn`);
+    const awbBtn = document.getElementById(`${prefix}-sr-awb-btn`);
+    const pickupBtn = document.getElementById(`${prefix}-sr-pickup-btn`);
+    const labelBtn = document.getElementById(`${prefix}-sr-label-btn`);
+    const manifestBtn = document.getElementById(`${prefix}-sr-manifest-btn`);
+    const trackBtn = document.getElementById(`${prefix}-sr-track-btn`);
+    const cancelBtn = document.getElementById(`${prefix}-sr-cancel-btn`);
+    const labelLink = document.getElementById(`${prefix}-sr-label-link`);
+    const manifestLink = document.getElementById(`${prefix}-sr-manifest-link`);
+
+    if (dispatchBtn) {
+        dispatchBtn.disabled = Boolean(srOrderId) || !isCfReady || payStatusLower === 'refunded';
+        dispatchBtn.onclick = () => runAdminOrderAction(
+            dispatchBtn,
+            `${apiPrefix}/shiprocket-dispatch`,
+            { is_custom_forge: isCustomForge },
+            (d) => `Dispatched to Shiprocket (SR Order #${d?.shiprocket_order_id || 'Synced'})`,
+            onRefresh
+        );
+    }
+    if (awbBtn) {
+        awbBtn.disabled = !srShipmentId || Boolean(awb);
+        awbBtn.onclick = () => runAdminOrderAction(
+            awbBtn,
+            `${apiPrefix}/shiprocket-awb`,
+            { is_custom_forge: isCustomForge },
+            (d) => `AWB assigned: ${d?.awb_code || 'OK'}`,
+            onRefresh
+        );
+    }
+    if (pickupBtn) {
+        pickupBtn.disabled = !srShipmentId || !awb;
+        pickupBtn.onclick = () => runAdminOrderAction(
+            pickupBtn,
+            `${apiPrefix}/shiprocket-pickup`,
+            { is_custom_forge: isCustomForge },
+            (d) => `Pickup scheduled (${d?.pickup_scheduled_date || 'Requested'})`,
+            onRefresh
+        );
+    }
+    if (labelBtn) {
+        labelBtn.disabled = !srShipmentId;
+        labelBtn.onclick = () => runAdminOrderAction(
+            labelBtn,
+            `${apiPrefix}/shiprocket-label`,
+            { is_custom_forge: isCustomForge },
+            (d) => d?.label_url ? 'Shipping label generated' : 'Label request completed',
+            onRefresh
+        );
+    }
+    if (manifestBtn) {
+        manifestBtn.disabled = !srShipmentId;
+        manifestBtn.onclick = () => runAdminOrderAction(
+            manifestBtn,
+            `${apiPrefix}/shiprocket-manifest`,
+            { is_custom_forge: isCustomForge },
+            (d) => d?.manifest_url ? 'Manifest generated' : 'Manifest request completed',
+            onRefresh
+        );
+    }
+    if (trackBtn) {
+        trackBtn.disabled = !awb;
+        trackBtn.onclick = () => runAdminOrderAction(
+            trackBtn,
+            `${apiPrefix}/shiprocket-track`,
+            { is_custom_forge: isCustomForge },
+            (d) => `Tracking reconciled: ${d?.current_status || 'Updated'}`,
+            onRefresh
+        );
+    }
+    if (cancelBtn) {
+        cancelBtn.disabled = !srOrderId || srStatus === 'CANCELLED' || srStatus === 'DELIVERED';
+        cancelBtn.onclick = () => {
+            showConfirmModal(
+                'Cancel Shiprocket Shipment?',
+                `Cancel Shiprocket shipment #${srOrderId} for ${orderLabel}?`,
+                async () => {
+                    await runAdminOrderAction(
+                        cancelBtn,
+                        `${apiPrefix}/shiprocket-cancel`,
+                        { is_custom_forge: isCustomForge, shiprocket_order_id: srOrderId },
+                        () => `Shiprocket shipment cancelled for ${orderLabel}`,
+                        onRefresh
+                    );
+                }
+            );
+        };
+    }
+
+    if (labelLink) {
+        if (order.label_url) {
+            labelLink.style.display = 'inline-block';
+            labelLink.href = order.label_url;
+        } else {
+            labelLink.style.display = 'none';
+        }
+    }
+    if (manifestLink) {
+        if (order.manifest_url) {
+            manifestLink.style.display = 'inline-block';
+            manifestLink.href = order.manifest_url;
+        } else {
+            manifestLink.style.display = 'none';
+        }
+    }
+}
+
 function renderOrderDetailModalContent(o) {
+    const activeStoreId = apiClient.getActiveStoreId ? apiClient.getActiveStoreId() : 1;
     document.getElementById('ord-detail-title').textContent = `[ORDER DETAILS: ${o.order_id}]`;
     document.getElementById('ord-detail-date').textContent = `Placed on: ${new Date(o.created_at).toLocaleString()}`;
 
@@ -4270,8 +4501,10 @@ function renderOrderDetailModalContent(o) {
     // Detailed price breakdown
     const subtotal = o.subtotal_rupees !== undefined ? o.subtotal_rupees : o.total_price;
     const shipping = o.shipping_charge_rupees !== undefined ? o.shipping_charge_rupees : 0;
+    const codFee = o.cod_fee_rupees !== undefined ? o.cod_fee_rupees : 0;
     const discount = o.discount_total_rupees !== undefined ? o.discount_total_rupees : 0;
     const couponInfo = o.coupon_code ? ` [Coupon: ${o.coupon_code}]` : '';
+    const codFeeSegment = codFee > 0 ? ` | COD Fee: ₹${codFee}` : '';
 
     // Inclusive GST breakdown
     const tax = o.tax_amount_rupees !== undefined ? o.tax_amount_rupees : (o.tax_amount ? Math.round(o.tax_amount / 100) : 0);
@@ -4284,7 +4517,7 @@ function renderOrderDetailModalContent(o) {
     document.getElementById('ord-detail-total').innerHTML = `
         ₹${o.total_price}
         <div style="font-size:0.75rem; color:#555; font-weight:normal; margin-top:3px;">
-            Subtotal: ₹${subtotal} | Shipping: ₹${shipping}${shipMethod} | Discount: -₹${discount}${couponInfo}
+            Subtotal: ₹${subtotal} | Shipping: ₹${shipping}${shipMethod}${codFeeSegment} | Discount: -₹${discount}${couponInfo}
         </div>
         ${tax > 0 ? `
         <div style="font-size:0.75rem; color:#047857; font-weight:600; margin-top:3px;">
@@ -4366,18 +4599,31 @@ function renderOrderDetailModalContent(o) {
         btn.addEventListener('click', () => advanceProductionItemStage(btn.getAttribute('data-itemid')));
     });
 
-    document.getElementById('ord-ship-courier').value = o.courier || '';
-    document.getElementById('ord-ship-tracking-no').value = o.tracking_no || '';
+    document.getElementById('ord-ship-courier').value = o.courier_name || o.courier || '';
+    document.getElementById('ord-ship-tracking-no').value = o.awb_code || o.tracking_no || '';
     document.getElementById('ord-ship-date').value = o.ship_date || '';
     document.getElementById('ord-ship-notes').value = o.ship_notes || '';
 
     const extTrackBtn = document.getElementById('track-shipment-external-btn');
-    if (o.tracking_no) {
+    const resolvedAwb = o.awb_code || o.tracking_no;
+    if (resolvedAwb) {
         extTrackBtn.style.display = 'inline-block';
-        extTrackBtn.href = `https://www.google.com/search?q=${encodeURIComponent((o.courier || '') + ' tracking ' + o.tracking_no)}`;
+        extTrackBtn.href = parseInt(activeStoreId, 10) === 2
+            ? `https://shiprocket.co/tracking/${encodeURIComponent(String(resolvedAwb).trim())}`
+            : `https://www.google.com/search?q=${encodeURIComponent((o.courier || '') + ' tracking ' + resolvedAwb)}`;
     } else {
         extTrackBtn.style.display = 'none';
     }
+
+    bindShiprocketAndRefundControls({
+        prefix: 'ord',
+        order: o,
+        isCustomForge: false,
+        activeStoreId,
+        onRefresh: async () => {
+            await Promise.allSettled([refreshOrdersFromAPI(), openOrderDetailModal(o.order_id || o.id)]);
+        }
+    });
 }
 
 function renderOrderTimeline(order) {
@@ -5929,16 +6175,18 @@ async function openCustomForgeDetailModal(orderId) {
         const dateEl = document.getElementById('cf-detail-date');
         if (dateEl) dateEl.textContent = `Placed on ${new Date(order.created_at).toLocaleString('en-IN')}`;
 
-        // Lifecycle Status Select with Payment-to-Production Enforcement
+        // Lifecycle Status Select with Payment-to-Production Enforcement (supports Paid online + Confirmed COD)
         const statusSelect = document.getElementById('cf-detail-status-select');
-        const isPaid = (order.payment_status || '').toLowerCase() === 'paid';
+        const payStatLower = (order.payment_status || '').toLowerCase();
+        const isConfirmedCod = String(order.payment_method || '').toUpperCase() === 'COD' && payStatLower !== 'failed' && payStatLower !== 'refunded';
+        const isPaidOrCod = payStatLower === 'paid' || isConfirmedCod;
         if (statusSelect) {
             statusSelect.value = order.production_status || 'order_placed';
             const prodStages = ['3d_printing', 'post_processing', 'nameplate_fabrication', 'quality_check', 'ready_to_ship', 'shipped', 'delivered'];
             Array.from(statusSelect.options).forEach(opt => {
                 if (prodStages.includes(opt.value)) {
-                    opt.disabled = !isPaid;
-                    opt.textContent = opt.value.replace(/_/g, ' ').toUpperCase() + (!isPaid ? ' (LOCKED: UNPAID)' : '');
+                    opt.disabled = !isPaidOrCod;
+                    opt.textContent = opt.value.replace(/_/g, ' ').toUpperCase() + (!isPaidOrCod ? ' (LOCKED: UNPAID)' : '');
                 } else {
                     opt.disabled = false;
                     opt.textContent = opt.value.replace(/_/g, ' ').toUpperCase();
@@ -6078,13 +6326,43 @@ async function openCustomForgeDetailModal(orderId) {
         if (shipEl) {
             shipEl.textContent = shipFee > 0 ? `₹${Math.round(shipFee / 100).toLocaleString('en-IN')}` : 'FREE';
         }
+        const codFeePaise = order.cod_fee !== undefined ? Number(order.cod_fee || 0) : (order.cod_fee_rupees ? Number(order.cod_fee_rupees) * 100 : 0);
+        const codRowEl = document.getElementById('cf-detail-cod-row');
+        const codFeeEl = document.getElementById('cf-detail-cod-fee');
+        if (codRowEl && codFeeEl) {
+            if (codFeePaise > 0) {
+                codRowEl.style.display = 'block';
+                codFeeEl.textContent = `₹${Math.round(codFeePaise / 100).toLocaleString('en-IN')}`;
+            } else {
+                codRowEl.style.display = 'none';
+            }
+        }
         const totalEl = document.getElementById('cf-detail-total');
         if (totalEl) totalEl.textContent = `₹${Math.round((totalPaise || 0) / 100).toLocaleString('en-IN')}`;
         const payStatusEl = document.getElementById('cf-detail-pay-status');
         if (payStatusEl) {
-            payStatusEl.textContent = (order.payment_status || 'captured').toUpperCase();
-            payStatusEl.className = 'status-badge status-live';
+            const pStat = String(order.payment_status || 'pending').toUpperCase();
+            payStatusEl.textContent = pStat;
+            payStatusEl.className = `status-badge ${pStat === 'PAID' ? 'status-live' : (pStat === 'REFUNDED' ? 'status-cancelled' : 'status-upcoming')}`;
         }
+        const cfPayMetaEl = document.getElementById('cf-detail-pay-meta');
+        if (cfPayMetaEl) {
+            const mStr = order.payment_method ? `Method: <strong>${escapeHtml(order.payment_method)}</strong>` : '';
+            const gwStr = order.gateway_order_id ? `Ref: <span style="font-family:monospace;">${escapeHtml(order.gateway_order_id)}</span>` : '';
+            const metaText = [mStr, gwStr].filter(Boolean).join(' | ');
+            cfPayMetaEl.innerHTML = metaText;
+            cfPayMetaEl.style.display = metaText ? 'block' : 'none';
+        }
+
+        bindShiprocketAndRefundControls({
+            prefix: 'cf',
+            order,
+            isCustomForge: true,
+            activeStoreId: 2,
+            onRefresh: async () => {
+                await Promise.allSettled([refreshCustomForgeOrdersFromAPI(), openCustomForgeDetailModal(order.id)]);
+            }
+        });
 
         // Production Audit Trail
         const timelineEl = document.getElementById('cf-timeline-container');
@@ -6129,9 +6407,11 @@ async function updateCustomForgeStatus() {
     if (!targetStatus) return;
 
     const prodStages = ['3d_printing', 'post_processing', 'nameplate_fabrication', 'quality_check', 'ready_to_ship', 'shipped', 'delivered'];
-    const isPaid = (activeCfOrderViewing.payment_status || '').toLowerCase() === 'paid';
-    if (prodStages.includes(targetStatus) && !isPaid) {
-        showToast(`Cannot enter production: Order #${activeCfOrderViewing.order_number} is unpaid (payment_status: ${activeCfOrderViewing.payment_status}). Only verified paid orders can enter production.`, "error");
+    const pLower = (activeCfOrderViewing.payment_status || '').toLowerCase();
+    const isCodConfirmed = String(activeCfOrderViewing.payment_method || '').toUpperCase() === 'COD' && pLower !== 'failed' && pLower !== 'refunded';
+    const isPaidOrCod = pLower === 'paid' || isCodConfirmed;
+    if (prodStages.includes(targetStatus) && !isPaidOrCod) {
+        showToast(`Cannot enter production: Order #${activeCfOrderViewing.order_number} is unpaid (payment_status: ${activeCfOrderViewing.payment_status}). Only verified paid or confirmed COD orders can enter production.`, "error");
         return;
     }
 

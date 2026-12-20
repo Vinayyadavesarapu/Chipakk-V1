@@ -25,68 +25,65 @@ const getBaseUrl = () => {
   return url.replace(/\/+$/, '');
 };
 
-const getUsername = (storeId = 2) => {
+/**
+ * Velocity Shipping is restricted EXCLUSIVELY to CHIPAKK (Store ID 1).
+ * THE MARSHANS (Store ID 2) uses Shiprocket as its sole shipping provider.
+ */
+const assertStore1VelocityAllowed = (storeId) => {
   const sId = parseInt(storeId, 10);
-  if (sId === 1 && process.env.CHIPAKK_VELOCITY_USERNAME) {
-    return process.env.CHIPAKK_VELOCITY_USERNAME;
+  if (sId !== 1) {
+    const err = new Error('Velocity shipping is permanently disabled for Store 2 (THE MARSHANS). Shiprocket is the sole shipping provider for Store 2.');
+    err.code = 'VELOCITY_DISABLED_FOR_STORE_2';
+    err.statusCode = 403;
+    throw err;
   }
-  if (sId === 2 && process.env.MARSHANS_VELOCITY_USERNAME) {
-    return process.env.MARSHANS_VELOCITY_USERNAME;
+};
+
+const getUsername = (storeId = 1) => {
+  const sId = parseInt(storeId, 10);
+  if (sId !== 1) return '';
+  if (process.env.CHIPAKK_VELOCITY_USERNAME) {
+    return process.env.CHIPAKK_VELOCITY_USERNAME;
   }
   return process.env.VELOCITY_USERNAME || '';
 };
 
-const getPassword = (storeId = 2) => {
+const getPassword = (storeId = 1) => {
   const sId = parseInt(storeId, 10);
-  if (sId === 1 && process.env.CHIPAKK_VELOCITY_PASSWORD) {
+  if (sId !== 1) return '';
+  if (process.env.CHIPAKK_VELOCITY_PASSWORD) {
     return process.env.CHIPAKK_VELOCITY_PASSWORD;
-  }
-  if (sId === 2 && process.env.MARSHANS_VELOCITY_PASSWORD) {
-    return process.env.MARSHANS_VELOCITY_PASSWORD;
   }
   return process.env.VELOCITY_PASSWORD || '';
 };
 
-const getPickupPincode = (storeId = 2) => {
-  const sId = parseInt(storeId, 10);
-  if (sId === 1) {
-    const pin = process.env.CHIPAKK_PICKUP_PINCODE;
-    if (!pin || !/^\d{6}$/.test(String(pin).trim())) {
-      const err = new Error('Pickup pincode is not configured for CHIPAKK. Please set CHIPAKK_PICKUP_PINCODE in environment variables.');
-      err.code = 'CHIPAKK_PICKUP_PINCODE_MISSING';
-      err.statusCode = 500;
-      throw err;
-    }
-    return String(pin).trim();
-  }
-  const pin = process.env.MARSHANS_PICKUP_PINCODE;
+const getPickupPincode = (storeId = 1) => {
+  assertStore1VelocityAllowed(storeId);
+  const pin = process.env.CHIPAKK_PICKUP_PINCODE;
   if (!pin || !/^\d{6}$/.test(String(pin).trim())) {
-    const err = new Error('Pickup pincode is not configured. Please set MARSHANS_PICKUP_PINCODE in environment variables.');
-    err.code = 'MARSHANS_PICKUP_PINCODE_MISSING';
+    const err = new Error('Pickup pincode is not configured for CHIPAKK. Please set CHIPAKK_PICKUP_PINCODE in environment variables.');
+    err.code = 'CHIPAKK_PICKUP_PINCODE_MISSING';
     err.statusCode = 500;
     throw err;
   }
   return String(pin).trim();
 };
 
-const isPickupConfigured = (storeId = 2) => {
+const isPickupConfigured = (storeId = 1) => {
   const sId = parseInt(storeId, 10);
-  if (sId === 1) {
-    const pin = process.env.CHIPAKK_PICKUP_PINCODE;
-    return Boolean(pin && /^\d{6}$/.test(String(pin).trim()));
-  }
-  const pin = process.env.MARSHANS_PICKUP_PINCODE;
+  if (sId !== 1) return false;
+  const pin = process.env.CHIPAKK_PICKUP_PINCODE;
   return Boolean(pin && /^\d{6}$/.test(String(pin).trim()));
 };
 
-const getDefaultPickupPincode = () => getPickupPincode(2);
-
 /**
- * Check if Velocity credentials are fully provisioned
+ * Check if Velocity credentials are fully provisioned for Store 1 (Store 2 always returns false)
  */
-const isConfigured = (storeId = 2) => {
-  const user = getUsername(storeId);
-  const pass = getPassword(storeId);
+const isConfigured = (storeId = 1) => {
+  const sId = parseInt(storeId, 10);
+  if (sId !== 1) return false;
+  const user = getUsername(sId);
+  const pass = getPassword(sId);
   return Boolean(user && pass && user.trim() && pass.trim());
 };
 
@@ -100,10 +97,10 @@ const resetTokenCache = () => {
 
 /**
  * Server-Side Token Manager
- * Obtains and caches a 24-hour JWT token from Velocity API.
- * Automatically renews when expired or within 30 minutes of expiration.
+ * Obtains and caches a 24-hour JWT token from Velocity API (Store 1 only).
  */
-const getAuthToken = async (storeId = 2) => {
+const getAuthToken = async (storeId = 1) => {
+  assertStore1VelocityAllowed(storeId);
   if (!isConfigured(storeId)) {
     const err = new Error('Velocity Shipping credentials are not configured on the server. Please set VELOCITY_USERNAME and VELOCITY_PASSWORD.');
     err.code = 'VELOCITY_NOT_CONFIGURED';
@@ -260,9 +257,10 @@ const normalizeServiceabilityResponse = (data) => {
 const checkServiceability = async ({
   to,
   payment_mode = 'prepaid',
-  storeId = 2
+  storeId = 1
 }) => {
   const sId = parseInt(storeId, 10) || 1;
+  assertStore1VelocityAllowed(sId);
   if (!isPickupConfigured(sId)) {
     return {
       serviceable: false,
@@ -304,7 +302,8 @@ const checkServiceability = async ({
  * @param {number|string} [storeId=2] - Store ID
  * @returns {Promise<Object>} Velocity order ID, shipment ID, AWB, courier name, tracking URL
  */
-const createForwardShipment = async (payload, storeId = 2) => {
+const createForwardShipment = async (payload, storeId = 1) => {
+  assertStore1VelocityAllowed(storeId);
   if (!payload || !payload.order_id) {
     const err = new Error('Order details are required to orchestrate shipment.');
     err.statusCode = 400;
@@ -345,7 +344,8 @@ const createForwardShipment = async (payload, storeId = 2) => {
  * @param {number|string} [storeId=2] - Store ID
  * @returns {Promise<Object>} Tracking details including status, courier, activities timeline, track URL
  */
-const trackShipment = async (awbs, storeId = 2) => {
+const trackShipment = async (awbs, storeId = 1) => {
+  assertStore1VelocityAllowed(storeId);
   const awbList = Array.isArray(awbs)
     ? awbs.map(a => String(a).trim()).filter(Boolean)
     : [String(awbs || '').trim()].filter(Boolean);
@@ -369,7 +369,8 @@ const trackShipment = async (awbs, storeId = 2) => {
  * @param {number|string} [storeId=2] - Store ID
  * @returns {Promise<Object>} Cancellation status
  */
-const cancelShipment = async (awbs, storeId = 2) => {
+const cancelShipment = async (awbs, storeId = 1) => {
+  assertStore1VelocityAllowed(storeId);
   const awbList = Array.isArray(awbs)
     ? awbs.map(a => String(a).trim()).filter(Boolean)
     : [String(awbs || '').trim()].filter(Boolean);
@@ -395,7 +396,8 @@ const cancelShipment = async (awbs, storeId = 2) => {
  * @param {number|string} [storeId=2] - Store ID
  * @returns {Promise<Object>} Reverse pickup confirmation
  */
-const createReverseShipment = async (payload, storeId = 2) => {
+const createReverseShipment = async (payload, storeId = 1) => {
+  assertStore1VelocityAllowed(storeId);
   if (!payload || !payload.order_id) {
     const err = new Error('Order details are required for reverse pickup.');
     err.statusCode = 400;

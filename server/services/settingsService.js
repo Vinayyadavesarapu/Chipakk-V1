@@ -30,7 +30,8 @@ const STORE_1_DEFAULTS = {
 
 /**
  * Store 2 (THE MARSHANS) Default Settings Profile
- * Heavy parcel shipping fee (₹100), strictly NO free shipping, 3D printing & quotation parameters
+ * Heavy parcel fallback fee (₹80 in paise matching shippingService.SHIPPING_DEFAULTS[2]),
+ * strictly NO free shipping unless explicitly overridden, 3D printing & quotation parameters
  */
 const STORE_2_DEFAULTS = {
   store_name: 'THE MARSHANS',
@@ -42,7 +43,7 @@ const STORE_2_DEFAULTS = {
   gst_enabled: false,
   tax_pricing_mode: 'inclusive',
   invoice_prefix: 'MRS',
-  shipping_fee: 10000,
+  shipping_fee: 8000,
   free_shipping_enabled: false, // STRICTLY NO FREE SHIPPING for 3D manufacturing
   free_shipping_threshold: 0,
   free_shipping_calculation: 'gross_subtotal',

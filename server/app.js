@@ -18,6 +18,7 @@ const customForgeRoutes = require('./routes/customForge');
 const adminRoutes = require('./routes/admin');
 const alertRoutes = require('./routes/alerts');
 const whatsappRoutes = require('./routes/whatsapp');
+const { marshansRouter, razorpayMagicRouter, shiprocketRouter } = require('./routes/magicCheckout');
 
 // Import Middlewares
 const { resolveStoreContext } = require('./middleware/storeContext');
@@ -29,6 +30,8 @@ const app = express();
 const defaultAllowedOrigins = [
   'http://localhost:3000',
   'http://127.0.0.1:3000',
+  'http://localhost:4321',
+  'http://127.0.0.1:4321',
   'http://localhost:5500',
   'http://127.0.0.1:5500',
   'http://localhost:8080',
@@ -67,11 +70,13 @@ const corsOptions = {
       return callback(null, true);
     }
 
-    return callback(new Error(`CORS policy violation: Origin '${origin}' is not permitted.`));
+    const corsErr = new Error(`CORS policy violation: Origin '${origin}' is not permitted.`);
+    corsErr.statusCode = 403;
+    return callback(corsErr);
   },
   credentials: true,
   methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization', 'X-Session-ID', 'x-session-id', 'X-Store-ID', 'x-store-id', 'X-Store-Code', 'x-store-code']
+  allowedHeaders: ['Content-Type', 'Authorization', 'X-Session-ID', 'x-session-id', 'X-Store-ID', 'x-store-id', 'X-Store-Code', 'x-store-code', 'X-Guest-Order-Token', 'x-guest-order-token']
 };
 
 app.use(cors(corsOptions));
@@ -254,6 +259,9 @@ app.use('/api/customer', customerRoutes);
 app.use('/api/payments', paymentRoutes);
 app.use('/api/alerts', alertRoutes);
 app.use('/api/whatsapp', whatsappRoutes);
+app.use('/api/marshans', marshansRouter);
+app.use('/api/razorpay/magic', razorpayMagicRouter);
+app.use('/api/shiprocket', shiprocketRouter);
 app.use('/api/admin', adminRoutes);
 
 // 404 Route Not Found Handler

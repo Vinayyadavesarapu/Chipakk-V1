@@ -16,7 +16,7 @@ const { checkOrderServiceabilityHandler } = require('../server/controllers/order
 
 const AUTH_URL = 'https://velocity.test/custom/api/v1/auth-token';
 const SERVICEABILITY_URL = 'https://velocity.test/custom/api/v1/serviceability';
-const ENV_KEYS = ['VELOCITY_USERNAME', 'VELOCITY_PASSWORD', 'MARSHANS_PICKUP_PINCODE', 'VELOCITY_BASE_URL'];
+const ENV_KEYS = ['VELOCITY_USERNAME', 'VELOCITY_PASSWORD', 'CHIPAKK_PICKUP_PINCODE', 'MARSHANS_PICKUP_PINCODE', 'VELOCITY_BASE_URL'];
 const savedEnv = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]));
 const realFetch = global.fetch;
 const realWarn = console.warn;
@@ -25,7 +25,7 @@ function configure(overrides = {}) {
   Object.assign(process.env, {
     VELOCITY_USERNAME: 'test-user',
     VELOCITY_PASSWORD: 'test-pass',
-    MARSHANS_PICKUP_PINCODE: '500090',
+    CHIPAKK_PICKUP_PINCODE: '500090',
     VELOCITY_BASE_URL: 'https://velocity.test'
   }, overrides);
   for (const [k, v] of Object.entries(overrides)) if (v === undefined) delete process.env[k];
@@ -53,7 +53,7 @@ function mockVelocity({ serviceability = [], authStatus = 200 } = {}) {
   return calls;
 }
 
-async function callHandler({ storeId = 2, pincode = '521456', payment_mode } = {}) {
+async function callHandler({ storeId = 1, pincode = '521456', payment_mode } = {}) {
   const req = { storeId, body: { pincode, ...(payment_mode ? { payment_mode } : {}) } };
   const out = {};
   const res = {
@@ -103,9 +103,9 @@ test('1. Velocity credentials missing -> unavailable, no Velocity call', async (
 test('2. Missing or invalid pickup PIN -> unavailable, no Velocity call', async () => {
   for (const pin of [undefined, '', '5000', 'abcdef']) {
     velocityService.resetTokenCache();
-    configure({ MARSHANS_PICKUP_PINCODE: pin });
+    configure({ CHIPAKK_PICKUP_PINCODE: pin });
     const calls = mockVelocity();
-    const { body } = await callHandler();
+    const { body } = await callHandler({ storeId: 1 });
     assert.equal(body.data.status, 'unavailable', `pickup PIN ${JSON.stringify(pin)}`);
     assert.equal(calls.length, 0);
   }
@@ -233,8 +233,21 @@ test('11c. Unsupported store (storeId: 3) is rejected with 403', async () => {
 test('11b. Invalid customer PIN is rejected with 400 before calling Velocity', async () => {
   for (const pin of ['52145', '5214567', '52a456', '']) {
     const calls = mockVelocity();
-    const { status } = await callHandler({ pincode: pin });
+    const { status } = await callHandler({ storeId: 1, pincode: pin });
     assert.equal(status, 400, pin);
     assert.equal(calls.length, 0);
   }
+});
+
+test('12. Store 2 NEVER falls back to Velocity even when Velocity creds exist and Shiprocket is unconfigured', async () => {
+  configure({ VELOCITY_USERNAME: 'u', VELOCITY_PASSWORD: 'p', MARSHANS_PICKUP_PINCODE: '500090' });
+  delete process.env.MARSHANS_SHIPROCKET_EMAIL;
+  delete process.env.MARSHANS_SHIPROCKET_PASSWORD;
+  const calls = mockVelocity();
+  const { status, body } = await callHandler({ storeId: 2, pincode: '521456' });
+  assert.equal(status, 200);
+  assert.equal(body.data.status, 'unavailable');
+  assert.equal(body.data.serviceable, false);
+  assert.equal(body.data.rate_source, 'shiprocket_unconfigured');
+  assert.equal(calls.length, 0, 'Store 2 must make zero HTTP calls to Velocity');
 });

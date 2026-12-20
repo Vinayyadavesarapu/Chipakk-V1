@@ -1,0 +1,2955 @@
+const crypto = require('crypto');
+const { pool } = require('../config/database');
+const razorpayService = require('./razorpayService');
+const shiprocketService = require('./shiprocketService');
+const shippingService = require('./shippingService');
+const couponService = require('./couponService');
+const addressService = require('./addressService');
+const customForgeService = require('./customForgeService');
+const taxProfileService = require('./taxProfileService');
+const taxCore = require('../utils/taxCore');
+const { resolveOrCreateCustomer } = require('./customerService');
+const { normalizeIndianPhoneNumber } = require('../utils/phoneUtils');
+
+/**
+ * THE MARSHANS (Store ID 2) — Unified Shiprocket, COD, Guest & Razorpay Magic Checkout Service
+ *
+ * Guarantees:
+ *   - Strictly scoped to Store ID 2 (THE MARSHANS). Never touches CHIPAKK (Store 1).
+ *   - Single fee authority: subtotal - discount + shipping_fee + cod_fee (NEVER double-charges).
+ *   - Safe identity resolution: verified Firebase UID -> email match without hijacking -> guest_ UID;
+ *     NEVER merges established accounts on unverified phone numbers.
+ *   - DB-backed saved addresses with normalized fingerprint deduplication.
+ *   - Only confirmed Paid (Prepaid) or confirmed COD orders sync to Shiprocket; abandoned online
+ *     checkouts never enter production or shipping fulfillment.
+ */
+
+const STORE_2_ID = 2;
+const DEFAULT_COD_MAX_AMOUNT_PAISE = 1000000; // ₹10,000 COD safety limit unless overridden in env
+const APPROVED_CUSTOMER_SHIPPING_CAP_PAISE = 8000; // ₹80 approved prepaid & base COD shipping
+const APPROVED_CUSTOMER_COD_CAP_PAISE = 4000;      // ₹40 approved COD fee
+
+const getStore2CustomerTariff = () => {
+  const rawShip = parseInt(process.env.MARSHANS_CUSTOMER_SHIPPING_FEE_PAISE || String(APPROVED_CUSTOMER_SHIPPING_CAP_PAISE), 10);
+  const rawCod = parseInt(process.env.MARSHANS_CUSTOMER_COD_FEE_PAISE || String(APPROVED_CUSTOMER_COD_CAP_PAISE), 10);
+  // Customer-facing charges can NEVER exceed approved ₹80 shipping + ₹40 COD fee
+  const shippingFeePaise = Math.max(0, Math.min(isNaN(rawShip) ? APPROVED_CUSTOMER_SHIPPING_CAP_PAISE : rawShip, APPROVED_CUSTOMER_SHIPPING_CAP_PAISE));
+  const codFeePaise = Math.max(0, Math.min(isNaN(rawCod) ? APPROVED_CUSTOMER_COD_CAP_PAISE : rawCod, APPROVED_CUSTOMER_COD_CAP_PAISE));
+  return { shippingFeePaise, codFeePaise };
+};
+
+const computeShippingSubsidy = ({
+  actualShippingCostPaise = 0,
+  actualCodCostPaise = 0,
+  customerShippingChargePaise = 0,
+  customerCodFeePaise = 0,
+  isCod = false
+} = {}) => {
+  const actualFreight = Math.max(0, parseInt(actualShippingCostPaise, 10) || 0);
+  const actualCod = isCod ? Math.max(0, parseInt(actualCodCostPaise, 10) || 0) : 0;
+  const custFreight = Math.max(0, parseInt(customerShippingChargePaise, 10) || 0);
+  const custCod = isCod ? Math.max(0, parseInt(customerCodFeePaise, 10) || 0) : 0;
+  return Math.max(0, (actualFreight + actualCod) - (custFreight + custCod));
+};
+
+const getStore2CodPolicy = () => {
+  const enabled = String(process.env.MARSHANS_COD_ENABLED || 'true').trim().toLowerCase() !== 'false';
+  const customForgeAllowed = String(process.env.MARSHANS_COD_CUSTOM_FORGE_ALLOWED || 'false').trim().toLowerCase() === 'true';
+  const rawMax = parseInt(process.env.MARSHANS_COD_MAX_AMOUNT_PAISE || String(DEFAULT_COD_MAX_AMOUNT_PAISE), 10);
+  const maxAmountPaise = (!isNaN(rawMax) && rawMax > 0) ? rawMax : DEFAULT_COD_MAX_AMOUNT_PAISE;
+  const fallbackCodFeePaise = Math.max(0, parseInt(process.env.MARSHANS_FALLBACK_COD_FEE_PAISE || '0', 10) || 0);
+
+  return {
+    enabled,
+    customForgeAllowed,
+    maxAmountPaise,
+    fallbackCodFeePaise
+  };
+};
+
+const getGuestSigningSecret = () => {
+  const envSec = String(
+    process.env.MARSHANS_GUEST_ORDER_SECRET ||
+    process.env.MARSHANS_RAZORPAY_KEY_SECRET ||
+    process.env.RAZORPAY_KEY_SECRET ||
+    ''
+  ).trim();
+  if (envSec) return envSec;
+  if (process.env.NODE_ENV === 'production') {
+    return null;
+  }
+  return 'marshans-dev-guest-signing-secret';
+};
+
+const signGuestOrderToken = ({ orderId, orderNumber, isCustomForge = false, expiresAtMs = null }) => {
+  const secret = getGuestSigningSecret();
+  if (!secret) return null;
+  const exp = expiresAtMs || (Date.now() + 2 * 60 * 60 * 1000); // 2 hour confirmation window
+  const payloadStr = Buffer.from(JSON.stringify({
+    oid: Number(orderId),
+    onum: String(orderNumber),
+    cf: Boolean(isCustomForge),
+    exp
+  })).toString('base64url');
+  const sig = crypto.createHmac('sha256', secret).update(payloadStr).digest('base64url');
+  return `${payloadStr}.${sig}`;
+};
+
+const verifyGuestOrderToken = (token) => {
+  const secret = getGuestSigningSecret();
+  if (!secret || !token || typeof token !== 'string') return null;
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [payloadStr, sig] = parts;
+  const expectedSig = crypto.createHmac('sha256', secret).update(payloadStr).digest('base64url');
+  const expBuf = Buffer.from(expectedSig, 'utf8');
+  const actBuf = Buffer.from(sig, 'utf8');
+  if (expBuf.length !== actBuf.length || !crypto.timingSafeEqual(expBuf, actBuf)) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(Buffer.from(payloadStr, 'base64url').toString('utf8'));
+    if (!parsed || !parsed.exp || Date.now() > Number(parsed.exp)) {
+      return null;
+    }
+    return parsed;
+  } catch (_) {
+    return null;
+  }
+};
+
+// Cache table & column capability probes to preserve backward compatibility before & after migration 023
+const schemaCache = {};
+const clearSchemaCache = () => {
+  for (const k of Object.keys(schemaCache)) delete schemaCache[k];
+};
+const tableHasColumns = async (tableName, columnNames, connection = pool) => {
+  const key = `${tableName}:${columnNames.join(',')}`;
+  if (schemaCache[key]) return schemaCache[key];
+  try {
+    const placeholders = columnNames.map(() => '?').join(', ');
+    const [rows] = await connection.execute(
+      `SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME IN (${placeholders})`,
+      [tableName, ...columnNames]
+    );
+    const present = new Set((rows || []).map((r) => r.COLUMN_NAME));
+    const map = {};
+    for (const col of columnNames) map[col] = present.has(col);
+    schemaCache[key] = map;
+    return map;
+  } catch (_) {
+    const map = {};
+    for (const col of columnNames) map[col] = false;
+    return map;
+  }
+};
+
+const safeJsonParse = (val, fallback = null) => {
+  if (!val) return fallback;
+  if (typeof val === 'object') return val;
+  try {
+    return JSON.parse(val);
+  } catch (_) {
+    return fallback;
+  }
+};
+
+/**
+ * Safely resolve or create customer account in `users` table without leaking registered data
+ * to unauthenticated guests and without ever merging established accounts via unverified phone.
+ */
+const resolveCheckoutCustomer = async ({ firebaseUser, guestSessionId, buyerName, buyerEmail, buyerPhone }, connection = pool) => {
+  if (firebaseUser && firebaseUser.uid) {
+    const customer = await resolveOrCreateCustomer(
+      firebaseUser,
+      { email: buyerEmail, full_name: buyerName, name: buyerName, phone: buyerPhone },
+      connection
+    );
+    return {
+      customer_id: customer.id,
+      firebase_uid: customer.firebase_uid || firebaseUser.uid,
+      email: customer.email || buyerEmail,
+      is_guest: false
+    };
+  }
+
+  const cleanEmail = String(buyerEmail || '').trim().toLowerCase();
+  const cleanName = String(buyerName || 'Guest Customer').trim().slice(0, 255) || 'Guest Customer';
+  const phoneCheck = normalizeIndianPhoneNumber(buyerPhone || '');
+  const cleanPhone = phoneCheck.valid ? phoneCheck.phone : String(buyerPhone || '').trim().slice(0, 50);
+
+  if (cleanEmail) {
+    const [existingByEmail] = await connection.execute(
+      'SELECT id, firebase_uid, email FROM users WHERE email IS NOT NULL AND LOWER(email) = LOWER(?) LIMIT 1',
+      [cleanEmail]
+    );
+    if (existingByEmail && existingByEmail.length > 0) {
+      // Associate order with existing customer ID so verified owner sees it in My Orders after login,
+      // WITHOUT modifying existing firebase_uid or exposing existing profile data to the guest session.
+      return {
+        customer_id: existingByEmail[0].id,
+        firebase_uid: null,
+        email: existingByEmail[0].email || cleanEmail,
+        is_guest: true
+      };
+    }
+  }
+
+  // Deterministic guest placeholder UID scoped cleanly to session/email
+  const sessionKey = String(guestSessionId || cleanEmail || crypto.randomUUID()).trim();
+  const guestHash = crypto.createHash('sha256').update(sessionKey).digest('hex').slice(0, 24);
+  const guestUid = `guest_${guestHash}`;
+
+  const [existingGuest] = await connection.execute(
+    'SELECT id, email FROM users WHERE firebase_uid = ? LIMIT 1',
+    [guestUid]
+  );
+  if (existingGuest && existingGuest.length > 0) {
+    return {
+      customer_id: existingGuest[0].id,
+      firebase_uid: guestUid,
+      email: cleanEmail || existingGuest[0].email || '',
+      is_guest: true
+    };
+  }
+
+  try {
+    const [ins] = await connection.execute(
+      'INSERT INTO users (firebase_uid, email, full_name, phone) VALUES (?, ?, ?, ?)',
+      [guestUid, cleanEmail || `${guestHash}@guest.themarshans.local`, cleanName, cleanPhone || null]
+    );
+    return {
+      customer_id: ins.insertId,
+      firebase_uid: guestUid,
+      email: cleanEmail || `${guestHash}@guest.themarshans.local`,
+      is_guest: true
+    };
+  } catch (err) {
+    if (err.message && err.message.includes("Unknown column 'full_name'")) {
+      const [ins] = await connection.execute(
+        'INSERT INTO users (firebase_uid, email, name, phone) VALUES (?, ?, ?, ?)',
+        [guestUid, cleanEmail || `${guestHash}@guest.themarshans.local`, cleanName, cleanPhone || null]
+      );
+      return {
+        customer_id: ins.insertId,
+        firebase_uid: guestUid,
+        email: cleanEmail || `${guestHash}@guest.themarshans.local`,
+        is_guest: true
+      };
+    }
+    throw err;
+  }
+};
+
+/**
+ * Authoritative Store 2 item/weight/customization resolver from MySQL (blocks Store 1 SKUs).
+ */
+const resolveStore2ItemsSnapshot = async ({ items = [], customForgeItems = [], cartId = null, firebaseUser = null, guestSessionId = null }, connection = pool) => {
+  const cfCols = await tableHasColumns('custom_forge_product_variants', ['weight_grams', 'dimensions_mm'], connection);
+  const prodCols = await tableHasColumns('marshans_products', ['weight_grams', 'dimensions_mm', 'hsn_code', 'gst_rate'], connection);
+
+  const defaultWeight = Math.max(100, parseInt(process.env.MARSHANS_DEFAULT_PARCEL_WEIGHT_GRAMS || '500', 10) || 500);
+  const codPolicy = getStore2CodPolicy();
+
+  // Optional Custom Forge path
+  const rawCfList = Array.isArray(customForgeItems) && customForgeItems.length > 0 ? customForgeItems : [];
+  if (rawCfList.length > 0) {
+    const resolvedItems = [];
+    let subtotalPaise = 0;
+    let totalWeightGrams = 0;
+    let maxDims = { length: 22, breadth: 20, height: 22 };
+    let hasCustomMode = false;
+
+    for (const rawIt of rawCfList) {
+      const rawVar = rawIt.variant_id !== undefined ? rawIt.variant_id : (rawIt.variant_numeric_id || rawIt.variant_key);
+      const parsedVarId = parseInt(rawVar, 10);
+      const rawSku = String(rawIt.variant_sku || rawIt.sku || rawVar || '').trim();
+      const qty = Math.max(1, Math.min(100, parseInt(rawIt.quantity || 1, 10) || 1));
+
+      const weightSql = cfCols.weight_grams ? ', v.weight_grams' : '';
+      const dimsSql = cfCols.dimensions_mm ? ', v.dimensions_mm' : '';
+      const [varRows] = await connection.execute(
+        `SELECT v.id, v.product_id, v.variant_sku, v.size_label, v.height_mm, v.price, v.custom_mode_allowed,
+                p.name AS product_name, p.store_id${weightSql}${dimsSql}
+         FROM custom_forge_product_variants v
+         INNER JOIN custom_forge_products p ON p.id = v.product_id
+         WHERE (v.id = ? OR LOWER(v.variant_sku) = LOWER(?)) AND v.active = 1 AND p.store_id = 2
+         LIMIT 1`,
+        [isNaN(parsedVarId) ? 0 : parsedVarId, rawSku]
+      );
+
+      if (!varRows || varRows.length === 0) {
+        const err = new Error('Selected Custom Forge edition is unavailable.');
+        err.statusCode = 400;
+        throw err;
+      }
+
+      const variant = varRows[0];
+      const basePrice = parseInt(variant.price, 10) || 0;
+      const validatedCustom = customForgeService.validateCustomization(variant, rawIt.custom_mode, rawIt.customization);
+      if (validatedCustom.custom_mode_enabled) hasCustomMode = true;
+
+      const unitPricePaise = basePrice + validatedCustom.customizationChargePaise;
+      const lineTotalPaise = unitPricePaise * qty;
+      subtotalPaise += lineTotalPaise;
+
+      // Authoritative variant weight fallback if column not yet migrated
+      const fallbackVariantWeight = variant.variant_sku === 'MRSH-CF-LJ-6IN' ? 400
+        : variant.variant_sku === 'MRSH-CF-LJ-1FT' ? 1000
+          : variant.variant_sku === 'MRSH-CF-LJ-1.5FT' ? 1500
+            : variant.variant_sku === 'MRSH-CF-LJ-2FT' ? 2000 : defaultWeight;
+      const unitWeightGrams = parseInt(variant.weight_grams, 10) || fallbackVariantWeight;
+      totalWeightGrams += unitWeightGrams * qty;
+
+      const dims = safeJsonParse(variant.dimensions_mm, null);
+      if (dims && dims.length && dims.breadth && dims.height) {
+        maxDims = {
+          length: Math.max(maxDims.length, Math.ceil(Number(dims.length) / 10)),
+          breadth: Math.max(maxDims.breadth, Math.ceil(Number(dims.breadth) / 10)),
+          height: Math.max(maxDims.height, Math.ceil(Number(dims.height) / 10))
+        };
+      } else if (variant.height_mm) {
+        maxDims.height = Math.max(maxDims.height, Math.ceil((Number(variant.height_mm) + 40) / 10));
+      }
+
+      resolvedItems.push({
+        order_kind: 'custom_forge',
+        product_id: variant.product_id,
+        variant_id: variant.id,
+        variant_sku: variant.variant_sku,
+        size_label: variant.size_label,
+        height_mm: variant.height_mm,
+        product_name: variant.product_name,
+        display_name: `${variant.product_name} — ${variant.size_label}`,
+        unit_price_paise: unitPricePaise,
+        base_unit_price_paise: basePrice,
+        customization_charge_paise: validatedCustom.customizationChargePaise,
+        quantity: qty,
+        total_price_paise: lineTotalPaise,
+        weight_grams: unitWeightGrams,
+        customization: validatedCustom,
+        custom_mode: Boolean(validatedCustom.custom_mode_enabled)
+      });
+    }
+
+    const extraCfLineItems = resolvedItems.map((it) => ({
+      sku: it.variant_sku,
+      variant_id: String(it.variant_id),
+      price: it.unit_price_paise,
+      offer_price: it.unit_price_paise,
+      quantity: it.quantity,
+      name: it.display_name.slice(0, 120)
+    }));
+
+    const hasAdditionalRetail = Array.isArray(items) && items.length > 0;
+    if (!hasAdditionalRetail) {
+      const codAllowedByPolicy = codPolicy.enabled &&
+        codPolicy.customForgeAllowed &&
+        subtotalPaise <= codPolicy.maxAmountPaise;
+      const codUnavailableReason = !codPolicy.enabled
+        ? 'cod_disabled'
+        : (!codPolicy.customForgeAllowed
+            ? 'custom_forge_prepaid_only'
+            : (subtotalPaise > codPolicy.maxAmountPaise ? 'cod_limit_exceeded' : null));
+
+      return {
+        order_kind: 'custom_forge',
+        items: resolvedItems,
+        subtotal_paise: subtotalPaise,
+        total_weight_grams: Math.max(100, totalWeightGrams),
+        package_dimensions_cm: maxDims,
+        cod_eligible: codAllowedByPolicy,
+        cod_unavailable_reason: codUnavailableReason,
+        line_items: extraCfLineItems
+      };
+    }
+
+    // Mixed cart (Custom Forge + retail items): store Custom Forge totals/weights and accumulate retail items below
+    var mixedCfState = {
+      items: resolvedItems,
+      subtotalPaise,
+      totalWeightGrams,
+      maxDims,
+      lineItems: extraCfLineItems
+    };
+  }
+
+  // Standard Store 2 retail items (marshans_products), optionally loaded from carts/cart_items
+  let retailInputs = Array.isArray(items) && items.length > 0 ? items : [];
+  if (retailInputs.length === 0 && (cartId || firebaseUser?.uid || guestSessionId)) {
+    const ownerField = firebaseUser?.uid ? 'c.customer_uid = ?' : 'c.session_id = ?';
+    const ownerVal = firebaseUser?.uid || guestSessionId;
+    if (ownerVal) {
+      const [cItems] = await connection.execute(
+        `SELECT ci.marshans_product_id, ci.quantity
+         FROM cart_items ci
+         INNER JOIN carts c ON c.id = ci.cart_id
+         WHERE ${ownerField} AND c.store_id = 2 AND c.status = 'active' AND ci.marshans_product_id IS NOT NULL`,
+        [ownerVal]
+      );
+      retailInputs = (cItems || []).map((r) => ({ product_id: r.marshans_product_id, quantity: r.quantity }));
+    }
+  }
+
+  if (!retailInputs || retailInputs.length === 0) {
+    const err = new Error('Cart or items are empty.');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const resolvedItems = [];
+  let subtotalPaise = 0;
+  let totalWeightGrams = 0;
+  let maxDims = { length: 18, breadth: 15, height: 15 };
+
+  for (const rawIt of retailInputs) {
+    const prodId = parseInt(rawIt.marshans_product_id || rawIt.product_id || rawIt.id, 10);
+    const qty = Math.max(1, Math.min(100, parseInt(rawIt.quantity || rawIt.qty || 1, 10) || 1));
+    if (isNaN(prodId) || prodId <= 0) {
+      const err = new Error('Invalid product ID for THE MARSHANS.');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const extraCols = [
+      prodCols.weight_grams ? 'p.weight_grams' : 'NULL AS weight_grams',
+      prodCols.dimensions_mm ? 'p.dimensions_mm' : 'NULL AS dimensions_mm',
+      prodCols.hsn_code ? 'p.hsn_code' : 'NULL AS hsn_code',
+      prodCols.gst_rate ? 'p.gst_rate' : 'NULL AS gst_rate'
+    ].join(', ');
+
+    const [rows] = await connection.execute(
+      `SELECT p.id, p.name, p.sku, p.price, p.active, p.admin_product_id, ${extraCols}
+       FROM marshans_products p
+       WHERE p.id = ? AND p.store_id = 2
+       LIMIT 1`,
+      [prodId]
+    );
+    if (!rows || rows.length === 0 || !rows[0].active) {
+      const err = new Error(`Product #${prodId} is unavailable in THE MARSHANS catalog.`);
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const prod = rows[0];
+    const unitPricePaise = parseInt(prod.price, 10) || 0;
+    const lineTotalPaise = unitPricePaise * qty;
+    subtotalPaise += lineTotalPaise;
+
+    const unitWeight = Math.max(100, Math.round(Number(prod.weight_grams) || defaultWeight));
+    totalWeightGrams += unitWeight * qty;
+
+    const dims = safeJsonParse(prod.dimensions_mm, null);
+    if (dims && (dims.x || dims.length) && (dims.y || dims.breadth) && (dims.z || dims.height)) {
+      maxDims = {
+        length: Math.max(maxDims.length, Math.ceil(Number(dims.x || dims.length) / 10)),
+        breadth: Math.max(maxDims.breadth, Math.ceil(Number(dims.y || dims.breadth) / 10)),
+        height: Math.max(maxDims.height, Math.ceil(Number(dims.z || dims.height) / 10))
+      };
+    }
+
+    resolvedItems.push({
+      order_kind: 'retail',
+      marshans_product_id: prod.id,
+      product_id: null,
+      admin_product_id: prod.admin_product_id || null,
+      product_name: prod.name,
+      sku: prod.sku,
+      unit_price_paise: unitPricePaise,
+      quantity: qty,
+      total_price_paise: lineTotalPaise,
+      weight_grams: unitWeight,
+      hsn_code: prod.hsn_code || null,
+      gst_rate: prod.gst_rate !== null && prod.gst_rate !== undefined ? Number(prod.gst_rate) : null
+    });
+  }
+
+  if (typeof mixedCfState !== 'undefined' && mixedCfState) {
+    const mergedSubtotal = mixedCfState.subtotalPaise + subtotalPaise;
+    const mergedWeight = mixedCfState.totalWeightGrams + totalWeightGrams;
+    const mergedDims = {
+      length: Math.max(mixedCfState.maxDims.length, maxDims.length),
+      breadth: Math.max(mixedCfState.maxDims.breadth, maxDims.breadth),
+      height: Math.max(mixedCfState.maxDims.height, maxDims.height)
+    };
+    const codAllowedByPolicy = codPolicy.enabled &&
+      codPolicy.customForgeAllowed &&
+      mergedSubtotal <= codPolicy.maxAmountPaise;
+    const codUnavailableReason = !codPolicy.enabled
+      ? 'cod_disabled'
+      : (!codPolicy.customForgeAllowed
+          ? 'custom_forge_prepaid_only'
+          : (mergedSubtotal > codPolicy.maxAmountPaise ? 'cod_limit_exceeded' : null));
+    return {
+      order_kind: 'custom_forge',
+      items: [...mixedCfState.items, ...resolvedItems],
+      subtotal_paise: mergedSubtotal,
+      total_weight_grams: Math.max(100, mergedWeight),
+      package_dimensions_cm: mergedDims,
+      cod_eligible: codAllowedByPolicy,
+      cod_unavailable_reason: codUnavailableReason,
+      line_items: [
+        ...mixedCfState.lineItems,
+        ...resolvedItems.map((it) => ({
+          sku: it.sku,
+          variant_id: String(it.marshans_product_id),
+          price: it.unit_price_paise,
+          offer_price: it.unit_price_paise,
+          quantity: it.quantity,
+          name: it.product_name.slice(0, 120)
+        }))
+      ]
+    };
+  }
+
+  return {
+    order_kind: 'retail',
+    items: resolvedItems,
+    subtotal_paise: subtotalPaise,
+    total_weight_grams: Math.max(100, totalWeightGrams),
+    package_dimensions_cm: maxDims,
+    cod_eligible: codPolicy.enabled && subtotalPaise <= codPolicy.maxAmountPaise,
+    cod_unavailable_reason: !codPolicy.enabled
+      ? 'cod_disabled'
+      : (subtotalPaise > codPolicy.maxAmountPaise ? 'cod_limit_exceeded' : null),
+    line_items: resolvedItems.map((it) => ({
+      sku: it.sku,
+      variant_id: String(it.marshans_product_id),
+      price: it.unit_price_paise,
+      offer_price: it.unit_price_paise,
+      quantity: it.quantity,
+      name: it.product_name.slice(0, 120)
+    }))
+  };
+};
+
+/**
+ * Payload-derived metadata helper used ONLY by the shipping quote endpoint if MySQL catalog
+ * lookup is unavailable (e.g., transient DB blip or isolated local dev), still enforcing
+ * ₹10,000 COD cap & Custom Forge prepaid-only rules without bypassing live Shiprocket checks.
+ */
+const resolveQuoteMetadataFromPayload = ({
+  items = [],
+  customForgeItems = [],
+  subtotalPaise = 0,
+  weightGrams = 0,
+  allowCod = true
+} = {}) => {
+  const defaultWeight = Math.max(100, parseInt(process.env.MARSHANS_DEFAULT_PARCEL_WEIGHT_GRAMS || '500', 10) || 500);
+  const codPolicy = getStore2CodPolicy();
+  const cfList = Array.isArray(customForgeItems) ? customForgeItems : [];
+  const retList = Array.isArray(items) ? items : [];
+
+  let computedWeight = 0;
+  let computedSubtotal = 0;
+
+  for (const cf of cfList) {
+    const qty = Math.max(1, Math.min(100, parseInt(cf.quantity || 1, 10) || 1));
+    const sku = String(cf.variant_sku || cf.sku || '').toUpperCase();
+    const vid = parseInt(cf.variant_id || cf.variant_numeric_id || 0, 10);
+    const unitW = parseInt(cf.weight_grams, 10) || (
+      (sku.includes('6IN') || vid === 1) ? 400
+        : (sku.includes('1.5FT') || vid === 4) ? 1500
+          : (sku.includes('2FT') || vid === 3) ? 2000 : 1000
+    );
+    computedWeight += unitW * qty;
+  }
+
+  for (const it of retList) {
+    const qty = Math.max(1, Math.min(100, parseInt(it.quantity || it.qty || 1, 10) || 1));
+    const unitW = Math.max(100, parseInt(it.weight_grams, 10) || defaultWeight);
+    computedWeight += unitW * qty;
+    if (it.price && Number(it.price) > 0) {
+      computedSubtotal += Math.round(Number(it.price) * 100) * qty;
+    }
+  }
+
+  const finalSubtotalPaise = Math.max(0, parseInt(subtotalPaise, 10) || computedSubtotal || 0);
+  const finalWeightGrams = Math.max(100, parseInt(weightGrams, 10) || computedWeight || defaultWeight);
+  const hasCustomForge = cfList.length > 0;
+  const codAllowedByCf = !hasCustomForge || codPolicy.customForgeAllowed;
+  const limitOk = finalSubtotalPaise <= codPolicy.maxAmountPaise;
+  const codEligible = Boolean(allowCod && codPolicy.enabled && codAllowedByCf && limitOk);
+  const codUnavailableReason = !codPolicy.enabled
+    ? 'cod_disabled'
+    : (!codAllowedByCf
+        ? 'custom_forge_prepaid_only'
+        : (!limitOk ? 'cod_limit_exceeded' : null));
+
+  return {
+    subtotal_paise: finalSubtotalPaise,
+    total_weight_grams: finalWeightGrams,
+    package_dimensions_cm: hasCustomForge ? { length: 22, breadth: 20, height: 22 } : { length: 18, breadth: 15, height: 15 },
+    cod_eligible: codEligible,
+    cod_unavailable_reason: codUnavailableReason
+  };
+};
+
+/**
+ * Single authoritative Store 2 shipping & COD quote resolver.
+ * Uses Shiprocket live API when configured & reachable; falls back to Store 2 shipping rules
+ * only when Shiprocket credentials are missing or API fails (never adds fees twice).
+ */
+const resolveStore2DeliveryQuote = async ({
+  deliveryPincode,
+  region = '',
+  subtotalPaise = 0,
+  weightGrams = 500,
+  dimensionsCm = null,
+  allowCod = true,
+  codUnavailableReason = null
+} = {}) => {
+  const cleanPin = String(deliveryPincode || '').trim();
+  if (!/^\d{6}$/.test(cleanPin)) {
+    return {
+      available: false,
+      configured: true,
+      serviceable: false,
+      shipping_fee_paise: 0,
+      cod_available: false,
+      cod_fee_paise: 0,
+      cod_unavailable_reason: 'invalid_pin',
+      rate_source: 'validation',
+      message: 'Valid 6-digit Indian PIN code is required.'
+    };
+  }
+
+  const codPolicy = getStore2CodPolicy();
+  const limitOk = Number(subtotalPaise) <= codPolicy.maxAmountPaise;
+  const canCheckCod = Boolean(allowCod && codPolicy.enabled && limitOk);
+  const policyDenyReason = !codPolicy.enabled
+    ? 'cod_disabled'
+    : (!allowCod
+        ? (codUnavailableReason || 'custom_forge_prepaid_only')
+        : (!limitOk ? 'cod_limit_exceeded' : null));
+
+  const shiprocketQuote = await shiprocketService.getCombinedDeliveryQuote({
+    deliveryPincode: cleanPin,
+    weightGrams,
+    dimensionsCm,
+    declaredValueRupees: Math.round(Number(subtotalPaise) / 100),
+    allowCod: canCheckCod
+  });
+
+  if (shiprocketQuote.available) {
+    if (!shiprocketQuote.serviceable) {
+      return {
+        available: true,
+        configured: true,
+        serviceable: false,
+        shipping_fee_paise: 0,
+        cod_available: false,
+        cod_fee_paise: 0,
+        actual_shipping_cost_paise: 0,
+        actual_cod_cost_paise: 0,
+        prepaid_subsidy_paise: 0,
+        cod_subsidy_paise: 0,
+        courier_id: null,
+        courier_name: null,
+        etd: null,
+        rate_source: 'shiprocket'
+      };
+    }
+
+    const tariff = getStore2CustomerTariff();
+    const customerShippingPaise = tariff.shippingFeePaise;
+    const codAvailable = Boolean(shiprocketQuote.cod_available);
+    const customerCodFeePaise = codAvailable ? tariff.codFeePaise : 0;
+    const actualShippingCostPaise = Math.max(0, parseInt(shiprocketQuote.shipping_fee_paise, 10) || 0);
+    const actualCodCostPaise = codAvailable ? Math.max(0, parseInt(shiprocketQuote.cod_fee_paise, 10) || 0) : 0;
+
+    return {
+      available: true,
+      configured: true,
+      serviceable: true,
+      shipping_fee_paise: customerShippingPaise,
+      cod_available: codAvailable,
+      cod_fee_paise: customerCodFeePaise,
+      cod_unavailable_reason: codAvailable ? null : (policyDenyReason || 'pincode_not_cod'),
+      cod_max_amount_rupees: Math.round(codPolicy.maxAmountPaise / 100),
+      actual_shipping_cost_paise: actualShippingCostPaise,
+      actual_cod_cost_paise: actualCodCostPaise,
+      prepaid_subsidy_paise: computeShippingSubsidy({
+        actualShippingCostPaise,
+        actualCodCostPaise: 0,
+        customerShippingChargePaise: customerShippingPaise,
+        customerCodFeePaise: 0,
+        isCod: false
+      }),
+      cod_subsidy_paise: codAvailable
+        ? computeShippingSubsidy({
+            actualShippingCostPaise,
+            actualCodCostPaise,
+            customerShippingChargePaise: customerShippingPaise,
+            customerCodFeePaise: customerCodFeePaise,
+            isCod: true
+          })
+        : 0,
+      courier_id: shiprocketQuote.courier_id || null,
+      courier_name: shiprocketQuote.courier_name || null,
+      etd: shiprocketQuote.etd || null,
+      rate_source: 'shiprocket'
+    };
+  }
+
+  // Sole Shiprocket policy for Store 2: NEVER fall back to Velocity or pretend static ₹80/₹40
+  // dashboard charges are live courier rates when Shiprocket is missing or failing.
+  const reason = shiprocketQuote.reason || (shiprocketQuote.configured ? 'shiprocket_unavailable' : 'shiprocket_unconfigured');
+  const customerMessage = reason === 'shiprocket_auth_failed'
+    ? 'Delivery serviceability could not be authorized right now. Please try again later.'
+    : reason === 'shiprocket_timeout'
+      ? 'Delivery serviceability check timed out. Please try again later.'
+      : 'Shipping serviceability is temporarily unavailable. Please try again later.';
+
+  return {
+    available: false,
+    configured: Boolean(shiprocketQuote.configured),
+    serviceable: false,
+    shipping_fee_paise: 0,
+    cod_available: false,
+    cod_fee_paise: 0,
+    actual_shipping_cost_paise: 0,
+    actual_cod_cost_paise: 0,
+    prepaid_subsidy_paise: 0,
+    cod_subsidy_paise: 0,
+    courier_id: null,
+    courier_name: null,
+    etd: null,
+    rate_source: reason,
+    error_reason: reason,
+    message: customerMessage
+  };
+};
+
+/**
+ * Create a Razorpay Magic Checkout Session + Order (items subtotal only — NO shipping/COD pre-added).
+ */
+const createMagicCheckoutSession = async ({ payload = {}, firebaseUser = null, guestSessionId = null } = {}) => {
+  const snapshot = await resolveStore2ItemsSnapshot({
+    items: payload.items,
+    customForgeItems: payload.custom_forge_items,
+    cartId: payload.cart_id,
+    firebaseUser,
+    guestSessionId
+  });
+
+  const sessionToken = `MRSHCHK_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`.slice(0, 40);
+  const customerId = firebaseUser?.uid
+    ? (await resolveCheckoutCustomer({
+      firebaseUser,
+      guestSessionId,
+      buyerName: firebaseUser.name || firebaseUser.displayName,
+      buyerEmail: firebaseUser.email,
+      buyerPhone: firebaseUser.phoneNumber || firebaseUser.phone
+    })).customer_id
+    : null;
+
+  const gatewayOrder = await razorpayService.createRazorpayOrder({
+    storeId: STORE_2_ID,
+    amountPaise: snapshot.subtotal_paise,
+    receipt: sessionToken,
+    lineItems: snapshot.line_items,
+    lineItemsTotal: snapshot.subtotal_paise,
+    notes: {
+      store_id: '2',
+      checkout_session_id: sessionToken,
+      order_kind: snapshot.order_kind,
+      total_weight_grams: String(snapshot.total_weight_grams)
+    }
+  });
+
+  await pool.execute(
+    `INSERT INTO magic_checkout_sessions (
+      session_token, store_id, firebase_uid, customer_id, guest_session_id,
+      order_kind, razorpay_order_id, currency, items_subtotal_paise,
+      total_weight_grams, package_dimensions_cm, cod_eligible,
+      items_snapshot, custom_forge_payload, expires_at
+    ) VALUES (?, 2, ?, ?, ?, ?, ?, 'INR', ?, ?, ?, ?, ?, ?, DATE_ADD(NOW(), INTERVAL 2 HOUR))`,
+    [
+      sessionToken,
+      firebaseUser?.uid || null,
+      customerId,
+      guestSessionId ? String(guestSessionId).slice(0, 128) : null,
+      snapshot.order_kind,
+      gatewayOrder.gateway_order_id,
+      snapshot.subtotal_paise,
+      snapshot.total_weight_grams,
+      JSON.stringify(snapshot.package_dimensions_cm),
+      snapshot.cod_eligible ? 1 : 0,
+      JSON.stringify(snapshot.items),
+      snapshot.order_kind === 'custom_forge' ? JSON.stringify(payload.custom_forge_items || []) : null
+    ]
+  );
+
+  const checkoutConfigId = razorpayService.getCheckoutConfigId(STORE_2_ID);
+
+  return {
+    session_token: sessionToken,
+    razorpay_order_id: gatewayOrder.gateway_order_id,
+    amount_paise: snapshot.subtotal_paise,
+    currency: 'INR',
+    key_id: razorpayService.getKeyId(STORE_2_ID),
+    checkout_config_id: checkoutConfigId || null,
+    magic_checkout_enabled: Boolean(checkoutConfigId),
+    line_items_total: snapshot.subtotal_paise,
+    line_items: snapshot.line_items,
+    order_kind: snapshot.order_kind,
+    cod_eligible: snapshot.cod_eligible,
+    total_weight_grams: snapshot.total_weight_grams
+  };
+};
+
+const findMagicSessionByOrderId = async (orderId, connection = pool) => {
+  const cleanId = String(orderId || '').trim();
+  if (!cleanId) return null;
+  const [rows] = await connection.execute(
+    'SELECT * FROM magic_checkout_sessions WHERE (razorpay_order_id = ? OR session_token = ?) AND store_id = 2 LIMIT 1',
+    [cleanId, cleanId]
+  );
+  return rows && rows.length > 0 ? rows[0] : null;
+};
+
+/**
+ * Razorpay Magic Checkout S2S: Get Promotions
+ * POST /api/razorpay/magic/promotions/list
+ */
+const getMagicPromotions = async ({ order_id } = {}) => {
+  const session = await findMagicSessionByOrderId(order_id);
+  if (!session || session.status !== 'initiated') {
+    return { promotions: [] };
+  }
+
+  const subtotalPaise = parseInt(session.items_subtotal_paise, 10) || 0;
+  const [coupons] = await pool.execute(
+    `SELECT code, discount_type, discount_value, min_order_value, max_discount_amount, usage_limit, usage_count
+     FROM coupons
+     WHERE store_id = 2
+       AND active = 1
+       AND (starts_at IS NULL OR starts_at <= NOW())
+       AND (expires_at IS NULL OR expires_at >= NOW())
+       AND (min_order_value IS NULL OR min_order_value <= ?)
+       AND (usage_limit IS NULL OR usage_limit = 0 OR usage_count < usage_limit)
+     ORDER BY discount_value DESC
+     LIMIT 15`,
+    [subtotalPaise]
+  );
+
+  const promotions = (coupons || []).map((c) => {
+    const val = parseInt(c.discount_value, 10) || 0;
+    const minRupees = Math.round((parseInt(c.min_order_value, 10) || 0) / 100);
+    const maxRupees = Math.round((parseInt(c.max_discount_amount, 10) || 0) / 100);
+
+    let summary = c.discount_type === 'percent'
+      ? `${val}% off on your order`
+      : `₹${Math.round(val / 100)} off on your order`;
+
+    const terms = [];
+    if (c.discount_type === 'percent' && maxRupees > 0) terms.push(`up to ₹${maxRupees}`);
+    if (minRupees > 0) terms.push(`minimum order ₹${minRupees}`);
+    const description = terms.length > 0 ? `${summary} (${terms.join(', ')})` : summary;
+
+    return {
+      code: String(c.code).toUpperCase(),
+      summary,
+      description
+    };
+  });
+
+  return { promotions };
+};
+
+/**
+ * Razorpay Magic Checkout S2S: Apply Promotions
+ * POST /api/razorpay/magic/promotions/apply
+ */
+const applyMagicPromotion = async ({ order_id, code } = {}) => {
+  const session = await findMagicSessionByOrderId(order_id);
+  if (!session || session.status !== 'initiated') {
+    return { valid: false, failure_reason: 'Invalid or expired order session.' };
+  }
+
+  const cleanCode = String(code || '').trim().toUpperCase();
+  if (!cleanCode) {
+    return { valid: false, failure_reason: 'Please enter a valid coupon code.' };
+  }
+
+  const subtotalPaise = parseInt(session.items_subtotal_paise, 10) || 0;
+  const result = await couponService.validateCoupon(cleanCode, subtotalPaise, STORE_2_ID, session.customer_id || null);
+
+  if (!result.valid) {
+    return {
+      valid: false,
+      failure_reason: result.message || 'Promotion code is not applicable to this order.'
+    };
+  }
+
+  const rawDiscountPaise = result.discount_paise !== undefined
+    ? parseInt(result.discount_paise, 10)
+    : ((parseInt(result.discount_amount, 10) || 0) * 100);
+  const cappedDiscountPaise = Math.max(0, Math.min(rawDiscountPaise, subtotalPaise));
+
+  await pool.execute(
+    'UPDATE magic_checkout_sessions SET applied_coupon_code = ?, discount_paise = ? WHERE id = ?',
+    [cleanCode, cappedDiscountPaise, session.id]
+  );
+
+  return {
+    valid: true,
+    promotion: {
+      code: cleanCode,
+      value: cappedDiscountPaise
+    }
+  };
+};
+
+/**
+ * Razorpay Magic Checkout S2S: Fetch Shipping Info
+ * POST /api/razorpay/magic/shipping-info
+ */
+const getMagicShippingInfo = async ({ order_id, razorpay_order_id, addresses = [] } = {}) => {
+  const lookupId = razorpay_order_id || order_id;
+  const session = await findMagicSessionByOrderId(lookupId);
+
+  if (!session || !Array.isArray(addresses)) {
+    return {
+      addresses: (Array.isArray(addresses) ? addresses : []).map((addr) => ({
+        id: String(addr?.id ?? '0'),
+        zipcode: String(addr?.zipcode || ''),
+        state_code: String(addr?.state_code || ''),
+        country: String(addr?.country || 'IN'),
+        shipping_methods: [{
+          id: 'unavailable',
+          name: 'Delivery Unavailable',
+          description: 'Session expired or invalid order reference',
+          serviceable: false,
+          shipping_fee: 0,
+          cod: false,
+          cod_fee: 0
+        }]
+      }))
+    };
+  }
+
+  const subtotalPaise = parseInt(session.items_subtotal_paise, 10) || 0;
+  const weightGrams = parseInt(session.total_weight_grams, 10) || 500;
+  const dimsCm = safeJsonParse(session.package_dimensions_cm, null);
+  const codAllowedOnSession = Boolean(session.cod_eligible);
+
+  const enriched = await Promise.all(addresses.map(async (addr) => {
+    const rawZip = String(addr?.zipcode || '').trim();
+    const rawCountry = String(addr?.country || 'IN').trim().toUpperCase();
+    const isIndia = !rawCountry || rawCountry === 'IN' || rawCountry === 'INDIA';
+
+    if (!isIndia || !/^\d{6}$/.test(rawZip)) {
+      return {
+        id: String(addr?.id ?? '0'),
+        zipcode: rawZip,
+        state_code: String(addr?.state_code || ''),
+        country: String(addr?.country || 'IN'),
+        shipping_methods: [{
+          id: 'shiprocket_standard',
+          name: 'Standard Tracked Delivery',
+          description: 'Delivery is currently available only within India (valid 6-digit PIN required).',
+          serviceable: false,
+          shipping_fee: 0,
+          cod: false,
+          cod_fee: 0
+        }]
+      };
+    }
+
+    const quote = await resolveStore2DeliveryQuote({
+      deliveryPincode: rawZip,
+      region: addr?.state_code || '',
+      subtotalPaise,
+      weightGrams,
+      dimensionsCm: dimsCm,
+      allowCod: codAllowedOnSession
+    });
+
+    const codFlag = Boolean(quote.serviceable && quote.cod_available);
+    const codFeePaise = codFlag ? Math.max(0, parseInt(quote.cod_fee_paise, 10) || 0) : 0;
+    const shipFeePaise = quote.serviceable ? Math.max(0, parseInt(quote.shipping_fee_paise, 10) || 0) : 0;
+
+    if (quote.serviceable) {
+      try {
+        const sessCols = await tableHasColumns('magic_checkout_sessions', ['actual_shipping_cost_paise', 'actual_cod_cost_paise', 'shipping_subsidy_paise']);
+        if (sessCols.actual_shipping_cost_paise) {
+          await pool.execute(
+            `UPDATE magic_checkout_sessions
+             SET shipping_fee_paise = ?, cod_fee_paise = ?, actual_shipping_cost_paise = ?, actual_cod_cost_paise = ?, shipping_subsidy_paise = ?
+             WHERE id = ?`,
+            [
+              shipFeePaise,
+              codFeePaise,
+              quote.actual_shipping_cost_paise || 0,
+              quote.actual_cod_cost_paise || 0,
+              codFlag ? (quote.cod_subsidy_paise || 0) : (quote.prepaid_subsidy_paise || 0),
+              session.id
+            ]
+          );
+        }
+      } catch (_) {}
+    }
+
+    return {
+      id: String(addr?.id ?? '0'),
+      zipcode: rawZip,
+      state_code: String(addr?.state_code || ''),
+      country: String(addr?.country || 'IN'),
+      shipping_methods: [{
+        id: 'shiprocket_standard',
+        name: quote.serviceable ? 'Standard Tracked Delivery' : 'PIN Code Not Serviceable',
+        description: quote.serviceable
+          ? (quote.etd ? `Estimated delivery: ${quote.etd}` : 'Insured tracked courier delivery across India')
+          : 'Courier delivery is not serviceable for this PIN code.',
+        serviceable: Boolean(quote.serviceable),
+        shipping_fee: shipFeePaise,
+        cod: codFlag,
+        cod_fee: codFeePaise
+      }]
+    };
+  }));
+
+  return { addresses: enriched };
+};
+
+/**
+ * Sync confirmed Prepaid (`paid`) or COD (`COD`) Store 2 order to Shiprocket idempotently.
+ * Custom Forge made-to-order sculptures are synced only when `forceDispatch` is true OR when
+ * explicit `MARSHANS_SHIPROCKET_AUTO_CREATE_CF=true` (avoiding premature courier pickup before 3D printing).
+ */
+const syncOrderToShiprocket = async ({ orderId, isCustomForge = false, forceDispatch = false } = {}) => {
+  const cfg = shiprocketService.getShiprocketConfig();
+  if (!cfg.configured) {
+    return { synced: false, configured: false, reason: 'Shiprocket credentials not configured' };
+  }
+
+  const table = isCustomForge ? 'custom_forge_orders' : 'orders';
+  const srCols = await tableHasColumns(table, ['shiprocket_order_id', 'shiprocket_shipment_id', 'awb_code', 'courier_name', 'cod_fee']);
+  const [rows] = await pool.execute(`SELECT * FROM ${table} WHERE id = ? AND store_id = 2 LIMIT 1`, [orderId]);
+  if (!rows || rows.length === 0) {
+    return { synced: false, reason: 'Order not found' };
+  }
+  const ord = rows[0];
+
+  if (srCols.shiprocket_order_id && ord.shiprocket_order_id) {
+    return {
+      synced: true,
+      already_synced: true,
+      shiprocket_order_id: ord.shiprocket_order_id,
+      shiprocket_shipment_id: ord.shiprocket_shipment_id || null,
+      awb_code: ord.awb_code || null
+    };
+  }
+
+  const isCod = String(ord.payment_method || '').toUpperCase() === 'COD';
+  const isPaid = String(ord.payment_status || '').toLowerCase() === 'paid';
+  if (!isPaid && !isCod) {
+    return { synced: false, reason: 'Unpaid non-COD orders are never dispatched to Shiprocket' };
+  }
+
+  const cfReadyStatuses = ['ready_to_ship', 'shipped', 'delivered'];
+  const cfProdStatus = String(ord.production_status || '').toLowerCase();
+  if (isCustomForge && !cfReadyStatuses.includes(cfProdStatus)) {
+    return {
+      synced: false,
+      deferred: true,
+      reason: `Custom Forge order cannot be dispatched before production & QC readiness (current status: ${cfProdStatus || 'order_placed'})`
+    };
+  }
+  const autoCf = String(process.env.MARSHANS_SHIPROCKET_AUTO_CREATE_CF || 'false').toLowerCase() === 'true';
+  if (isCustomForge && !forceDispatch && !autoCf) {
+    return { synced: false, deferred: true, reason: 'Custom Forge AWB deferred until production completion' };
+  }
+
+  const addr = safeJsonParse(ord.shipping_address, {});
+  let orderItems = [];
+  let totalWeightGrams = 500;
+
+  if (isCustomForge) {
+    const [cfItems] = await pool.execute(
+      `SELECT variant_sku_snapshot, product_name_snapshot, size_label_snapshot, quantity, unit_price
+       FROM custom_forge_order_items WHERE order_id = ?`,
+      [orderId]
+    );
+    orderItems = (cfItems || []).map((it) => ({
+      name: `${it.product_name_snapshot} (${it.size_label_snapshot})`.slice(0, 120),
+      sku: String(it.variant_sku_snapshot || 'CF-ITEM').slice(0, 50),
+      units: parseInt(it.quantity, 10) || 1,
+      selling_price: Math.round((parseInt(it.unit_price, 10) || 0) / 100)
+    }));
+  } else {
+    const [retItems] = await pool.execute(
+      'SELECT product_name, sku, quantity, unit_price FROM order_items WHERE order_id = ?',
+      [orderId]
+    );
+    orderItems = (retItems || []).map((it) => ({
+      name: String(it.product_name || '3D Print Item').slice(0, 120),
+      sku: String(it.sku || 'MRSH-ITEM').slice(0, 50),
+      units: parseInt(it.quantity, 10) || 1,
+      selling_price: Math.round((parseInt(it.unit_price, 10) || 0) / 100)
+    }));
+  }
+
+  if (ord.checkout_session_id) {
+    const [sess] = await pool.execute(
+      'SELECT total_weight_grams FROM magic_checkout_sessions WHERE session_token = ? LIMIT 1',
+      [ord.checkout_session_id]
+    ).catch(() => [[]]);
+    if (sess && sess[0] && sess[0].total_weight_grams) {
+      totalWeightGrams = sess[0].total_weight_grams;
+    }
+  }
+
+  const buyerParts = String(ord.customer_name || addr.name || 'Customer').trim().split(/\s+/);
+  const shipParts = String(addr.name || ord.customer_name || 'Customer').trim().split(/\s+/);
+
+  const srResult = await shiprocketService.createAdhocOrder({
+    order_number: ord.order_number,
+    billing_customer_name: buyerParts[0] || 'Customer',
+    billing_last_name: buyerParts.slice(1).join(' '),
+    billing_address: addr.address_line1 || addr.address || '',
+    billing_address_2: addr.address_line2 || '',
+    billing_city: addr.city || '',
+    billing_pincode: addr.pincode || '',
+    billing_state: addr.state || '',
+    billing_country: addr.country || 'India',
+    billing_email: ord.customer_email || addr.email || '',
+    billing_phone: ord.customer_phone || addr.phone || '',
+    shipping_is_billing: false,
+    shipping_customer_name: shipParts[0] || 'Customer',
+    shipping_last_name: shipParts.slice(1).join(' '),
+    shipping_address: addr.address_line1 || addr.address || '',
+    shipping_address_2: addr.address_line2 || '',
+    shipping_city: addr.city || '',
+    shipping_pincode: addr.pincode || '',
+    shipping_state: addr.state || '',
+    shipping_country: addr.country || 'India',
+    shipping_phone: addr.phone || ord.customer_phone || '',
+    order_items: orderItems,
+    payment_method: isCod ? 'COD' : 'Prepaid',
+    sub_total_rupees: Math.round((parseInt(ord.subtotal, 10) || 0) / 100),
+    shipping_charges_rupees: Math.round((parseInt(ord.shipping_charge, 10) || 0) / 100),
+    cod_fee_rupees: isCod ? Math.round((parseInt(ord.cod_fee, 10) || 0) / 100) : 0,
+    total_discount_rupees: Math.round((parseInt(ord.discount_total, 10) || 0) / 100),
+    weight_kg: Math.max(0.5, Number((totalWeightGrams / 1000).toFixed(2)))
+  });
+
+  if (srResult.created && srCols.shiprocket_order_id) {
+    const opsCols = await tableHasColumns(table, ['shiprocket_status']);
+    await pool.execute(
+      `UPDATE ${table}
+       SET shiprocket_order_id = ?,
+           shiprocket_shipment_id = ?,
+           awb_code = COALESCE(?, awb_code),
+           courier_name = COALESCE(?, courier_name)
+           ${opsCols.shiprocket_status ? ", shiprocket_status = COALESCE(shiprocket_status, 'NEW')" : ''}
+       WHERE id = ?`,
+      [
+        srResult.shiprocket_order_id,
+        srResult.shiprocket_shipment_id,
+        srResult.awb_code || null,
+        srResult.courier_name || null,
+        orderId
+      ]
+    ).catch(() => {});
+
+    if (isCustomForge) {
+      await pool.execute(
+        'INSERT INTO custom_forge_order_status_history (order_id, new_status, note, changed_by, created_at) VALUES (?, ?, ?, ?, NOW())',
+        [orderId, ord.production_status || 'ready_to_ship', `Shiprocket shipment created (SR #${srResult.shiprocket_order_id}) — awaiting AWB & pickup booking`, 'Shiprocket']
+      );
+    } else {
+      await pool.execute(
+        'INSERT INTO order_status_history (order_id, status, changed_by, note, created_at) VALUES (?, ?, ?, ?, NOW())',
+        [orderId, ord.fulfillment_status || 'PROCESSING', 'Shiprocket', `Shiprocket shipment created (SR #${srResult.shiprocket_order_id}) — awaiting AWB & pickup booking`]
+      );
+    }
+  }
+
+  return srResult;
+};
+
+/**
+ * Resolve Store 2 Retail or Custom Forge order record for Admin Shiprocket operations.
+ */
+const loadStore2OrderForShiprocketOp = async (orderId, isCustomForge = false) => {
+  const cleanId = String(orderId || '').trim();
+  const numId = parseInt(cleanId, 10);
+  const preferCf = Boolean(isCustomForge) || cleanId.startsWith('CF-');
+
+  if (preferCf) {
+    const [cfRows] = await pool.execute(
+      'SELECT * FROM custom_forge_orders WHERE (id = ? OR order_number = ?) AND store_id = 2 LIMIT 1',
+      [!isNaN(numId) ? numId : 0, cleanId]
+    );
+    if (cfRows && cfRows[0]) return { ord: cfRows[0], table: 'custom_forge_orders', isCustomForge: true };
+  }
+
+  const [rows] = await pool.execute(
+    'SELECT * FROM orders WHERE (id = ? OR order_number = ?) AND store_id = 2 LIMIT 1',
+    [!isNaN(numId) ? numId : 0, cleanId]
+  );
+  if (rows && rows[0]) return { ord: rows[0], table: 'orders', isCustomForge: false };
+
+  if (!preferCf) {
+    const [cfRows] = await pool.execute(
+      'SELECT * FROM custom_forge_orders WHERE (id = ? OR order_number = ?) AND store_id = 2 LIMIT 1',
+      [!isNaN(numId) ? numId : 0, cleanId]
+    );
+    if (cfRows && cfRows[0]) return { ord: cfRows[0], table: 'custom_forge_orders', isCustomForge: true };
+  }
+  return null;
+};
+
+/**
+ * Admin: Assign Shiprocket AWB idempotently for Store 2 order and persist AWB + courier.
+ */
+const assignShiprocketAwbForOrder = async ({ orderId, isCustomForge = false, courierId = null } = {}) => {
+  const loaded = await loadStore2OrderForShiprocketOp(orderId, isCustomForge);
+  if (!loaded) throw Object.assign(new Error('Store 2 order not found.'), { statusCode: 404 });
+  const { ord, table, isCustomForge: isCf } = loaded;
+
+  if (ord.awb_code) {
+    return {
+      assigned: true,
+      already_assigned: true,
+      awb_code: ord.awb_code,
+      courier_name: ord.courier_name || ord.courier || null,
+      shiprocket_shipment_id: ord.shiprocket_shipment_id || null
+    };
+  }
+  if (!ord.shiprocket_shipment_id) {
+    throw Object.assign(new Error('Shiprocket shipment ID is missing. Dispatch order to Shiprocket first.'), { statusCode: 400 });
+  }
+
+  const res = await shiprocketService.assignAwb({ shipmentId: ord.shiprocket_shipment_id, courierId });
+  if (!res.assigned) {
+    return { assigned: false, error: res.error || res.data?.message || 'Failed to assign Shiprocket AWB.', data: res.data || null };
+  }
+
+  const respData = res.data?.response?.data || {};
+  const awbCode = respData.awb_code || res.data?.awb_code || null;
+  const courierName = respData.courier_name || res.data?.courier_name || null;
+
+  const opsCols = await tableHasColumns(table, ['awb_code', 'courier_name', 'shiprocket_status']);
+  if (opsCols.awb_code) {
+    await pool.execute(
+      `UPDATE ${table}
+       SET awb_code = COALESCE(?, awb_code),
+           tracking_no = COALESCE(?, tracking_no),
+           courier_name = COALESCE(?, courier_name),
+           courier = COALESCE(?, courier)
+           ${opsCols.shiprocket_status ? ", shiprocket_status = 'AWB_ASSIGNED'" : ''}
+       WHERE id = ? AND store_id = 2`,
+      [awbCode, awbCode, courierName, courierName, ord.id]
+    ).catch(() => {});
+  }
+
+  return {
+    assigned: true,
+    order_id: ord.id,
+    order_number: ord.order_number,
+    is_custom_forge: isCf,
+    shiprocket_shipment_id: ord.shiprocket_shipment_id,
+    awb_code: awbCode,
+    courier_name: courierName,
+    data: res.data
+  };
+};
+
+/**
+ * Admin: Schedule Shiprocket courier pickup explicitly (never assumes shipment creation booked pickup).
+ */
+const scheduleShiprocketPickupForOrder = async ({ orderId, isCustomForge = false, pickupDate = null } = {}) => {
+  const loaded = await loadStore2OrderForShiprocketOp(orderId, isCustomForge);
+  if (!loaded) throw Object.assign(new Error('Store 2 order not found.'), { statusCode: 404 });
+  const { ord, table, isCustomForge: isCf } = loaded;
+
+  if (!ord.shiprocket_shipment_id) {
+    throw Object.assign(new Error('Shiprocket shipment ID is required before scheduling pickup.'), { statusCode: 400 });
+  }
+  if (!ord.awb_code) {
+    throw Object.assign(new Error('Assign an AWB before scheduling courier pickup.'), { statusCode: 400 });
+  }
+
+  const res = await shiprocketService.requestPickup({ shipmentId: ord.shiprocket_shipment_id, pickupDate });
+  const opsCols = await tableHasColumns(table, ['pickup_status', 'pickup_scheduled_date', 'pickup_token_number', 'shiprocket_status']);
+  if (opsCols.pickup_status) {
+    await pool.execute(
+      `UPDATE ${table}
+       SET pickup_status = ?,
+           pickup_scheduled_date = COALESCE(?, pickup_scheduled_date),
+           pickup_token_number = COALESCE(?, pickup_token_number)
+           ${res.scheduled && opsCols.shiprocket_status ? ", shiprocket_status = 'PICKUP_SCHEDULED'" : ''}
+       WHERE id = ? AND store_id = 2`,
+      [res.pickup_status, res.pickup_scheduled_date, res.pickup_token_number, ord.id]
+    ).catch(() => {});
+  }
+
+  return {
+    ...res,
+    order_id: ord.id,
+    order_number: ord.order_number,
+    is_custom_forge: isCf,
+    shiprocket_shipment_id: ord.shiprocket_shipment_id
+  };
+};
+
+/**
+ * Admin: Generate Shiprocket shipping label URL for Store 2 order.
+ */
+const generateShiprocketLabelForOrder = async ({ orderId, isCustomForge = false } = {}) => {
+  const loaded = await loadStore2OrderForShiprocketOp(orderId, isCustomForge);
+  if (!loaded) throw Object.assign(new Error('Store 2 order not found.'), { statusCode: 404 });
+  const { ord, table, isCustomForge: isCf } = loaded;
+
+  if (!ord.shiprocket_shipment_id) {
+    throw Object.assign(new Error('Shiprocket shipment ID is required before generating a label.'), { statusCode: 400 });
+  }
+
+  const res = await shiprocketService.generateLabel({ shipmentIds: [ord.shiprocket_shipment_id] });
+  if (res.generated && res.label_url) {
+    const opsCols = await tableHasColumns(table, ['label_url']);
+    if (opsCols.label_url) {
+      await pool.execute(`UPDATE ${table} SET label_url = ? WHERE id = ? AND store_id = 2`, [res.label_url, ord.id]).catch(() => {});
+    }
+  }
+  return { ...res, order_id: ord.id, order_number: ord.order_number, is_custom_forge: isCf };
+};
+
+/**
+ * Admin: Generate Shiprocket dispatch manifest URL for Store 2 order.
+ */
+const generateShiprocketManifestForOrder = async ({ orderId, isCustomForge = false } = {}) => {
+  const loaded = await loadStore2OrderForShiprocketOp(orderId, isCustomForge);
+  if (!loaded) throw Object.assign(new Error('Store 2 order not found.'), { statusCode: 404 });
+  const { ord, table, isCustomForge: isCf } = loaded;
+
+  if (!ord.shiprocket_shipment_id) {
+    throw Object.assign(new Error('Shiprocket shipment ID is required before generating a manifest.'), { statusCode: 400 });
+  }
+
+  const res = await shiprocketService.generateManifest({ shipmentIds: [ord.shiprocket_shipment_id] });
+  if (res.generated && res.manifest_url) {
+    const opsCols = await tableHasColumns(table, ['manifest_url']);
+    if (opsCols.manifest_url) {
+      await pool.execute(`UPDATE ${table} SET manifest_url = ? WHERE id = ? AND store_id = 2`, [res.manifest_url, ord.id]).catch(() => {});
+    }
+  }
+  return { ...res, order_id: ord.id, order_number: ord.order_number, is_custom_forge: isCf };
+};
+
+/**
+ * Admin: Cancel Store 2 Shiprocket order/shipment and persist status cleanly.
+ */
+const cancelShiprocketForOrder = async ({ orderId, isCustomForge = false, shiprocketOrderId = null } = {}) => {
+  let targetSrId = parseInt(shiprocketOrderId, 10) || 0;
+  let loaded = null;
+  if (orderId) {
+    loaded = await loadStore2OrderForShiprocketOp(orderId, isCustomForge);
+    if (loaded && !targetSrId) {
+      targetSrId = parseInt(loaded.ord.shiprocket_order_id, 10) || 0;
+    }
+  }
+  if (!targetSrId) {
+    throw Object.assign(new Error('No Shiprocket order ID found to cancel.'), { statusCode: 400 });
+  }
+
+  const res = await shiprocketService.cancelShiprocketOrder([targetSrId]);
+  if (res.cancelled && loaded) {
+    const opsCols = await tableHasColumns(loaded.table, ['shiprocket_status', 'pickup_status']);
+    if (opsCols.shiprocket_status) {
+      await pool.execute(
+        `UPDATE ${loaded.table} SET shiprocket_status = 'CANCELLED'${opsCols.pickup_status ? ", pickup_status = 'cancelled'" : ''} WHERE id = ? AND store_id = 2`,
+        [loaded.ord.id]
+      ).catch(() => {});
+    }
+  }
+  return {
+    ...res,
+    shiprocket_order_id: targetSrId,
+    order_number: loaded?.ord?.order_number || null
+  };
+};
+
+/**
+ * Reconcile live Shiprocket AWB tracking API state onto Store 2 DB order + timeline.
+ */
+const reconcileShiprocketTrackingForOrder = async ({ orderId, isCustomForge = false } = {}) => {
+  const loaded = await loadStore2OrderForShiprocketOp(orderId, isCustomForge);
+  if (!loaded) throw Object.assign(new Error('Store 2 order not found.'), { statusCode: 404 });
+  const { ord, table, isCustomForge: isCf } = loaded;
+
+  const awb = ord.awb_code || ord.tracking_no || null;
+  if (!awb) {
+    return {
+      reconciled: false,
+      tracked: false,
+      reason: 'No AWB assigned yet',
+      order_id: ord.id,
+      order_number: ord.order_number,
+      shiprocket_status: ord.shiprocket_status || null
+    };
+  }
+
+  const srRes = await shiprocketService.trackByAwb(awb);
+  if (!srRes.tracked || !srRes.data) {
+    return {
+      reconciled: false,
+      tracked: false,
+      awb_code: awb,
+      error: srRes.error || 'Shiprocket tracking unavailable',
+      shiprocket_status: ord.shiprocket_status || null
+    };
+  }
+
+  const td = srRes.data?.tracking_data || srRes.data || {};
+  const track = Array.isArray(td.shipment_track) ? td.shipment_track[0] : (td.shipment_track || {});
+  const acts = Array.isArray(td.shipment_track_activities) ? td.shipment_track_activities : [];
+  const rawStatus = track?.current_status || ord.shiprocket_status || '';
+  const norm = shiprocketService.normalizeShiprocketTrackingStatus(rawStatus);
+
+  const opsCols = await tableHasColumns(table, ['shiprocket_status', 'courier_name', 'pickup_scheduled_date']);
+  const nextStatus = isCf ? norm.cfStatus : norm.fulfillmentStatus;
+  const statusCol = isCf ? 'production_status' : 'fulfillment_status';
+
+  await pool.execute(
+    `UPDATE ${table}
+     SET ${opsCols.shiprocket_status ? 'shiprocket_status = COALESCE(?, shiprocket_status),' : ''}
+         courier_name = COALESCE(?, courier_name),
+         courier = COALESCE(?, courier)
+         ${nextStatus ? `, ${statusCol} = ?` : ''}
+     WHERE id = ? AND store_id = 2`,
+    [
+      ...(opsCols.shiprocket_status ? [norm.shippingState ? norm.shippingState.toUpperCase() : rawStatus || null] : []),
+      track?.courier_name || null,
+      track?.courier_name || null,
+      ...(nextStatus ? [nextStatus] : []),
+      ord.id
+    ]
+  ).catch(() => {});
+
+  return {
+    reconciled: true,
+    tracked: true,
+    order_id: ord.id,
+    order_number: ord.order_number,
+    is_custom_forge: isCf,
+    awb_code: awb,
+    courier_name: track?.courier_name || ord.courier_name || ord.courier || null,
+    current_status: rawStatus || (isCf ? ord.production_status : ord.fulfillment_status),
+    shipping_state: norm.shippingState,
+    fulfillment_status: nextStatus || (isCf ? ord.production_status : ord.fulfillment_status),
+    pickup_date: track?.pickup_date || ord.pickup_scheduled_date || ord.ship_date || null,
+    delivered_date: track?.delivered_date || null,
+    track_url: td.track_url || `https://shiprocket.co/tracking/${encodeURIComponent(String(awb).trim())}`,
+    activities: acts
+  };
+};
+
+/**
+ * Shared atomic persistence for Store 2 retail or Custom Forge orders (Direct Guest/Auth + Magic Checkout).
+ */
+const persistStore2Order = async ({
+  connection,
+  snapshot,
+  customer,
+  buyerName,
+  buyerEmail,
+  buyerPhone,
+  shippingAddress,
+  couponCode = null,
+  discountPaise = 0,
+  shippingChargePaise = 0,
+  codFeePaise = 0,
+  actualShippingCostPaise = 0,
+  actualCodCostPaise = 0,
+  shippingSubsidyPaise = null,
+  paymentMethod = 'ONLINE',
+  paymentStatus = 'pending',
+  gatewayOrderId = null,
+  gatewayPaymentId = null,
+  gatewaySignature = null,
+  checkoutSessionToken = null,
+  customerNotes = null,
+  rawEventReference = null
+}) => {
+  const isCod = String(paymentMethod).toUpperCase() === 'COD';
+  const isPaid = String(paymentStatus).toLowerCase() === 'paid';
+  const cleanCodFee = isCod ? Math.max(0, parseInt(codFeePaise, 10) || 0) : 0;
+  const cleanActualShipping = Math.max(0, parseInt(actualShippingCostPaise, 10) || 0);
+  const cleanActualCod = isCod ? Math.max(0, parseInt(actualCodCostPaise, 10) || 0) : 0;
+  const cleanSubsidy = shippingSubsidyPaise !== null && shippingSubsidyPaise !== undefined
+    ? Math.max(0, parseInt(shippingSubsidyPaise, 10) || 0)
+    : computeShippingSubsidy({
+        actualShippingCostPaise: cleanActualShipping,
+        actualCodCostPaise: cleanActualCod,
+        customerShippingChargePaise: shippingChargePaise,
+        customerCodFeePaise: cleanCodFee,
+        isCod
+      });
+  const netMerchandisePaise = Math.max(0, snapshot.subtotal_paise - discountPaise);
+  const totalPricePaise = netMerchandisePaise + shippingChargePaise + cleanCodFee;
+
+  // Tax profile (inclusive composite calculation preserving existing Store 2 taxCore rules)
+  let taxProfile = {
+    gst_enabled: false,
+    default_gst_rate: 0,
+    seller_state_code: null,
+    legal_supplier_name: null,
+    trade_name: 'THE MARSHANS',
+    gstin: null,
+    seller_address: null,
+    seller_state: null
+  };
+  let orderTax = {
+    totals: { tax: 0, cgst: 0, sgst: 0, igst: 0, taxable_value: totalPricePaise, total_value: totalPricePaise },
+    lines: snapshot.items.map((it) => ({ taxable: it.total_price_paise, tax: 0, cgst: 0, sgst: 0, igst: 0, rate: 0, hsn: null })),
+    shipping: { taxable: shippingChargePaise, rate: 0, tax: 0, cgst: 0, sgst: 0, igst: 0 },
+    place_of_supply_code: null,
+    supply_type: null,
+    pricing_mode: 'inclusive'
+  };
+
+  try {
+    taxProfile = await taxProfileService.getTaxProfile(STORE_2_ID, { db: connection });
+    if (taxProfile && taxProfile.gst_enabled && taxProfile.default_gst_rate > 0) {
+      orderTax = taxCore.computeOrderTax({
+        lines: snapshot.items.map((it, idx) => ({
+          key: idx,
+          gross: it.total_price_paise,
+          rate: it.gst_rate !== null && it.gst_rate !== undefined ? it.gst_rate : taxProfile.default_gst_rate,
+          hsn: it.hsn_code || null
+        })),
+        discount: discountPaise,
+        shipping: shippingChargePaise + cleanCodFee,
+        gstEnabled: taxProfile.gst_enabled,
+        defaultRate: taxProfile.default_gst_rate,
+        sellerState: taxProfile.seller_state_code,
+        customerState: String(shippingAddress.state || '').trim()
+      });
+    }
+  } catch (taxErr) {
+    console.warn('[Store2 Order] Tax calculation fallback:', taxErr.message);
+  }
+
+  const shippingSnapshot = {
+    name: String(shippingAddress.name || buyerName).trim(),
+    phone: String(shippingAddress.phone || buyerPhone).trim(),
+    email: String(shippingAddress.email || buyerEmail || '').trim().toLowerCase(),
+    address: String(shippingAddress.address_line1 || shippingAddress.address || '').trim(),
+    address_line1: String(shippingAddress.address_line1 || shippingAddress.address || '').trim(),
+    address_line2: String(shippingAddress.address_line2 || '').trim(),
+    city: String(shippingAddress.city || '').trim(),
+    state: String(shippingAddress.state || '').trim(),
+    pincode: String(shippingAddress.pincode || '').trim(),
+    country: String(shippingAddress.country || 'India').trim()
+  };
+
+  // Validate coupon row id if provided so coupon_usage stays accurate
+  let couponId = null;
+  if (couponCode) {
+    const [cRows] = await connection.execute('SELECT id FROM coupons WHERE UPPER(code) = UPPER(?) AND store_id = 2 LIMIT 1', [couponCode]);
+    if (cRows && cRows.length > 0) couponId = cRows[0].id;
+  }
+
+  if (snapshot.order_kind === 'custom_forge') {
+    const orderNumber = await customForgeService.generateUniqueOrderNumber(connection);
+    const cfCols = await tableHasColumns('custom_forge_orders', ['cod_fee', 'actual_shipping_cost', 'actual_cod_cost', 'shipping_subsidy', 'checkout_session_id', 'coupon_code', 'discount_total'], connection);
+
+    const cols = [
+      'store_id', 'order_number', 'customer_id', 'customer_email', 'customer_name', 'customer_phone',
+      'shipping_address', 'shipping_charge', 'subtotal', 'tax_amount', 'cgst_amount', 'sgst_amount', 'igst_amount',
+      'total_price', 'payment_method', 'payment_status', 'production_status', 'gateway_order_id', 'customer_notes'
+    ];
+    const placeholders = ['2', '?', '?', '?', '?', '?', '?', '?', '?', '?', '?', '?', '?', '?', '?', '?', "'order_placed'", '?', '?'];
+    const params = [
+      orderNumber,
+      customer.customer_id,
+      buyerEmail || customer.email || 'guest@themarshans.local',
+      buyerName,
+      buyerPhone,
+      JSON.stringify(shippingSnapshot),
+      shippingChargePaise,
+      snapshot.subtotal_paise,
+      orderTax.totals.tax || 0,
+      orderTax.totals.cgst || 0,
+      orderTax.totals.sgst || 0,
+      orderTax.totals.igst || 0,
+      totalPricePaise,
+      isCod ? 'COD' : 'ONLINE',
+      isPaid ? 'paid' : 'pending',
+      gatewayOrderId,
+      customerNotes ? String(customerNotes).trim() : null
+    ];
+
+    if (cfCols.cod_fee) {
+      cols.push('cod_fee');
+      placeholders.push('?');
+      params.push(cleanCodFee);
+    }
+    if (cfCols.actual_shipping_cost) {
+      cols.push('actual_shipping_cost');
+      placeholders.push('?');
+      params.push(cleanActualShipping);
+    }
+    if (cfCols.actual_cod_cost) {
+      cols.push('actual_cod_cost');
+      placeholders.push('?');
+      params.push(cleanActualCod);
+    }
+    if (cfCols.shipping_subsidy) {
+      cols.push('shipping_subsidy');
+      placeholders.push('?');
+      params.push(cleanSubsidy);
+    }
+    if (cfCols.checkout_session_id && checkoutSessionToken) {
+      cols.push('checkout_session_id');
+      placeholders.push('?');
+      params.push(checkoutSessionToken);
+    }
+    if (cfCols.coupon_code) {
+      cols.push('coupon_code');
+      placeholders.push('?');
+      params.push(couponCode || null);
+    }
+    if (cfCols.discount_total) {
+      cols.push('discount_total');
+      placeholders.push('?');
+      params.push(discountPaise);
+    }
+
+    const [insRes] = await connection.execute(
+      `INSERT INTO custom_forge_orders (${cols.join(', ')}) VALUES (${placeholders.join(', ')})`,
+      params
+    );
+    const orderId = insRes.insertId;
+
+    for (const item of snapshot.items) {
+      const [itemRes] = await connection.execute(
+        `INSERT INTO custom_forge_order_items (
+          order_id, product_id, variant_id, product_name_snapshot, variant_sku_snapshot,
+          size_label_snapshot, height_mm_snapshot, unit_price, quantity, total_price
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          orderId,
+          item.product_id,
+          item.variant_id,
+          item.product_name,
+          item.variant_sku,
+          item.size_label,
+          item.height_mm || 0,
+          item.unit_price_paise,
+          item.quantity,
+          item.total_price_paise
+        ]
+      );
+      const orderItemId = itemRes.insertId;
+      const customCols = await tableHasColumns('custom_forge_order_customizations', ['second_customer_name'], connection);
+      if (customCols.second_customer_name) {
+        await connection.execute(
+          `INSERT INTO custom_forge_order_customizations (
+            order_item_id, custom_mode_enabled, customer_name, customer_designation,
+            second_customer_name, second_customer_designation, nameplate_material, verification_status
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending')`,
+          [
+            orderItemId,
+            item.customization.custom_mode_enabled ? 1 : 0,
+            item.customization.customer_name || null,
+            item.customization.customer_designation || null,
+            item.customization.second_customer_name || null,
+            item.customization.second_customer_designation || null,
+            item.customization.nameplate_material || 'Vinyl'
+          ]
+        );
+      } else {
+        await connection.execute(
+          `INSERT INTO custom_forge_order_customizations (
+            order_item_id, custom_mode_enabled, customer_name, customer_designation, nameplate_material, verification_status
+          ) VALUES (?, ?, ?, ?, ?, 'pending')`,
+          [
+            orderItemId,
+            item.customization.custom_mode_enabled ? 1 : 0,
+            item.customization.customer_name || null,
+            item.customization.customer_designation || null,
+            item.customization.nameplate_material || 'Vinyl'
+          ]
+        );
+      }
+    }
+
+    if (isPaid && gatewayPaymentId) {
+      await connection.execute(
+        `INSERT INTO custom_forge_payments (
+          order_id, provider, gateway_order_id, gateway_payment_id, gateway_signature,
+          amount, currency, status, method, created_at
+        ) VALUES (?, 'razorpay', ?, ?, ?, ?, 'INR', 'captured', 'magic_checkout', NOW())`,
+        [orderId, gatewayOrderId, gatewayPaymentId, gatewaySignature || '', totalPricePaise]
+      ).catch(() => {});
+    }
+
+    await connection.execute(
+      `INSERT INTO custom_forge_order_status_history (
+        order_id, previous_status, new_status, changed_by, note
+      ) VALUES (?, NULL, 'order_placed', 'Customer', ?)`,
+      [orderId, isCod ? 'Custom Forge COD order placed via checkout' : 'Custom Forge order placed via checkout']
+    );
+
+    if (couponId) {
+      const cuStatus = (isPaid || isCod) ? 'consumed' : 'reserved';
+      await connection.execute(
+        'INSERT INTO coupon_usage (coupon_id, order_id, customer_id, discount_amount, status, reserved_at) VALUES (?, ?, ?, ?, ?, NOW())',
+        [couponId, orderId, customer.customer_id, discountPaise, cuStatus]
+      ).catch(() => {});
+      if (cuStatus === 'consumed') {
+        await connection.execute('UPDATE coupons SET usage_count = usage_count + 1 WHERE id = ?', [couponId]).catch(() => {});
+      }
+    }
+
+    return {
+      id: orderId,
+      order_id: orderId,
+      order_number: orderNumber,
+      is_custom_forge: true,
+      subtotal_paise: snapshot.subtotal_paise,
+      discount_paise: discountPaise,
+      shipping_charge_paise: shippingChargePaise,
+      cod_fee_paise: cleanCodFee,
+      actual_shipping_cost_paise: cleanActualShipping,
+      actual_cod_cost_paise: cleanActualCod,
+      shipping_subsidy_paise: cleanSubsidy,
+      total_price_paise: totalPricePaise,
+      payment_method: isCod ? 'COD' : 'ONLINE',
+      payment_status: isPaid ? 'paid' : 'pending'
+    };
+  }
+
+  // Retail Store 2 order
+  const orderNumber = `MRSH-${Date.now().toString().slice(-6)}${Math.floor(1000 + Math.random() * 9000)}`;
+  const ordCols = await tableHasColumns('orders', [
+    'store_id', 'customer_phone', 'shipping_method', 'tax_amount', 'cod_fee', 'actual_shipping_cost', 'actual_cod_cost', 'shipping_subsidy', 'checkout_session_id', 'supplier_legal_name'
+  ], connection);
+
+  const cols = ['order_number', 'customer_id', 'customer_email', 'customer_name'];
+  const placeholders = ['?', '?', '?', '?'];
+  const params = [orderNumber, customer.customer_id, buyerEmail || customer.email || 'guest@themarshans.local', buyerName];
+
+  if (ordCols.store_id) { cols.push('store_id'); placeholders.push('2'); }
+  if (ordCols.customer_phone) { cols.push('customer_phone'); placeholders.push('?'); params.push(buyerPhone); }
+
+  cols.push('shipping_address'); placeholders.push('?'); params.push(JSON.stringify(shippingSnapshot));
+  if (ordCols.shipping_method) { cols.push('shipping_method'); placeholders.push("'standard'"); }
+
+  const initialFulfillment = isPaid || isCod ? 'processing' : 'pending_payment';
+  cols.push('payment_method', 'payment_status', 'fulfillment_status', 'subtotal', 'discount_total', 'shipping_charge');
+  placeholders.push('?', '?', '?', '?', '?', '?');
+  params.push(
+    isCod ? 'COD' : (isPaid ? 'RAZORPAY' : 'ONLINE'),
+    isPaid ? 'paid' : 'pending',
+    initialFulfillment,
+    snapshot.subtotal_paise,
+    discountPaise,
+    shippingChargePaise
+  );
+
+  if (ordCols.cod_fee) {
+    cols.push('cod_fee');
+    placeholders.push('?');
+    params.push(cleanCodFee);
+  }
+  if (ordCols.actual_shipping_cost) {
+    cols.push('actual_shipping_cost');
+    placeholders.push('?');
+    params.push(cleanActualShipping);
+  }
+  if (ordCols.actual_cod_cost) {
+    cols.push('actual_cod_cost');
+    placeholders.push('?');
+    params.push(cleanActualCod);
+  }
+  if (ordCols.shipping_subsidy) {
+    cols.push('shipping_subsidy');
+    placeholders.push('?');
+    params.push(cleanSubsidy);
+  }
+  if (ordCols.tax_amount) {
+    cols.push('tax_amount', 'cgst_amount', 'sgst_amount', 'igst_amount');
+    placeholders.push('?', '?', '?', '?');
+    params.push(orderTax.totals.tax || 0, orderTax.totals.cgst || 0, orderTax.totals.sgst || 0, orderTax.totals.igst || 0);
+  }
+  if (ordCols.supplier_legal_name) {
+    const posName = taxCore.stateNameFromCode(orderTax.place_of_supply_code) || shippingSnapshot.state;
+    cols.push(
+      'supplier_legal_name', 'supplier_trade_name', 'supplier_gstin', 'supplier_address', 'supplier_state', 'supplier_state_code',
+      'place_of_supply', 'place_of_supply_code', 'tax_supply_type', 'tax_pricing_mode', 'recipient_gstin',
+      'shipping_taxable_value', 'shipping_tax_rate', 'shipping_tax_amount', 'shipping_cgst_amount', 'shipping_sgst_amount', 'shipping_igst_amount'
+    );
+    placeholders.push('?', '?', '?', '?', '?', '?', '?', '?', '?', '?', '?', '?', '?', '?', '?', '?', '?');
+    params.push(
+      taxProfile.legal_supplier_name, taxProfile.trade_name, taxProfile.gstin, taxProfile.seller_address,
+      taxProfile.seller_state, taxProfile.seller_state_code,
+      posName, orderTax.place_of_supply_code || null, orderTax.supply_type, orderTax.pricing_mode, null,
+      orderTax.shipping.taxable, orderTax.shipping.rate, orderTax.shipping.tax, orderTax.shipping.cgst, orderTax.shipping.sgst, orderTax.shipping.igst
+    );
+  }
+
+  cols.push('total_price', 'coupon_code', 'gateway_order_id');
+  placeholders.push('?', '?', '?');
+  params.push(totalPricePaise, couponCode || null, gatewayOrderId);
+
+  if (ordCols.checkout_session_id && checkoutSessionToken) {
+    cols.push('checkout_session_id');
+    placeholders.push('?');
+    params.push(checkoutSessionToken);
+  }
+
+  const [orderRes] = await connection.execute(
+    `INSERT INTO orders (${cols.join(', ')}) VALUES (${placeholders.join(', ')})`,
+    params
+  );
+  const orderId = orderRes.insertId;
+
+  const oiCols = await tableHasColumns('order_items', ['marshans_product_id', 'tax_amount'], connection);
+  for (let i = 0; i < snapshot.items.length; i++) {
+    const it = snapshot.items[i];
+    const lt = orderTax.lines[i] || { taxable: it.total_price_paise, tax: 0, cgst: 0, sgst: 0, igst: 0, rate: 0, hsn: null };
+
+    const itemCols = ['order_id', 'product_id'];
+    const itemVals = ['?', 'NULL'];
+    const itemParams = [orderId];
+
+    if (oiCols.marshans_product_id) {
+      itemCols.push('marshans_product_id');
+      itemVals.push('?');
+      itemParams.push(it.marshans_product_id);
+    }
+    itemCols.push('product_name', 'sku', 'unit_price', 'quantity', 'total_price');
+    itemVals.push('?', '?', '?', '?', '?');
+    itemParams.push(it.product_name, it.sku, it.unit_price_paise, it.quantity, it.total_price_paise);
+
+    if (oiCols.tax_amount) {
+      itemCols.push('hsn_code', 'tax_rate', 'taxable_value', 'tax_amount', 'cgst_amount', 'sgst_amount', 'igst_amount');
+      itemVals.push('?', '?', '?', '?', '?', '?', '?');
+      itemParams.push(lt.hsn || it.hsn_code || null, lt.rate || 0, lt.taxable || it.total_price_paise, lt.tax || 0, lt.cgst || 0, lt.sgst || 0, lt.igst || 0);
+    }
+
+    await connection.execute(`INSERT INTO order_items (${itemCols.join(', ')}) VALUES (${itemVals.join(', ')})`, itemParams);
+  }
+
+  if (isPaid && gatewayPaymentId) {
+    await connection.execute(
+      `INSERT INTO payments (
+        order_id, provider, gateway_order_id, gateway_payment_id, gateway_signature,
+        amount, currency, status, method, raw_event_reference, created_at
+      ) VALUES (?, 'razorpay', ?, ?, ?, ?, 'INR', 'captured', 'magic_checkout', ?, NOW())
+      ON DUPLICATE KEY UPDATE status = 'captured', updated_at = NOW()`,
+      [orderId, gatewayOrderId, gatewayPaymentId, gatewaySignature || '', totalPricePaise, rawEventReference]
+    ).catch(() => {});
+  }
+
+  if (couponId) {
+    const cuStatus = (isPaid || isCod) ? 'consumed' : 'reserved';
+    await connection.execute(
+      'INSERT INTO coupon_usage (coupon_id, order_id, customer_id, discount_amount, status, reserved_at) VALUES (?, ?, ?, ?, ?, NOW())',
+      [couponId, orderId, customer.customer_id, discountPaise, cuStatus]
+    ).catch(() => {});
+    if (cuStatus === 'consumed') {
+      await connection.execute('UPDATE coupons SET usage_count = usage_count + 1 WHERE id = ?', [couponId]).catch(() => {});
+    }
+  }
+
+  return {
+    id: orderId,
+    order_id: orderId,
+    order_number: orderNumber,
+    is_custom_forge: false,
+    subtotal_paise: snapshot.subtotal_paise,
+    discount_paise: discountPaise,
+    shipping_charge_paise: shippingChargePaise,
+    cod_fee_paise: cleanCodFee,
+    actual_shipping_cost_paise: cleanActualShipping,
+    actual_cod_cost_paise: cleanActualCod,
+    shipping_subsidy_paise: cleanSubsidy,
+    total_price_paise: totalPricePaise,
+    payment_method: isCod ? 'COD' : 'ONLINE',
+    payment_status: isPaid ? 'paid' : 'pending'
+  };
+};
+
+/**
+ * Direct Store 2 Checkout Order Creation (Guest OR Logged-In, Prepaid OR COD, Retail OR Custom Forge).
+ * Uses authoritative Shiprocket / Store 2 shipping + COD fees without double-charging.
+ */
+const createStore2DirectOrder = async ({ payload = {}, firebaseUser = null, guestSessionId = null } = {}) => {
+  const {
+    items,
+    custom_forge_items,
+    cart_id,
+    shipping_address = {},
+    address_id = null,
+    coupon_code = null,
+    payment_method = 'ONLINE',
+    customer_notes = null,
+    save_address = true
+  } = payload;
+
+  const cleanPaymentMethod = String(payment_method || 'ONLINE').trim().toUpperCase();
+  const isCod = cleanPaymentMethod === 'COD';
+  if (!['ONLINE', 'RAZORPAY', 'COD'].includes(cleanPaymentMethod)) {
+    const err = new Error(`Unsupported payment method '${payment_method}'. Choose Razorpay Online or Cash on Delivery.`);
+    err.statusCode = 400;
+    throw err;
+  }
+
+  // Resolve saved DB address if authenticated customer passed an address_id
+  let effectiveAddress = { ...(shipping_address || {}) };
+  if (address_id && firebaseUser?.uid) {
+    const saved = await addressService.getCustomerAddressById(address_id, firebaseUser.uid);
+    if (!saved) {
+      const err = new Error('Selected saved address was not found in your account.');
+      err.statusCode = 404;
+      throw err;
+    }
+    effectiveAddress = {
+      name: effectiveAddress.name || saved.full_name,
+      phone: effectiveAddress.phone || saved.phone,
+      email: effectiveAddress.email || firebaseUser.email,
+      address: effectiveAddress.address || saved.address_line,
+      address_line1: effectiveAddress.address_line1 || saved.address_line,
+      address_line2: effectiveAddress.address_line2 || saved.address_line2 || '',
+      city: effectiveAddress.city || saved.city,
+      state: effectiveAddress.state || saved.state,
+      pincode: effectiveAddress.pincode || saved.pincode,
+      country: effectiveAddress.country || saved.country || 'India'
+    };
+  }
+
+  const recipientName = String(effectiveAddress.name || effectiveAddress.full_name || '').trim();
+  const cleanPhoneCheck = normalizeIndianPhoneNumber(effectiveAddress.phone || '');
+  const street1 = String(effectiveAddress.address_line1 || effectiveAddress.addressLine1 || effectiveAddress.address || '').trim();
+  const street2 = String(effectiveAddress.address_line2 || effectiveAddress.addressLine2 || '').trim();
+  const city = String(effectiveAddress.city || '').trim();
+  const state = String(effectiveAddress.state || '').trim();
+  const cleanPin = String(effectiveAddress.pincode || effectiveAddress.postalCode || '').trim();
+
+  if (recipientName.length < 2) throw Object.assign(new Error('Recipient name is required.'), { statusCode: 400 });
+  if (!cleanPhoneCheck.valid) throw Object.assign(new Error('Valid 10-digit mobile phone number is required.'), { statusCode: 400 });
+  if (street1.length < 5) throw Object.assign(new Error('Complete street address is required.'), { statusCode: 400 });
+  if (city.length < 2 || state.length < 2) throw Object.assign(new Error('City and state are required.'), { statusCode: 400 });
+  if (!/^\d{6}$/.test(cleanPin)) throw Object.assign(new Error('Valid 6-digit Indian PIN code is required.'), { statusCode: 400 });
+
+  const buyerEmail = String(firebaseUser?.email || payload.customer_email || effectiveAddress.email || '').trim().toLowerCase();
+  if (!firebaseUser?.uid && (!buyerEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(buyerEmail))) {
+    throw Object.assign(new Error('Valid customer email is required for guest checkout confirmation.'), { statusCode: 400 });
+  }
+
+  const buyerName = String(payload.customer_name || firebaseUser?.name || firebaseUser?.displayName || recipientName).trim();
+  const buyerPhoneCheck = normalizeIndianPhoneNumber(payload.customer_phone || firebaseUser?.phoneNumber || cleanPhoneCheck.phone);
+  const buyerPhone = buyerPhoneCheck.valid ? buyerPhoneCheck.phone : cleanPhoneCheck.phone;
+
+  const snapshot = await resolveStore2ItemsSnapshot({
+    items,
+    customForgeItems: custom_forge_items,
+    cartId: cart_id,
+    firebaseUser,
+    guestSessionId
+  });
+
+  if (isCod && !snapshot.cod_eligible) {
+    throw Object.assign(new Error('Cash on Delivery is not available for this order configuration or value.'), { statusCode: 400 });
+  }
+
+  // Server-authoritative Shiprocket quote BEFORE opening DB transaction
+  const quote = await resolveStore2DeliveryQuote({
+    deliveryPincode: cleanPin,
+    region: state,
+    subtotalPaise: snapshot.subtotal_paise,
+    weightGrams: snapshot.total_weight_grams,
+    dimensionsCm: snapshot.package_dimensions_cm,
+    allowCod: isCod
+  });
+
+  if (!quote.available) {
+    throw Object.assign(new Error(quote.message || 'Live Shiprocket shipping serviceability is currently unavailable.'), { statusCode: 503 });
+  }
+  if (!quote.serviceable) {
+    throw Object.assign(new Error(`Delivery is not serviceable for PIN code ${cleanPin}.`), { statusCode: 400 });
+  }
+  if (isCod && !quote.cod_available) {
+    throw Object.assign(new Error('Cash on Delivery is unavailable for this PIN code or order amount. Please pay online with Razorpay.'), { statusCode: 400 });
+  }
+  if (isCod && !quote.cod_available) {
+    throw Object.assign(new Error(`Cash on Delivery is not available for PIN code ${cleanPin}. Please pay online with Razorpay.`), { statusCode: 400 });
+  }
+
+  const connection = await pool.getConnection();
+  let created;
+  try {
+    await connection.beginTransaction();
+
+    const customer = await resolveCheckoutCustomer(
+      { firebaseUser, guestSessionId, buyerName, buyerEmail, buyerPhone },
+      connection
+    );
+
+    let discountPaise = 0;
+    let appliedCode = null;
+    if (coupon_code && String(coupon_code).trim()) {
+      const cleanCode = String(coupon_code).trim().toUpperCase();
+      const couponCheck = await couponService.validateCoupon(cleanCode, snapshot.subtotal_paise, STORE_2_ID, customer.customer_id);
+      if (!couponCheck.valid) {
+        throw Object.assign(new Error(couponCheck.message || 'Invalid coupon code.'), { statusCode: 400 });
+      }
+      discountPaise = Math.min(
+        snapshot.subtotal_paise,
+        couponCheck.discount_paise !== undefined ? couponCheck.discount_paise : ((couponCheck.discount_amount || 0) * 100)
+      );
+      appliedCode = cleanCode;
+    }
+
+    created = await persistStore2Order({
+      connection,
+      snapshot,
+      customer,
+      buyerName,
+      buyerEmail,
+      buyerPhone,
+      shippingAddress: {
+        name: recipientName,
+        phone: cleanPhoneCheck.phone,
+        email: buyerEmail,
+        address_line1: street1,
+        address_line2: street2,
+        city,
+        state,
+        pincode: cleanPin,
+        country: effectiveAddress.country || 'India'
+      },
+      couponCode: appliedCode,
+      discountPaise,
+      shippingChargePaise: quote.shipping_fee_paise,
+      codFeePaise: isCod ? quote.cod_fee_paise : 0,
+      actualShippingCostPaise: quote.actual_shipping_cost_paise || 0,
+      actualCodCostPaise: isCod ? (quote.actual_cod_cost_paise || 0) : 0,
+      shippingSubsidyPaise: isCod ? (quote.cod_subsidy_paise || 0) : (quote.prepaid_subsidy_paise || 0),
+      paymentMethod: isCod ? 'COD' : 'ONLINE',
+      paymentStatus: 'pending',
+      customerNotes
+    });
+
+    await connection.commit();
+  } catch (err) {
+    await connection.rollback();
+    throw err;
+  } finally {
+    connection.release();
+  }
+
+  // Persist/reuse address cleanly in DB for authenticated customers (zero duplicates)
+  if (firebaseUser?.uid && save_address !== false) {
+    await addressService.upsertAddressFromOrder(firebaseUser.uid, {
+      full_name: recipientName,
+      phone: cleanPhoneCheck.phone,
+      address_line: street1,
+      address_line2: street2,
+      city,
+      state,
+      pincode: cleanPin,
+      country: effectiveAddress.country || 'India'
+    }).catch(() => {});
+  }
+
+  // If confirmed COD: sync Shiprocket + notify WhatsApp + clear active cart immediately
+  let shiprocketSync = null;
+  if (isCod) {
+    shiprocketSync = await syncOrderToShiprocket({
+      orderId: created.id,
+      isCustomForge: created.is_custom_forge
+    }).catch(() => null);
+
+    try {
+      const whatsappNotificationService = require('./whatsappNotificationService');
+      whatsappNotificationService.notifyOrderConfirmation({
+        order: created,
+        orderId: created.id,
+        storeId: STORE_2_ID,
+        isCustomForge: created.is_custom_forge
+      }).catch(() => {});
+    } catch (_) {}
+
+    if (firebaseUser?.uid || guestSessionId) {
+      const field = firebaseUser?.uid ? 'customer_uid = ?' : 'session_id = ?';
+      const val = firebaseUser?.uid || guestSessionId;
+      await pool.execute(
+        `UPDATE carts SET status = 'converted', updated_at = NOW() WHERE ${field} AND store_id = 2 AND status = 'active'`,
+        [val]
+      ).catch(() => {});
+    }
+  }
+
+  const guestOrderToken = !firebaseUser?.uid
+    ? signGuestOrderToken({ orderId: created.id, orderNumber: created.order_number, isCustomForge: created.is_custom_forge })
+    : null;
+
+  return {
+    ...created,
+    guest_order_token: guestOrderToken,
+    rate_source: quote.rate_source,
+    courier_name: quote.courier_name || null,
+    etd: quote.etd || null,
+    shiprocket_synced: Boolean(shiprocketSync?.synced)
+  };
+};
+
+/**
+ * Create Razorpay Payment Order for an existing Store 2 direct order (supports both Firebase Auth & guest_order_token).
+ */
+const initiateStore2DirectPayment = async ({ orderId, firebaseUser = null, guestOrderToken = null }) => {
+  const cleanId = String(orderId || '').trim();
+  const numId = parseInt(cleanId, 10);
+
+  let order = null;
+  let isCustomForge = false;
+
+  if (cleanId.startsWith('CF-')) {
+    const [rows] = await pool.execute('SELECT * FROM custom_forge_orders WHERE order_number = ? AND store_id = 2 LIMIT 1', [cleanId]);
+    if (rows && rows[0]) { order = rows[0]; isCustomForge = true; }
+  } else if (!isNaN(numId) && numId > 0) {
+    const [rows] = await pool.execute('SELECT * FROM orders WHERE id = ? AND store_id = 2 LIMIT 1', [numId]);
+    if (rows && rows[0]) { order = rows[0]; isCustomForge = false; }
+    else {
+      const [cfRows] = await pool.execute('SELECT * FROM custom_forge_orders WHERE id = ? AND store_id = 2 LIMIT 1', [numId]);
+      if (cfRows && cfRows[0]) { order = cfRows[0]; isCustomForge = true; }
+    }
+  }
+
+  if (!order) throw Object.assign(new Error('Order not found.'), { statusCode: 404 });
+
+  // Authorization: Firebase owner OR valid HMAC guestOrderToken
+  if (firebaseUser?.uid) {
+    const [uRows] = await pool.execute('SELECT id FROM users WHERE firebase_uid = ? LIMIT 1', [firebaseUser.uid]);
+    const userId = uRows?.[0]?.id;
+    if (!userId || Number(order.customer_id) !== Number(userId)) {
+      throw Object.assign(new Error('Access denied for this order.'), { statusCode: 403 });
+    }
+  } else {
+    const verifiedToken = verifyGuestOrderToken(guestOrderToken);
+    if (!verifiedToken || Number(verifiedToken.oid) !== Number(order.id) || Boolean(verifiedToken.cf) !== isCustomForge) {
+      throw Object.assign(new Error('Valid authentication or checkout token is required.'), { statusCode: 401 });
+    }
+  }
+
+  if (order.payment_status === 'paid') {
+    throw Object.assign(new Error('This order has already been paid.'), { statusCode: 400 });
+  }
+  if (String(order.payment_method || '').toUpperCase() === 'COD') {
+    throw Object.assign(new Error('Cash on Delivery orders do not require online payment.'), { statusCode: 400 });
+  }
+
+  const totalPaise = parseInt(order.total_price, 10) || 0;
+  const gatewayOrder = await razorpayService.createRazorpayOrder({
+    storeId: STORE_2_ID,
+    amountPaise: totalPaise,
+    receipt: order.order_number,
+    notes: {
+      store_id: '2',
+      order_id: String(order.id),
+      order_number: String(order.order_number),
+      order_kind: isCustomForge ? 'custom_forge' : 'retail'
+    }
+  });
+
+  const table = isCustomForge ? 'custom_forge_orders' : 'orders';
+  await pool.execute(`UPDATE ${table} SET gateway_order_id = ? WHERE id = ?`, [gatewayOrder.gateway_order_id, order.id]);
+
+  return {
+    order_id: order.id,
+    order_number: order.order_number,
+    is_custom_forge: isCustomForge,
+    gateway_order_id: gatewayOrder.gateway_order_id,
+    amount: gatewayOrder.amount,
+    currency: 'INR',
+    key_id: razorpayService.getKeyId(STORE_2_ID),
+    checkout_config_id: razorpayService.getCheckoutConfigId(STORE_2_ID) || null
+  };
+};
+
+/**
+ * Verify Razorpay Payment for a Store 2 Direct Checkout Order (Auth or Guest) + sync Shiprocket.
+ */
+const verifyStore2DirectPayment = async ({
+  orderId,
+  razorpay_order_id,
+  razorpay_payment_id,
+  razorpay_signature,
+  firebaseUser = null,
+  guestOrderToken = null
+}) => {
+  const numId = parseInt(orderId, 10);
+  const cleanId = String(orderId || '').trim();
+  let order = null;
+  let isCustomForge = false;
+
+  if (cleanId.startsWith('CF-')) {
+    const [rows] = await pool.execute('SELECT * FROM custom_forge_orders WHERE order_number = ? AND store_id = 2 LIMIT 1', [cleanId]);
+    if (rows && rows[0]) { order = rows[0]; isCustomForge = true; }
+  } else if (!isNaN(numId) && numId > 0) {
+    const [rows] = await pool.execute('SELECT * FROM orders WHERE id = ? AND store_id = 2 LIMIT 1', [numId]);
+    if (rows && rows[0]) { order = rows[0]; isCustomForge = false; }
+    else {
+      const [cfRows] = await pool.execute('SELECT * FROM custom_forge_orders WHERE id = ? AND store_id = 2 LIMIT 1', [numId]);
+      if (cfRows && cfRows[0]) { order = cfRows[0]; isCustomForge = true; }
+    }
+  }
+
+  if (!order) throw Object.assign(new Error('Order not found.'), { statusCode: 404 });
+
+  if (!firebaseUser?.uid) {
+    const verifiedToken = verifyGuestOrderToken(guestOrderToken);
+    if (!verifiedToken || Number(verifiedToken.oid) !== Number(order.id) || Boolean(verifiedToken.cf) !== isCustomForge) {
+      throw Object.assign(new Error('Valid checkout token or login is required.'), { statusCode: 401 });
+    }
+  }
+
+  if (order.payment_status === 'paid') {
+    return { success: true, already_paid: true, order_id: order.id, order_number: order.order_number, payment_status: 'paid' };
+  }
+
+  const isValid = razorpayService.verifyPaymentSignature({
+    razorpay_order_id,
+    razorpay_payment_id,
+    razorpay_signature,
+    storeId: STORE_2_ID
+  });
+  if (!isValid) {
+    throw Object.assign(new Error('Payment signature verification failed.'), { statusCode: 400 });
+  }
+
+  if (isCustomForge) {
+    await customForgeService.recordCustomForgePaymentSuccess({
+      orderId: order.id,
+      gatewayOrderId: razorpay_order_id,
+      gatewayPaymentId: razorpay_payment_id,
+      gatewaySignature: razorpay_signature,
+      amountPaise: parseInt(order.total_price, 10) || 0,
+      method: 'razorpay',
+      actor: firebaseUser?.uid ? 'Customer Checkout' : 'Guest Checkout'
+    });
+  } else {
+    const connection = await pool.getConnection();
+    try {
+      await connection.beginTransaction();
+      await connection.execute(
+        `UPDATE orders
+         SET payment_status = 'paid',
+             payment_method = 'RAZORPAY',
+             fulfillment_status = CASE WHEN fulfillment_status IN ('pending', 'pending_payment') THEN 'processing' ELSE fulfillment_status END,
+             updated_at = NOW()
+         WHERE id = ?`,
+        [order.id]
+      );
+      await connection.execute(
+        `INSERT INTO payments (
+          order_id, provider, gateway_order_id, gateway_payment_id, gateway_signature,
+          amount, currency, status, method, created_at
+        ) VALUES (?, 'razorpay', ?, ?, ?, ?, 'INR', 'captured', 'razorpay', NOW())
+        ON DUPLICATE KEY UPDATE status = 'captured', updated_at = NOW()`,
+        [order.id, razorpay_order_id, razorpay_payment_id, razorpay_signature, parseInt(order.total_price, 10) || 0]
+      ).catch(() => {});
+      await connection.execute(
+        `UPDATE coupon_usage SET status = 'consumed' WHERE order_id = ? AND status = 'reserved'`,
+        [order.id]
+      ).catch(() => {});
+      await connection.commit();
+    } catch (e) {
+      await connection.rollback();
+      throw e;
+    } finally {
+      connection.release();
+    }
+  }
+
+  await syncOrderToShiprocket({ orderId: order.id, isCustomForge }).catch(() => {});
+
+  try {
+    const whatsappNotificationService = require('./whatsappNotificationService');
+    whatsappNotificationService.notifyOrderConfirmation({
+      order,
+      orderId: order.id,
+      storeId: STORE_2_ID,
+      isCustomForge,
+      paymentUpdated: true
+    }).catch(() => {});
+  } catch (_) {}
+
+  return {
+    success: true,
+    order_id: order.id,
+    order_number: order.order_number,
+    is_custom_forge: isCustomForge,
+    payment_status: 'paid'
+  };
+};
+
+/**
+ * Authoritative Magic Checkout Finalization (Frontend Prepaid Verify OR Webhook `order.paid`/`order.placed`).
+ * Fetches `GET /v1/orders/{razorpayOrderId}` from Razorpay to obtain selected customer_details,
+ * coupon promotions, shipping_fee, and cod_fee without trusting browser state.
+ */
+const finalizeMagicCheckoutOrder = async ({
+  razorpayOrderId,
+  razorpayPaymentId = null,
+  razorpaySignature = null,
+  paymentMode = 'ONLINE',
+  source = 'webhook',
+  eventId = null
+} = {}) => {
+  const cleanRzpOrderId = String(razorpayOrderId || '').trim();
+  if (!cleanRzpOrderId) {
+    throw Object.assign(new Error('razorpay_order_id is required.'), { statusCode: 400 });
+  }
+
+  if (paymentMode === 'ONLINE' && razorpayPaymentId && razorpaySignature) {
+    const okSig = razorpayService.verifyPaymentSignature({
+      razorpay_order_id: cleanRzpOrderId,
+      razorpay_payment_id: razorpayPaymentId,
+      razorpay_signature: razorpaySignature,
+      storeId: STORE_2_ID
+    });
+    if (!okSig) {
+      throw Object.assign(new Error('Invalid Razorpay Magic Checkout payment signature.'), { statusCode: 400 });
+    }
+  }
+
+  // Pull authoritative order breakdown from Razorpay
+  const rzpOrder = await razorpayService.fetchRazorpayOrder(cleanRzpOrderId, STORE_2_ID);
+
+  // Determine pincode ahead of opening DB transaction so we never hold row locks across Shiprocket HTTP calls
+  const preRzpAddr = rzpOrder.customer_details?.shipping_address || rzpOrder.customer_details?.billing_address || {};
+  const preZip = String(preRzpAddr.zipcode || '').trim();
+  const [preSessRows] = await pool.execute(
+    'SELECT * FROM magic_checkout_sessions WHERE razorpay_order_id = ? AND store_id = 2 LIMIT 1',
+    [cleanRzpOrderId]
+  );
+  const preSession = preSessRows?.[0] || null;
+
+  let actualCostSnapshot = {
+    actual_shipping_cost_paise: parseInt(preSession?.actual_shipping_cost_paise || 0, 10) || 0,
+    actual_cod_cost_paise: parseInt(preSession?.actual_cod_cost_paise || 0, 10) || 0
+  };
+  if (actualCostSnapshot.actual_shipping_cost_paise === 0 && /^\d{6}$/.test(preZip) && preSession) {
+    try {
+      const liveSrQuote = await resolveStore2DeliveryQuote({
+        deliveryPincode: preZip,
+        region: preRzpAddr.state || '',
+        subtotalPaise: parseInt(preSession.items_subtotal_paise, 10) || 0,
+        weightGrams: parseInt(preSession.total_weight_grams, 10) || 500,
+        dimensionsCm: safeJsonParse(preSession.package_dimensions_cm, null),
+        allowCod: Boolean(preSession.cod_eligible)
+      });
+      if (liveSrQuote.available && liveSrQuote.serviceable) {
+        actualCostSnapshot = {
+          actual_shipping_cost_paise: liveSrQuote.actual_shipping_cost_paise || 0,
+          actual_cod_cost_paise: liveSrQuote.actual_cod_cost_paise || 0
+        };
+      }
+    } catch (_) {}
+  }
+
+  const tariff = getStore2CustomerTariff();
+  const connection = await pool.getConnection();
+  let finalized = null;
+  let sessionRow = null;
+
+  try {
+    await connection.beginTransaction();
+
+    const [sessRows] = await connection.execute(
+      'SELECT * FROM magic_checkout_sessions WHERE razorpay_order_id = ? AND store_id = 2 LIMIT 1 FOR UPDATE',
+      [cleanRzpOrderId]
+    );
+    if (!sessRows || sessRows.length === 0) {
+      await connection.rollback();
+      connection.release();
+      return { found: false };
+    }
+    sessionRow = sessRows[0];
+
+    if (sessionRow.status === 'completed' && sessionRow.finalized_order_id) {
+      await connection.commit();
+      connection.release();
+      return {
+        found: true,
+        already_finalized: true,
+        order_id: sessionRow.finalized_order_id,
+        order_number: sessionRow.finalized_order_number,
+        is_custom_forge: Boolean(sessionRow.finalized_is_custom_forge),
+        payment_status: sessionRow.payment_mode === 'COD' ? 'pending' : 'paid'
+      };
+    }
+
+    const rzpDetails = rzpOrder.customer_details || {};
+    const rzpShipping = rzpDetails.shipping_address || rzpDetails.billing_address || {};
+    const rzpPromotions = Array.isArray(rzpOrder.promotions) ? rzpOrder.promotions : [];
+    const promo = rzpPromotions[0] || null;
+
+    const rawRzpShipping = Math.max(0, parseInt(rzpOrder.shipping_fee ?? sessionRow.shipping_fee_paise ?? 0, 10) || 0);
+    const isCod = paymentMode === 'COD' || Boolean(rzpOrder.cod_fee > 0 && !razorpayPaymentId && source === 'order.placed');
+    const rawRzpCod = isCod ? Math.max(0, parseInt(rzpOrder.cod_fee ?? sessionRow.cod_fee_paise ?? 0, 10) || 0) : 0;
+
+    // Detect if Razorpay static shipping/COD rules stacked onto API charges and strictly cap customer fees
+    if (rawRzpShipping > tariff.shippingFeePaise || rawRzpCod > tariff.codFeePaise) {
+      console.error(`[Magic Checkout Fee Stacking Alert] Razorpay returned shipping_fee=${rawRzpShipping}, cod_fee=${rawRzpCod} exceeding approved caps (${tariff.shippingFeePaise}, ${tariff.codFeePaise}) for order ${cleanRzpOrderId}. Disable static dashboard fees!`);
+    }
+    const rzpShippingFee = Math.min(rawRzpShipping, tariff.shippingFeePaise);
+    const rzpCodFee = isCod ? Math.min(rawRzpCod, tariff.codFeePaise) : 0;
+
+    let appliedCode = promo?.code ? String(promo.code).toUpperCase() : sessionRow.applied_coupon_code;
+    let discountPaise = promo?.value !== undefined
+      ? Math.max(0, parseInt(promo.value, 10) || 0)
+      : Math.max(0, parseInt(sessionRow.discount_paise, 10) || 0);
+    discountPaise = Math.min(discountPaise, parseInt(sessionRow.items_subtotal_paise, 10) || 0);
+
+    // Ensure Prepaid order genuinely received sufficient capture amount
+    const expectedTotalPaise = Math.max(0, (parseInt(sessionRow.items_subtotal_paise, 10) || 0) - discountPaise) + rzpShippingFee + rzpCodFee;
+    if (!isCod) {
+      const paidAmount = parseInt(rzpOrder.amount_paid || 0, 10);
+      if (rzpOrder.status !== 'paid' && paidAmount < expectedTotalPaise) {
+        throw Object.assign(new Error('Razorpay order is not yet paid in full.'), { statusCode: 400 });
+      }
+    } else if (!sessionRow.cod_eligible) {
+      throw Object.assign(new Error('COD is not permitted for this session.'), { statusCode: 400 });
+    }
+
+    const finalActualShippingPaise = Math.max(0, parseInt(sessionRow.actual_shipping_cost_paise || actualCostSnapshot.actual_shipping_cost_paise || 0, 10) || 0);
+    const finalActualCodPaise = isCod ? Math.max(0, parseInt(sessionRow.actual_cod_cost_paise || actualCostSnapshot.actual_cod_cost_paise || 0, 10) || 0) : 0;
+    const finalSubsidyPaise = computeShippingSubsidy({
+      actualShippingCostPaise: finalActualShippingPaise,
+      actualCodCostPaise: finalActualCodPaise,
+      customerShippingChargePaise: rzpShippingFee,
+      customerCodFeePaise: rzpCodFee,
+      isCod
+    });
+
+    const buyerEmail = String(rzpDetails.email || '').trim().toLowerCase();
+    const buyerName = String(rzpDetails.name || rzpShipping.name || 'Customer').trim();
+    const phoneRes = normalizeIndianPhoneNumber(rzpDetails.contact || rzpShipping.contact || '');
+    const buyerPhone = phoneRes.valid ? phoneRes.phone : String(rzpDetails.contact || rzpShipping.contact || '').trim();
+
+    const firebaseUserMock = sessionRow.firebase_uid
+      ? { uid: sessionRow.firebase_uid, email: buyerEmail, name: buyerName, phone: buyerPhone }
+      : null;
+
+    const customer = await resolveCheckoutCustomer(
+      {
+        firebaseUser: firebaseUserMock,
+        guestSessionId: sessionRow.guest_session_id,
+        buyerName,
+        buyerEmail,
+        buyerPhone
+      },
+      connection
+    );
+
+    const itemsSnapshot = safeJsonParse(sessionRow.items_snapshot, []);
+    const snapshot = {
+      order_kind: sessionRow.order_kind,
+      items: itemsSnapshot,
+      subtotal_paise: parseInt(sessionRow.items_subtotal_paise, 10) || 0
+    };
+
+    const shipAddr = {
+      name: String(rzpShipping.name || buyerName).trim(),
+      phone: buyerPhone,
+      email: buyerEmail,
+      address_line1: String(rzpShipping.line1 || '').trim(),
+      address_line2: String(rzpShipping.line2 || '').trim(),
+      city: String(rzpShipping.city || '').trim(),
+      state: String(rzpShipping.state || '').trim(),
+      pincode: String(rzpShipping.zipcode || '').trim(),
+      country: String(rzpShipping.country || 'India').trim()
+    };
+
+    finalized = await persistStore2Order({
+      connection,
+      snapshot,
+      customer,
+      buyerName,
+      buyerEmail,
+      buyerPhone,
+      shippingAddress: shipAddr,
+      couponCode: appliedCode,
+      discountPaise,
+      shippingChargePaise: rzpShippingFee,
+      codFeePaise: rzpCodFee,
+      actualShippingCostPaise: finalActualShippingPaise,
+      actualCodCostPaise: finalActualCodPaise,
+      shippingSubsidyPaise: finalSubsidyPaise,
+      paymentMethod: isCod ? 'COD' : 'ONLINE',
+      paymentStatus: isCod ? 'pending' : 'paid',
+      gatewayOrderId: cleanRzpOrderId,
+      gatewayPaymentId: razorpayPaymentId,
+      gatewaySignature: razorpaySignature,
+      checkoutSessionToken: sessionRow.session_token,
+      rawEventReference: eventId
+    });
+
+    const sessCols = await tableHasColumns('magic_checkout_sessions', ['actual_shipping_cost_paise', 'actual_cod_cost_paise', 'shipping_subsidy_paise'], connection);
+    const updateCols = [
+      "status = 'completed'",
+      'payment_mode = ?',
+      'applied_coupon_code = ?',
+      'discount_paise = ?',
+      'shipping_fee_paise = ?',
+      'cod_fee_paise = ?',
+      'shipping_snapshot = ?',
+      'buyer_snapshot = ?',
+      'finalized_order_id = ?',
+      'finalized_order_number = ?',
+      'finalized_is_custom_forge = ?'
+    ];
+    const updateParams = [
+      isCod ? 'COD' : 'ONLINE',
+      appliedCode || null,
+      discountPaise,
+      rzpShippingFee,
+      rzpCodFee,
+      JSON.stringify(shipAddr),
+      JSON.stringify({ name: buyerName, email: buyerEmail, phone: buyerPhone }),
+      finalized.id,
+      finalized.order_number,
+      finalized.is_custom_forge ? 1 : 0
+    ];
+    if (sessCols.actual_shipping_cost_paise) {
+      updateCols.push('actual_shipping_cost_paise = ?', 'actual_cod_cost_paise = ?', 'shipping_subsidy_paise = ?');
+      updateParams.push(finalActualShippingPaise, finalActualCodPaise, finalSubsidyPaise);
+    }
+    updateParams.push(sessionRow.id);
+
+    await connection.execute(
+      `UPDATE magic_checkout_sessions SET ${updateCols.join(', ')} WHERE id = ?`,
+      updateParams
+    );
+
+    await connection.commit();
+  } catch (err) {
+    await connection.rollback();
+    throw err;
+  } finally {
+    connection.release();
+  }
+
+  // Save/reuse normalized address for authenticated customer (zero duplicates)
+  if (sessionRow?.firebase_uid && rzpOrder?.customer_details?.shipping_address) {
+    const s = rzpOrder.customer_details.shipping_address;
+    await addressService.upsertAddressFromOrder(sessionRow.firebase_uid, {
+      full_name: s.name || rzpOrder.customer_details.name,
+      phone: s.contact || rzpOrder.customer_details.contact,
+      address_line: s.line1 || '',
+      address_line2: s.line2 || '',
+      city: s.city || '',
+      state: s.state || '',
+      pincode: s.zipcode || '',
+      country: s.country || 'India'
+    }).catch(() => {});
+  }
+
+  // Clear active Store 2 cart after order confirmation
+  if (sessionRow?.firebase_uid || sessionRow?.guest_session_id) {
+    const field = sessionRow.firebase_uid ? 'customer_uid = ?' : 'session_id = ?';
+    const val = sessionRow.firebase_uid || sessionRow.guest_session_id;
+    await pool.execute(
+      `UPDATE carts SET status = 'converted', updated_at = NOW() WHERE ${field} AND store_id = 2 AND status = 'active'`,
+      [val]
+    ).catch(() => {});
+  }
+
+  await syncOrderToShiprocket({ orderId: finalized.id, isCustomForge: finalized.is_custom_forge }).catch(() => {});
+
+  try {
+    const whatsappNotificationService = require('./whatsappNotificationService');
+    whatsappNotificationService.notifyOrderConfirmation({
+      order: finalized,
+      orderId: finalized.id,
+      storeId: STORE_2_ID,
+      isCustomForge: finalized.is_custom_forge,
+      paymentUpdated: finalized.payment_status === 'paid'
+    }).catch(() => {});
+  } catch (_) {}
+
+  return {
+    found: true,
+    ...finalized
+  };
+};
+
+/**
+ * Inbound Shiprocket Tracking Webhook Handler (authenticated via x-api-key).
+ */
+const handleShiprocketWebhook = async (payload = {}, headerToken = '') => {
+  if (!shiprocketService.verifyWebhookToken(headerToken)) {
+    throw Object.assign(new Error('Invalid Shiprocket webhook token.'), { statusCode: 401 });
+  }
+
+  const srOrderId = parseInt(payload.order_id || payload.sr_order_id || 0, 10);
+  const orderNumber = String(payload.channel_order_id || payload.order_number || '').trim();
+  const awbCode = String(payload.awb || payload.awb_code || '').trim();
+  const courierName = String(payload.courier_name || '').trim();
+  const currentStatus = String(payload.current_status || payload.shipment_status || '').trim().toUpperCase();
+
+  if (!srOrderId && !orderNumber && !awbCode) {
+    return { updated: false, reason: 'No matching order identifier in Shiprocket webhook' };
+  }
+
+  // Determine Store 2 order across orders & custom_forge_orders safely
+  let targetTable = null;
+  let orderRow = null;
+
+  const findIn = async (table) => {
+    const [rows] = await pool.execute(
+      `SELECT id, order_number, store_id, customer_email, customer_name, customer_phone, shipping_address
+       FROM ${table}
+       WHERE store_id = 2 AND (order_number = ? OR awb_code = ? OR shiprocket_order_id = ?)
+       LIMIT 1`,
+      [orderNumber || '__NONE__', awbCode || '__NONE__', srOrderId || 0]
+    ).catch(() => [[]]);
+    return rows?.[0] || null;
+  };
+
+  if (orderNumber.startsWith('CF-')) {
+    orderRow = await findIn('custom_forge_orders');
+    targetTable = 'custom_forge_orders';
+  }
+  if (!orderRow) {
+    orderRow = await findIn('orders');
+    if (orderRow) targetTable = 'orders';
+  }
+  if (!orderRow) {
+    orderRow = await findIn('custom_forge_orders');
+    if (orderRow) targetTable = 'custom_forge_orders';
+  }
+  if (!orderRow) {
+    return { updated: false, reason: 'Store 2 order not found' };
+  }
+
+  const norm = shiprocketService.normalizeShiprocketTrackingStatus(currentStatus);
+  const mappedStatus = targetTable === 'custom_forge_orders' ? norm.cfStatus : norm.fulfillmentStatus;
+  const opsCols = await tableHasColumns(targetTable, ['shiprocket_status']);
+
+  const statusCol = targetTable === 'custom_forge_orders' ? 'production_status' : 'fulfillment_status';
+  await pool.execute(
+    `UPDATE ${targetTable}
+     SET awb_code = COALESCE(NULLIF(?, ''), awb_code),
+         tracking_no = COALESCE(NULLIF(?, ''), tracking_no),
+         courier_name = COALESCE(NULLIF(?, ''), courier_name),
+         courier = COALESCE(NULLIF(?, ''), courier)
+         ${opsCols.shiprocket_status && norm.shippingState ? ', shiprocket_status = ?' : ''}
+         ${mappedStatus ? `, ${statusCol} = ?` : ''}
+     WHERE id = ? AND store_id = 2`,
+    [
+      awbCode,
+      awbCode,
+      courierName,
+      courierName,
+      ...(opsCols.shiprocket_status && norm.shippingState ? [norm.shippingState.toUpperCase()] : []),
+      ...(mappedStatus ? [mappedStatus] : []),
+      orderRow.id
+    ]
+  );
+
+  // Append timeline milestone idempotently
+  const milestoneNote = `Courier update: ${currentStatus || norm.shippingState}${awbCode ? ` (AWB: ${awbCode})` : ''}`;
+  if (targetTable === 'custom_forge_orders') {
+    await pool.execute(
+      'INSERT INTO custom_forge_order_status_history (order_id, new_status, note, changed_by, created_at) VALUES (?, ?, ?, ?, NOW())',
+      [orderRow.id, mappedStatus || 'shipped', milestoneNote, 'Shiprocket Webhook']
+    );
+  } else {
+    await pool.execute(
+      'INSERT INTO order_status_history (order_id, status, changed_by, note, created_at) VALUES (?, ?, ?, ?, NOW())',
+      [orderRow.id, mappedStatus || 'SHIPPED', 'Shiprocket Webhook', milestoneNote]
+    );
+  }
+
+  // Trigger Store 2 WhatsApp milestone update non-blocking
+  try {
+    const whatsappNotificationService = require('./whatsappNotificationService');
+    const isCf = targetTable === 'custom_forge_orders';
+    if (norm.shippingState === 'out_for_delivery') {
+      whatsappNotificationService.notifyOutForDelivery({ order: orderRow, orderId: orderRow.id, storeId: 2, isCustomForge: isCf }).catch(() => {});
+    } else if (norm.shippingState === 'delivered') {
+      whatsappNotificationService.notifyOrderDelivered({ order: orderRow, orderId: orderRow.id, storeId: 2, isCustomForge: isCf }).catch(() => {});
+    } else if (norm.shippingState === 'in_transit' && awbCode) {
+      whatsappNotificationService.notifyShippingUpdate({
+        order: orderRow,
+        orderId: orderRow.id,
+        storeId: 2,
+        isCustomForge: isCf,
+        trackingInfo: { courier: courierName, tracking_no: awbCode }
+      }).catch(() => {});
+    }
+  } catch (_) {}
+
+  return {
+    updated: true,
+    order_number: orderRow.order_number,
+    shipping_state: norm.shippingState,
+    status: mappedStatus || currentStatus
+  };
+};
+
+/**
+ * Retrieve single Store 2 order confirmation details safely using either Firebase UID
+ * ownership OR short-lived HMAC-signed guest_order_token (never exposes PII across customers).
+ */
+const getCheckoutConfirmationOrder = async ({ orderNumber, firebaseUser = null, guestOrderToken = null } = {}) => {
+  const cleanOrderNum = String(orderNumber || '').trim();
+  if (!cleanOrderNum) {
+    throw Object.assign(new Error('Order number is required.'), { statusCode: 400 });
+  }
+
+  const isCf = cleanOrderNum.startsWith('CF-');
+  const table = isCf ? 'custom_forge_orders' : 'orders';
+  const [rows] = await pool.execute(
+    `SELECT * FROM ${table} WHERE order_number = ? AND store_id = 2 LIMIT 1`,
+    [cleanOrderNum]
+  );
+  if (!rows || rows.length === 0) {
+    return null;
+  }
+  const order = rows[0];
+
+  // Access check: verified owner OR valid short-lived guest order token
+  if (firebaseUser?.uid) {
+    const [uRows] = await pool.execute('SELECT id, email FROM users WHERE firebase_uid = ? LIMIT 1', [firebaseUser.uid]);
+    const userId = uRows?.[0]?.id;
+    const userEmail = String(firebaseUser.email || uRows?.[0]?.email || '').trim().toLowerCase();
+    const orderEmail = String(order.customer_email || '').trim().toLowerCase();
+    const ownsById = userId && Number(order.customer_id) === Number(userId);
+    const ownsByEmail = firebaseUser.emailVerified && userEmail && orderEmail && userEmail === orderEmail;
+    if (!ownsById && !ownsByEmail) {
+      throw Object.assign(new Error('Access denied for this order.'), { statusCode: 403 });
+    }
+  } else {
+    const verifiedToken = verifyGuestOrderToken(guestOrderToken);
+    if (!verifiedToken || String(verifiedToken.onum) !== String(order.order_number) || Number(verifiedToken.oid) !== Number(order.id)) {
+      throw Object.assign(new Error('Valid sign-in or order confirmation token is required.'), { statusCode: 401 });
+    }
+  }
+
+  let items = [];
+  if (isCf) {
+    const [cfItems] = await pool.execute(
+      `SELECT i.*, c.custom_mode_enabled, c.customer_name AS c_name, c.customer_designation AS c_desig,
+              c.second_customer_name AS c_sec_name, c.second_customer_designation AS c_sec_desig,
+              c.nameplate_material AS c_mat
+       FROM custom_forge_order_items i
+       LEFT JOIN custom_forge_order_customizations c ON c.order_item_id = i.id
+       WHERE i.order_id = ?`,
+      [order.id]
+    );
+    items = (cfItems || []).map((it) => ({
+      id: it.id,
+      name: it.product_name_snapshot || 'Lady Justice',
+      edition: it.size_label_snapshot,
+      quantity: it.quantity || 1,
+      price: Math.round((parseInt(it.unit_price, 10) || 0) / 100),
+      total_price: Math.round((parseInt(it.total_price, 10) || 0) / 100),
+      nameplate_material: it.c_mat || '',
+      customization: it.custom_mode_enabled
+        ? {
+            custom_mode_enabled: true,
+            name: it.c_name,
+            designation: it.c_desig,
+            second_name: it.c_sec_name,
+            second_designation: it.c_sec_desig,
+            material: it.c_mat
+          }
+        : null
+    }));
+  } else {
+    const [retItems] = await pool.execute('SELECT * FROM order_items WHERE order_id = ?', [order.id]);
+    items = (retItems || []).map((it) => ({
+      id: it.id,
+      name: it.product_name,
+      quantity: it.quantity || 1,
+      price: Math.round((parseInt(it.unit_price, 10) || 0) / 100),
+      total_price: Math.round((parseInt(it.total_price, 10) || 0) / 100)
+    }));
+  }
+
+  return {
+    id: order.id,
+    order_number: order.order_number,
+    is_custom_forge: isCf,
+    payment_method: order.payment_method,
+    payment_status: order.payment_status,
+    fulfillment_status: isCf ? order.production_status : order.fulfillment_status,
+    subtotal_rupees: Math.round((parseInt(order.subtotal, 10) || 0) / 100),
+    discount_rupees: Math.round((parseInt(order.discount_total, 10) || 0) / 100),
+    shipping_charge_rupees: Math.round((parseInt(order.shipping_charge, 10) || 0) / 100),
+    cod_fee_rupees: Math.round((parseInt(order.cod_fee, 10) || 0) / 100),
+    total_price_rupees: Math.round((parseInt(order.total_price, 10) || 0) / 100),
+    coupon_code: order.coupon_code || '',
+    customer_name: order.customer_name,
+    customer_email: order.customer_email,
+    customer_phone: order.customer_phone,
+    shipping_address: safeJsonParse(order.shipping_address, {}),
+    courier_name: order.courier_name || order.courier || null,
+    awb_code: order.awb_code || order.tracking_no || null,
+    shiprocket_status: order.shiprocket_status || null,
+    pickup_status: order.pickup_status || null,
+    pickup_scheduled_date: order.pickup_scheduled_date || order.ship_date || null,
+    refund_status: order.refund_status || null,
+    refund_id: order.refund_id || null,
+    refund_amount_rupees: order.refund_amount ? Math.round(Number(order.refund_amount) / 100) : 0,
+    track_url: (order.awb_code || order.tracking_no)
+      ? `https://shiprocket.co/tracking/${encodeURIComponent(String(order.awb_code || order.tracking_no).trim())}`
+      : null,
+    created_at: order.created_at,
+    items
+  };
+};
+
+/**
+ * Guest & Public Store 2 Order Tracking Verification (never exposes admin notes, courier cost, or another customer's PII).
+ * Verifies ownership via either HMAC guest_order_token OR matching buyer email / last 10 phone digits.
+ */
+const trackStore2GuestOrder = async ({ orderNumber, contact = '', guestOrderToken = null } = {}) => {
+  const cleanOrderNum = String(orderNumber || '').trim().toUpperCase();
+  if (!cleanOrderNum) {
+    throw Object.assign(new Error('Order number is required.'), { statusCode: 400 });
+  }
+
+  const isCf = cleanOrderNum.startsWith('CF-');
+  const table = isCf ? 'custom_forge_orders' : 'orders';
+  const [rows] = await pool.execute(
+    `SELECT * FROM ${table} WHERE UPPER(order_number) = ? AND store_id = 2 LIMIT 1`,
+    [cleanOrderNum]
+  );
+  if (!rows || rows.length === 0) {
+    return null;
+  }
+  const order = rows[0];
+
+  const verifiedToken = verifyGuestOrderToken(guestOrderToken);
+  const tokenOk = Boolean(verifiedToken && String(verifiedToken.onum).toUpperCase() === cleanOrderNum && Number(verifiedToken.oid) === Number(order.id));
+
+  if (!tokenOk) {
+    const cleanContact = String(contact || '').trim().toLowerCase();
+    const contactDigits = cleanContact.replace(/\D/g, '').slice(-10);
+    const addr = safeJsonParse(order.shipping_address, {});
+    const emails = [order.customer_email, addr?.email].map((v) => String(v || '').trim().toLowerCase()).filter(Boolean);
+    const phones = [order.customer_phone, addr?.phone].map((v) => String(v || '').replace(/\D/g, '').slice(-10)).filter((v) => v.length >= 10);
+
+    const emailMatch = Boolean(cleanContact && cleanContact.includes('@') && emails.includes(cleanContact));
+    const phoneMatch = Boolean(contactDigits.length >= 10 && phones.includes(contactDigits));
+    if (!emailMatch && !phoneMatch) {
+      throw Object.assign(new Error('Order verification failed. Enter the email or 10-digit mobile number used at checkout.'), { statusCode: 403 });
+    }
+  }
+
+  // Timeline
+  let timeline = [];
+  if (isCf) {
+    const [hRows] = await pool.execute(
+      'SELECT new_status AS status, note, created_at FROM custom_forge_order_status_history WHERE order_id = ? ORDER BY created_at ASC',
+      [order.id]
+    );
+    timeline = hRows || [];
+  } else {
+    const [hRows] = await pool.execute(
+      'SELECT status, note, created_at FROM order_status_history WHERE order_id = ? ORDER BY created_at ASC',
+      [order.id]
+    );
+    timeline = hRows || [];
+  }
+
+  const awb = order.awb_code || order.tracking_no || null;
+  const courier = order.courier_name || order.courier || null;
+  let activities = [];
+  let liveTrackUrl = awb ? `https://shiprocket.co/tracking/${encodeURIComponent(String(awb).trim())}` : null;
+  let liveCurrentStatus = order.shiprocket_status || (isCf ? order.production_status : order.fulfillment_status);
+  let pickupDate = order.pickup_scheduled_date || order.ship_date || null;
+  let deliveredDate = null;
+
+  if (awb && shiprocketService.getShiprocketConfig().configured) {
+    try {
+      const srRes = await shiprocketService.trackByAwb(awb);
+      const td = srRes?.data?.tracking_data || srRes?.data || {};
+      const track = Array.isArray(td.shipment_track) ? td.shipment_track[0] : (td.shipment_track || {});
+      if (Array.isArray(td.shipment_track_activities)) activities = td.shipment_track_activities;
+      if (td.track_url) liveTrackUrl = td.track_url;
+      if (track?.current_status) liveCurrentStatus = track.current_status;
+      if (track?.pickup_date) pickupDate = track.pickup_date;
+      if (track?.delivered_date) deliveredDate = track.delivered_date;
+    } catch (_) {}
+  }
+
+  const isCod = String(order.payment_method || '').toUpperCase() === 'COD';
+  const addr = safeJsonParse(order.shipping_address, {});
+
+  return {
+    id: order.id,
+    order_number: order.order_number,
+    is_custom_forge: isCf,
+    payment_method: order.payment_method,
+    payment_status: order.payment_status,
+    fulfillment_status: isCf ? order.production_status : order.fulfillment_status,
+    shiprocket_status: order.shiprocket_status || null,
+    current_status: liveCurrentStatus,
+    subtotal_rupees: Math.round((parseInt(order.subtotal, 10) || 0) / 100),
+    discount_rupees: Math.round((parseInt(order.discount_total, 10) || 0) / 100),
+    shipping_charge_rupees: Math.round((parseInt(order.shipping_charge, 10) || 0) / 100),
+    cod_fee_rupees: isCod ? Math.round((parseInt(order.cod_fee, 10) || 0) / 100) : 0,
+    total_price_rupees: Math.round((parseInt(order.total_price, 10) || 0) / 100),
+    coupon_code: order.coupon_code || null,
+    refund_status: order.refund_status || null,
+    refund_id: order.refund_id || null,
+    refund_amount_rupees: order.refund_amount ? Math.round(Number(order.refund_amount) / 100) : 0,
+    courier,
+    tracking_no: awb,
+    track_url: liveTrackUrl,
+    pickup_date: pickupDate,
+    delivered_date: deliveredDate,
+    shipping_city: addr?.city || null,
+    shipping_state: addr?.state || null,
+    shipping_pincode: addr?.pincode || addr?.postal_code || null,
+    created_at: order.created_at,
+    timeline,
+    activities
+  };
+};
+
+module.exports = {
+  clearSchemaCache,
+  getStore2CodPolicy,
+  getStore2CustomerTariff,
+  computeShippingSubsidy,
+  signGuestOrderToken,
+  verifyGuestOrderToken,
+  resolveCheckoutCustomer,
+  resolveStore2ItemsSnapshot,
+  resolveQuoteMetadataFromPayload,
+  resolveStore2DeliveryQuote,
+  createMagicCheckoutSession,
+  getMagicPromotions,
+  applyMagicPromotion,
+  getMagicShippingInfo,
+  createStore2DirectOrder,
+  initiateStore2DirectPayment,
+  verifyStore2DirectPayment,
+  finalizeMagicCheckoutOrder,
+  syncOrderToShiprocket,
+  assignShiprocketAwbForOrder,
+  scheduleShiprocketPickupForOrder,
+  generateShiprocketLabelForOrder,
+  generateShiprocketManifestForOrder,
+  cancelShiprocketForOrder,
+  reconcileShiprocketTrackingForOrder,
+  handleShiprocketWebhook,
+  getCheckoutConfirmationOrder,
+  trackStore2GuestOrder
+};

@@ -44,7 +44,16 @@ const {
   getOrdersHandler,
   getOrderByIdHandler,
   updateOrderStatusHandler,
-  updateOrderShippingHandler
+  updateOrderShippingHandler,
+  adminShiprocketDispatchHandler,
+  adminShiprocketAssignAwbHandler,
+  adminShiprocketSchedulePickupHandler,
+  adminShiprocketLabelHandler,
+  adminShiprocketManifestHandler,
+  adminShiprocketTrackHandler,
+  adminShiprocketCancelHandler,
+  adminShiprocketPickupLocationsHandler,
+  adminOrderRefundHandler
 } = require('../controllers/orderController');
 const {
   getProductionQueueHandler,
@@ -257,6 +266,15 @@ router.put('/orders/:id/status', updateOrderStatusHandler);
 router.patch('/orders/:id/status', updateOrderStatusHandler);
 router.put('/orders/:id/shipping', updateOrderShippingHandler);
 router.post('/orders/:id/ship', updateOrderShippingHandler);
+router.post('/orders/:id/shiprocket-dispatch', adminShiprocketDispatchHandler);
+router.post('/orders/:id/shiprocket-awb', adminShiprocketAssignAwbHandler);
+router.post('/orders/:id/shiprocket-pickup', adminShiprocketSchedulePickupHandler);
+router.post('/orders/:id/shiprocket-label', adminShiprocketLabelHandler);
+router.post('/orders/:id/shiprocket-manifest', adminShiprocketManifestHandler);
+router.post('/orders/:id/shiprocket-track', adminShiprocketTrackHandler);
+router.post('/orders/:id/shiprocket-cancel', adminShiprocketCancelHandler);
+router.post('/orders/:id/refund', adminOrderRefundHandler);
+router.get('/shiprocket/pickup-locations', adminShiprocketPickupLocationsHandler);
 
 // Custom Forge Orders Management & Notifications (Store 2: THE MARSHANS)
 router.get('/custom-forge/product', getLadyJusticeProductHandler);
@@ -267,6 +285,14 @@ router.post('/custom-forge/orders/acknowledge', acknowledgeAdminCustomForgeOrder
 router.get('/custom-forge/orders/:id', getAdminCustomForgeOrderByIdHandler);
 router.patch('/custom-forge/orders/:id/status', updateAdminCustomForgeOrderStatusHandler);
 router.put('/custom-forge/orders/:id/status', updateAdminCustomForgeOrderStatusHandler);
+router.post('/custom-forge/orders/:id/shiprocket-dispatch', (req, res, next) => { req.body = { ...(req.body || {}), is_custom_forge: true }; return adminShiprocketDispatchHandler(req, res, next); });
+router.post('/custom-forge/orders/:id/shiprocket-awb', (req, res, next) => { req.body = { ...(req.body || {}), is_custom_forge: true }; return adminShiprocketAssignAwbHandler(req, res, next); });
+router.post('/custom-forge/orders/:id/shiprocket-pickup', (req, res, next) => { req.body = { ...(req.body || {}), is_custom_forge: true }; return adminShiprocketSchedulePickupHandler(req, res, next); });
+router.post('/custom-forge/orders/:id/shiprocket-label', (req, res, next) => { req.body = { ...(req.body || {}), is_custom_forge: true }; return adminShiprocketLabelHandler(req, res, next); });
+router.post('/custom-forge/orders/:id/shiprocket-manifest', (req, res, next) => { req.body = { ...(req.body || {}), is_custom_forge: true }; return adminShiprocketManifestHandler(req, res, next); });
+router.post('/custom-forge/orders/:id/shiprocket-track', (req, res, next) => { req.body = { ...(req.body || {}), is_custom_forge: true }; return adminShiprocketTrackHandler(req, res, next); });
+router.post('/custom-forge/orders/:id/shiprocket-cancel', (req, res, next) => { req.body = { ...(req.body || {}), is_custom_forge: true }; return adminShiprocketCancelHandler(req, res, next); });
+router.post('/custom-forge/orders/:id/refund', (req, res, next) => { req.body = { ...(req.body || {}), is_custom_forge: true }; return adminOrderRefundHandler(req, res, next); });
 
 // Generic Admin File Upload (Hostinger Storage)
 router.post('/upload', (req, res, next) => {

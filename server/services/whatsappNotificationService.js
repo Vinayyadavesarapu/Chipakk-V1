@@ -368,7 +368,8 @@ function buildTemplateBodyParameters(eventType, order, isCustomForge = false, ex
     case EVENT_TYPES.ORDER_CONFIRMATION: {
       const orderTotal = formatOrderTotalRupees(order, isCustomForge, sId);
       const paymentMethod = formatPaymentMethod(order.payment_method, sId);
-      const paymentStatus = sId === 1 ? 'Paid (CHIPAKK)' : 'Paid';
+      const isCod = String(order.payment_method || '').trim().toUpperCase() === 'COD' && String(order.payment_status || '').toLowerCase() !== 'paid';
+      const paymentStatus = isCod ? 'Cash on Delivery' : (sId === 1 ? 'Paid (CHIPAKK)' : 'Paid');
       return [
         { type: 'text', text: customerName },
         { type: 'text', text: orderNumber },
@@ -380,8 +381,8 @@ function buildTemplateBodyParameters(eventType, order, isCustomForge = false, ex
     }
 
     case EVENT_TYPES.SHIPPING_UPDATE: {
-      const courier = (extraData.courier || order.courier || (sId === 1 ? 'CHIPAKK Partner Courier' : 'Velocity Express')).trim();
-      const trackingNo = (extraData.tracking_no || order.tracking_no || orderNumber).trim();
+      const courier = (extraData.courier || order.courier_name || order.courier || (sId === 1 ? 'CHIPAKK Partner Courier' : 'Shiprocket Partner Courier')).trim();
+      const trackingNo = (extraData.tracking_no || order.awb_code || order.tracking_no || orderNumber).trim();
       const trackingUrl = extraData.tracking_url || orderUrl;
       return [
         { type: 'text', text: customerName },

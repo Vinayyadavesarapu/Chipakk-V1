@@ -209,7 +209,7 @@ const isWebhookConfigured = (storeId) => {
  * @param {number|string} [params.storeId] - Store ID (1: CHIPAKK, 2: MARSHANS)
  * @returns {Promise<Object>} Razorpay Order Object
  */
-const createRazorpayOrder = async ({ amountPaise, receipt, notes = {}, storeId }) => {
+const createRazorpayOrder = async ({ amountPaise, receipt, notes = {}, storeId, lineItems = null, lineItemsTotal = null }) => {
   const sId = resolveStoreScope(storeId);
   if (!isConfigured(sId)) {
     throw buildMissingGatewayConfigError(sId);
@@ -231,6 +231,12 @@ const createRazorpayOrder = async ({ amountPaise, receipt, notes = {}, storeId }
       ...notes
     }
   };
+
+  // Optional Razorpay Magic Checkout line items (never sent unless explicitly supplied)
+  if (Array.isArray(lineItems) && lineItems.length > 0) {
+    payload.line_items_total = parseInt(lineItemsTotal !== null && lineItemsTotal !== undefined ? lineItemsTotal : amountPaise, 10);
+    payload.line_items = lineItems;
+  }
 
   const response = await fetch('https://api.razorpay.com/v1/orders', {
     method: 'POST',
@@ -259,6 +265,44 @@ const createRazorpayOrder = async ({ amountPaise, receipt, notes = {}, storeId }
     status: data.status,
     created_at: data.created_at
   };
+};
+
+/**
+ * Fetch authoritative Razorpay Order object (includes Magic Checkout customer_details,
+ * promotions, shipping_fee, cod_fee, amount_paid, and payment method metadata).
+ */
+const fetchRazorpayOrder = async (gatewayOrderId, storeId = 2) => {
+  const sId = resolveStoreScope(storeId);
+  if (!isConfigured(sId)) {
+    throw buildMissingGatewayConfigError(sId);
+  }
+  const cleanId = String(gatewayOrderId || '').trim();
+  if (!cleanId) {
+    const err = new Error('gatewayOrderId is required');
+    err.status = 400;
+    throw err;
+  }
+
+  const keyId = getKeyId(sId);
+  const keySecret = getKeySecret(sId);
+  const authHeader = 'Basic ' + Buffer.from(`${keyId}:${keySecret}`).toString('base64');
+
+  const response = await fetch(`https://api.razorpay.com/v1/orders/${encodeURIComponent(cleanId)}`, {
+    method: 'GET',
+    headers: {
+      'Authorization': authHeader,
+      'Accept': 'application/json'
+    }
+  });
+  const data = await response.json().catch(() => null);
+  if (!response.ok || !data) {
+    const errMsg = data?.error?.description || data?.error?.message || 'Failed to fetch order from Razorpay.';
+    const err = new Error(errMsg);
+    err.code = data?.error?.code || 'RAZORPAY_FETCH_ORDER_FAILED';
+    err.status = response.status || 502;
+    throw err;
+  }
+  return data;
 };
 
 /**
@@ -347,6 +391,66 @@ const verifyWebhookSignature = ({ rawBody, signature, storeId }) => {
   return false;
 };
 
+/**
+ * Issue a refund through Razorpay Payments API for an online-captured payment.
+ * Strictly store-scoped (Store 1 uses CHIPAKK_* keys, Store 2 uses MARSHANS_* / RAZORPAY_*).
+ */
+const createRefund = async ({ paymentId, amountPaise = null, speed = 'normal', notes = {}, storeId }) => {
+  const sId = resolveStoreScope(storeId);
+  if (!isConfigured(sId)) {
+    throw buildMissingGatewayConfigError(sId);
+  }
+  const cleanPaymentId = String(paymentId || '').trim();
+  if (!cleanPaymentId) {
+    throw Object.assign(new Error('gateway_payment_id is required to process refund.'), { status: 400, statusCode: 400 });
+  }
+
+  const keyId = getKeyId(sId);
+  const keySecret = getKeySecret(sId);
+  const authHeader = 'Basic ' + Buffer.from(`${keyId}:${keySecret}`).toString('base64');
+
+  const payload = {
+    speed: speed === 'optimum' ? 'optimum' : 'normal',
+    notes: {
+      platform: sId === 2 ? 'THE MARSHANS' : 'CHIPAKK',
+      store_id: String(sId),
+      ...notes
+    }
+  };
+  if (amountPaise !== null && amountPaise !== undefined && parseInt(amountPaise, 10) > 0) {
+    payload.amount = parseInt(amountPaise, 10);
+  }
+
+  const response = await fetch(`https://api.razorpay.com/v1/payments/${encodeURIComponent(cleanPaymentId)}/refund`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Authorization': authHeader
+    },
+    body: JSON.stringify(payload)
+  });
+
+  const data = await response.json().catch(() => null);
+  if (!response.ok || !data || !data.id) {
+    const errMsg = data?.error?.description || data?.error?.message || 'Razorpay rejected refund request.';
+    const err = new Error(errMsg);
+    err.code = data?.error?.code || 'RAZORPAY_REFUND_FAILED';
+    err.status = response.status || 502;
+    err.statusCode = response.status || 502;
+    throw err;
+  }
+
+  return {
+    refund_id: data.id,
+    payment_id: data.payment_id || cleanPaymentId,
+    amount: parseInt(data.amount, 10) || parseInt(amountPaise || 0, 10),
+    currency: data.currency || 'INR',
+    status: data.status || 'processed',
+    speed_processed: data.speed_processed || payload.speed,
+    created_at: data.created_at || null
+  };
+};
+
 module.exports = {
   getKeyId,
   getCheckoutConfigId,
@@ -355,6 +459,8 @@ module.exports = {
   buildMissingGatewayConfigError,
   describeReadiness,
   createRazorpayOrder,
+  fetchRazorpayOrder,
+  createRefund,
   verifyPaymentSignature,
   verifyWebhookSignature
 };

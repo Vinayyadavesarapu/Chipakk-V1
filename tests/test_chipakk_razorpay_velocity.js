@@ -231,7 +231,7 @@ test('4c. Centralized env loader loads app.js / index.js before payment service 
   assert.match(envSrc, /path\.resolve\(__dirname,\s*'\.\.\/\.env'\)/);
 });
 
-test('5. Velocity pickup pincode resolution for Store 1 vs Store 2', () => {
+test('5. Velocity pickup pincode resolution strictly enforces Store 1 (Store 2 disabled for Velocity)', () => {
   delete process.env.CHIPAKK_PICKUP_PINCODE;
   process.env.MARSHANS_PICKUP_PINCODE = '500090';
 
@@ -239,9 +239,9 @@ test('5. Velocity pickup pincode resolution for Store 1 vs Store 2', () => {
   assert.equal(velocityService.isPickupConfigured(1), false);
   assert.throws(() => velocityService.getPickupPincode(1), /CHIPAKK_PICKUP_PINCODE/);
 
-  // Store 2 pickup is configured
-  assert.equal(velocityService.isPickupConfigured(2), true);
-  assert.equal(velocityService.getPickupPincode(2), '500090');
+  // Store 2 (THE MARSHANS) is strictly blocked from Velocity even if MARSHANS_PICKUP_PINCODE exists
+  assert.equal(velocityService.isPickupConfigured(2), false);
+  assert.throws(() => velocityService.getPickupPincode(2), /Shiprocket is the sole shipping provider/i);
 
   // Configure Store 1 pickup
   process.env.CHIPAKK_PICKUP_PINCODE = '500001';
