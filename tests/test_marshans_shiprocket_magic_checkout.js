@@ -1939,3 +1939,325 @@ test('25. MARSHANS_COD_CUSTOM_FORGE_ALLOWED=true enables Lady Justice COD within
   // Restore defaults
   delete process.env.MARSHANS_COD_CUSTOM_FORGE_ALLOWED;
 });
+
+test('26. Complete address transfer audit (Rahul synthetic data): Magic Checkout Prepaid/COD, Shiprocket Prepaid/COD ("The Marshans"), edit preservation & malformed rejection', async () => {
+  process.env.MARSHANS_COD_ENABLED = 'true';
+  process.env.MARSHANS_COD_CUSTOM_FORGE_ALLOWED = 'true';
+  process.env.MARSHANS_SHIPROCKET_EMAIL = 'api@themarshans.shop';
+  process.env.MARSHANS_SHIPROCKET_PASSWORD = 'secret-password';
+  process.env.MARSHANS_SHIPROCKET_PICKUP_PINCODE = '500090';
+  process.env.MARSHANS_SHIPROCKET_PICKUP_LOCATION = 'The Marshans';
+  process.env.MARSHANS_RAZORPAY_KEY_ID = 'rzp_test_marshans';
+  process.env.MARSHANS_RAZORPAY_KEY_SECRET = 'secret_marshans_key';
+  shiprocketService.clearCaches();
+
+  const syntheticRahul = {
+    name: 'Rahul',
+    email: 'rahul@gmail.com',
+    badPhone: '12345678',
+    validPhone: '9876543210',
+    addressLine1: 'Flat 101, Example Street',
+    addressLine2: 'Near Example Park',
+    city: 'Hyderabad',
+    state: 'Telangana',
+    pincode: '500001'
+  };
+
+  // A. Block malformed/missing address fields BEFORE touching DB or Shiprocket
+  await assert.rejects(
+    () => magicCheckoutService.createStore2DirectOrder({
+      payload: {
+        customer_email: syntheticRahul.email,
+        customer_name: syntheticRahul.name,
+        customer_phone: syntheticRahul.badPhone,
+        payment_method: 'COD',
+        custom_forge_items: [{ variant_id: 2, quantity: 1 }],
+        shipping_address: {
+          name: syntheticRahul.name,
+          phone: syntheticRahul.badPhone,
+          address_line1: syntheticRahul.addressLine1,
+          address_line2: syntheticRahul.addressLine2,
+          city: syntheticRahul.city,
+          state: syntheticRahul.state,
+          pincode: syntheticRahul.pincode
+        }
+      }
+    }),
+    (err) => err.statusCode === 400 && /10-digit mobile phone/i.test(err.message)
+  );
+
+  for (const [badField, override] of [
+    ['short address', { address_line1: '123' }],
+    ['missing city', { city: '' }],
+    ['missing state', { state: '' }],
+    ['invalid pincode', { pincode: '50001' }]
+  ]) {
+    await assert.rejects(
+      () => magicCheckoutService.createStore2DirectOrder({
+        payload: {
+          customer_email: syntheticRahul.email,
+          customer_name: syntheticRahul.name,
+          payment_method: 'COD',
+          custom_forge_items: [{ variant_id: 2, quantity: 1 }],
+          shipping_address: {
+            name: syntheticRahul.name,
+            phone: syntheticRahul.validPhone,
+            address_line1: syntheticRahul.addressLine1,
+            address_line2: syntheticRahul.addressLine2,
+            city: syntheticRahul.city,
+            state: syntheticRahul.state,
+            pincode: syntheticRahul.pincode,
+            ...override
+          }
+        }
+      }),
+      (err) => err.statusCode === 400,
+      `Malformed field (${badField}) must reject safely with HTTP 400`
+    );
+  }
+
+  // B. Capture Magic Checkout Razorpay Prepaid + COD finalization & Shiprocket adhoc payloads
+  const shiprocketAdhocPayloads = [];
+  let persistedShippingJson = null;
+  let magicMode = 'PREPAID';
+
+  global.fetch = async (url, opts = {}) => {
+    const u = String(url);
+    if (u.includes('/v1/external/auth/login')) return { ok: true, status: 200, json: async () => ({ token: 'tok-sr-audit' }) };
+    if (u.includes('/v1/external/courier/serviceability')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          data: {
+            available_courier_companies: [
+              { courier_company_id: 41, courier_name: 'Delhivery Air', freight_charge: 112, cod: 1, cod_charges: 49, etd: '2 days' }
+            ]
+          }
+        })
+      };
+    }
+    if (u.includes('/v1/external/orders/create/adhoc')) {
+      shiprocketAdhocPayloads.push(JSON.parse(opts.body));
+      return { ok: true, status: 200, json: async () => ({ order_id: 88001 + shiprocketAdhocPayloads.length, shipment_id: 77001 + shiprocketAdhocPayloads.length, courier_name: 'Delhivery Air' }) };
+    }
+    if (u.includes('api.razorpay.com/v1/orders/order_')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          id: magicMode === 'COD' ? 'order_MagicCod88' : 'order_MagicPrepaid88',
+          status: magicMode === 'COD' ? 'attempted' : 'paid',
+          amount_paid: magicMode === 'COD' ? 0 : 377900,
+          shipping_fee: 8000,
+          cod_fee: magicMode === 'COD' ? 4000 : 0,
+          customer_details: {
+            name: syntheticRahul.name,
+            email: syntheticRahul.email,
+            contact: `+91${syntheticRahul.validPhone}`,
+            shipping_address: {
+              name: syntheticRahul.name,
+              contact: `+91${syntheticRahul.validPhone}`,
+              line1: syntheticRahul.addressLine1,
+              line2: syntheticRahul.addressLine2,
+              city: syntheticRahul.city,
+              state: syntheticRahul.state,
+              zipcode: syntheticRahul.pincode,
+              country: 'India'
+            }
+          }
+        })
+      };
+    }
+    return { ok: true, status: 200, json: async () => ({}) };
+  };
+
+  let lastOrderKind = 'custom_forge';
+  const makeSessionRow = () => ({
+    id: magicMode === 'COD' ? 92 : 91,
+    session_token: magicMode === 'COD' ? 'sess_cod_92' : 'sess_pre_91',
+    store_id: 2,
+    firebase_uid: 'fb_rahul_1',
+    customer_id: 501,
+    guest_session_id: null,
+    order_kind: lastOrderKind,
+    razorpay_order_id: magicMode === 'COD' ? 'order_MagicCod88' : 'order_MagicPrepaid88',
+    items_subtotal_paise: 369900,
+    discount_paise: 0,
+    shipping_fee_paise: 8000,
+    cod_fee_paise: magicMode === 'COD' ? 4000 : 0,
+    actual_shipping_cost_paise: 11200,
+    actual_cod_cost_paise: magicMode === 'COD' ? 4900 : 0,
+    total_weight_grams: 1000,
+    package_dimensions_cm: JSON.stringify({ length: 22, breadth: 20, height: 22 }),
+    cod_eligible: 1,
+    status: 'pending',
+    items_snapshot: JSON.stringify([
+      { product_id: 1, variant_id: 2, variant_sku: 'MRSH-CF-LJ-1FT', product_name: 'Lady Justice', size_label: '1 FT', height_mm: 305, unit_price_paise: 369900, quantity: 1, total_price_paise: 369900, customization: { custom_mode_enabled: false } }
+    ])
+  });
+
+  const mockConn = {
+    async beginTransaction() {},
+    async commit() {},
+    async rollback() {},
+    release() {},
+    async execute(sql, params) {
+      const q = String(sql);
+      if (q.includes('FROM magic_checkout_sessions WHERE razorpay_order_id = ?')) return [[makeSessionRow()]];
+      if (q.includes('FROM users WHERE')) return [[{ id: 501, email: syntheticRahul.email, name: syntheticRahul.name, phone: syntheticRahul.validPhone }]];
+      if (q.includes('INFORMATION_SCHEMA.COLUMNS')) return [[{ COLUMN_NAME: 'cod_fee' }, { COLUMN_NAME: 'actual_shipping_cost' }, { COLUMN_NAME: 'actual_cod_cost' }, { COLUMN_NAME: 'shipping_subsidy' }, { COLUMN_NAME: 'checkout_session_id' }, { COLUMN_NAME: 'coupon_code' }, { COLUMN_NAME: 'discount_total' }, { COLUMN_NAME: 'second_customer_name' }]];
+      if (q.includes('INSERT INTO custom_forge_orders')) {
+        persistedShippingJson = JSON.parse(params[5]);
+        return [{ insertId: magicMode === 'COD' ? 702 : 701 }];
+      }
+      return [{ insertId: 1 }];
+    }
+  };
+  pool.getConnection = async () => mockConn;
+  pool.execute = async (sql) => {
+    const q = String(sql);
+    if (q.includes('FROM magic_checkout_sessions WHERE (razorpay_order_id = ?')) return [[makeSessionRow()]];
+    if (q.includes('SELECT total_weight_grams, package_dimensions_cm FROM magic_checkout_sessions')) return [[{ total_weight_grams: 1000, package_dimensions_cm: JSON.stringify({ length: 22, breadth: 20, height: 22 }) }]];
+    if (q.includes('INFORMATION_SCHEMA.COLUMNS')) return [[{ COLUMN_NAME: 'cod_fee' }, { COLUMN_NAME: 'shiprocket_order_id' }, { COLUMN_NAME: 'shiprocket_shipment_id' }, { COLUMN_NAME: 'awb_code' }, { COLUMN_NAME: 'courier_name' }, { COLUMN_NAME: 'shiprocket_status' }]];
+    if (q.includes('SELECT * FROM custom_forge_orders WHERE id = ?')) {
+      return [[{
+        id: magicMode === 'COD' ? 702 : 701,
+        store_id: 2,
+        order_number: magicMode === 'COD' ? 'CF-MRSH-COD702' : 'CF-MRSH-PRE701',
+        customer_name: syntheticRahul.name,
+        customer_email: syntheticRahul.email,
+        customer_phone: syntheticRahul.validPhone,
+        shipping_address: JSON.stringify(persistedShippingJson),
+        checkout_session_id: makeSessionRow().session_token,
+        subtotal: 369900,
+        discount_total: 0,
+        shipping_charge: 8000,
+        cod_fee: magicMode === 'COD' ? 4000 : 0,
+        total_price: magicMode === 'COD' ? 381900 : 377900,
+        payment_method: magicMode === 'COD' ? 'COD' : 'ONLINE',
+        payment_status: magicMode === 'COD' ? 'pending' : 'paid',
+        production_status: 'ready_to_ship'
+      }]];
+    }
+    if (q.includes('FROM custom_forge_order_items')) {
+      return [[{ product_name_snapshot: 'Lady Justice', size_label_snapshot: '1 FT', variant_sku_snapshot: 'MRSH-CF-LJ-1FT', unit_price: 369900, quantity: 1 }]];
+    }
+    return [{ affectedRows: 1 }];
+  };
+
+  // B1. Magic shipping-info returns exact ₹80 shipping + ₹40 COD without fee stacking
+  const sInfo = await magicCheckoutService.getMagicShippingInfo({
+    order_id: 'order_MagicPrepaid88',
+    addresses: [{ id: 'addr_rahul', zipcode: syntheticRahul.pincode, state_code: 'TG', country: 'IN' }]
+  });
+  assert.equal(sInfo.addresses[0].shipping_methods[0].serviceable, true);
+  assert.equal(sInfo.addresses[0].shipping_methods[0].shipping_fee, 8000);
+  assert.equal(sInfo.addresses[0].shipping_methods[0].cod, true);
+  assert.equal(sInfo.addresses[0].shipping_methods[0].cod_fee, 4000);
+
+  // B2. Finalize Magic Checkout Prepaid -> Shiprocket Prepaid payload
+  const preSig = crypto.createHmac('sha256', 'secret_marshans_key').update('order_MagicPrepaid88|pay_MagicPre88').digest('hex');
+  await magicCheckoutService.finalizeMagicCheckoutOrder({
+    razorpayOrderId: 'order_MagicPrepaid88',
+    razorpayPaymentId: 'pay_MagicPre88',
+    razorpaySignature: preSig,
+    source: 'verify'
+  });
+  assert.equal(persistedShippingJson.address_line1, syntheticRahul.addressLine1);
+  assert.equal(persistedShippingJson.address_line2, syntheticRahul.addressLine2);
+  assert.equal(persistedShippingJson.pincode, syntheticRahul.pincode);
+
+  await magicCheckoutService.syncOrderToShiprocket({ orderId: 701, isCustomForge: true, forceDispatch: true });
+  const srPre = shiprocketAdhocPayloads[0];
+  assert.equal(srPre.pickup_location, 'The Marshans');
+  assert.equal(srPre.payment_method, 'Prepaid');
+  assert.equal(srPre.billing_customer_name, 'Rahul');
+  assert.equal(srPre.billing_email, 'rahul@gmail.com');
+  assert.equal(srPre.billing_phone, '9876543210');
+  assert.equal(srPre.billing_address, 'Flat 101, Example Street');
+  assert.equal(srPre.billing_address_2, 'Near Example Park');
+  assert.equal(srPre.shipping_address, 'Flat 101, Example Street');
+  assert.equal(srPre.shipping_address_2, 'Near Example Park');
+  assert.equal(srPre.shipping_city, 'Hyderabad');
+  assert.equal(srPre.shipping_state, 'Telangana');
+  assert.equal(srPre.shipping_pincode, '500001');
+  assert.equal(srPre.shipping_charges, 80);
+  assert.equal(srPre.transaction_charges, undefined);
+  assert.equal(srPre.sub_total, 3699);
+  assert.equal(srPre.weight, 1);
+  assert.deepEqual([srPre.length, srPre.breadth, srPre.height], [22, 20, 22]);
+
+  // B3. Finalize Magic Checkout COD -> Shiprocket COD payload (₹80 + ₹40 only, no ₹112/₹49 leak)
+  magicMode = 'COD';
+  await magicCheckoutService.finalizeMagicCheckoutOrder({
+    razorpayOrderId: 'order_MagicCod88',
+    paymentMode: 'COD',
+    source: 'order.placed',
+    eventId: 'evt_magic_cod_addr_1'
+  });
+  await magicCheckoutService.syncOrderToShiprocket({ orderId: 702, isCustomForge: true, forceDispatch: true });
+  const srCod = shiprocketAdhocPayloads[1];
+  assert.equal(srCod.pickup_location, 'The Marshans');
+  assert.equal(srCod.payment_method, 'COD');
+  assert.equal(srCod.shipping_address_2, 'Near Example Park');
+  assert.equal(srCod.sub_total, 3699);
+  assert.equal(srCod.shipping_charges, 80);
+  assert.equal(srCod.transaction_charges, 40);
+  assert.equal(srCod.sub_total + srCod.shipping_charges + srCod.transaction_charges - srCod.total_discount, 3819);
+
+  // C. Direct Checkout with address_id respects edited addressLine1/addressLine2 instead of reverting to old DB address
+  let directPersistedAddr = null;
+  pool.execute = async (sql, params) => {
+    const q = String(sql);
+    if (q.includes('FROM customer_addresses') && q.includes('WHERE id = ?')) {
+      return [[{
+        id: 77, user_id: 501, firebase_uid: 'fb_rahul_1', label: 'Home',
+        full_name: 'Old Name', phone: '9000000000',
+        address_line: 'Old Street 99', address_line2: 'Old Landmark',
+        city: 'Hyderabad', state: 'Telangana', pincode: '500001', country: 'India', is_default: 1
+      }]];
+    }
+    if (q.includes('FROM INFORMATION_SCHEMA.COLUMNS')) return [[{ COLUMN_NAME: 'label' }, { COLUMN_NAME: 'address_line2' }, { COLUMN_NAME: 'address_fingerprint' }]];
+    if (q.includes('FROM custom_forge_products WHERE slug =')) return [[{ id: 1, name: 'Lady Justice' }]];
+    if (q.includes('FROM custom_forge_product_variants')) return [[{ id: 2, product_id: 1, product_name: 'Lady Justice', variant_sku: 'MRSH-CF-LJ-1FT', size_label: '1 FT', height_mm: 305, price: 369900, custom_mode_allowed: 1, active: 1 }]];
+    if (q.includes('FROM coupons')) return [[]];
+    return [[]];
+  };
+  mockConn.execute = async (sql, params) => {
+    const q = String(sql);
+    if (q.includes('INFORMATION_SCHEMA.COLUMNS')) return [[{ COLUMN_NAME: 'cod_fee' }, { COLUMN_NAME: 'second_customer_name' }]];
+    if (q.includes('FROM custom_forge_products WHERE slug =')) return [[{ id: 1, name: 'Lady Justice' }]];
+    if (q.includes('FROM custom_forge_product_variants')) return [[{ id: 2, product_id: 1, product_name: 'Lady Justice', variant_sku: 'MRSH-CF-LJ-1FT', size_label: '1 FT', height_mm: 305, price: 369900, custom_mode_allowed: 1, active: 1 }]];
+    if (q.includes('SELECT id, email, name, phone FROM users')) return [[{ id: 501, email: syntheticRahul.email, name: syntheticRahul.name, phone: syntheticRahul.validPhone }]];
+    if (q.includes('INSERT INTO custom_forge_orders')) {
+      directPersistedAddr = JSON.parse(params[5]);
+      return [{ insertId: 703 }];
+    }
+    return [{ insertId: 1 }];
+  };
+
+  await magicCheckoutService.createStore2DirectOrder({
+    firebaseUser: { uid: 'fb_rahul_1', email: syntheticRahul.email, name: syntheticRahul.name },
+    payload: {
+      address_id: 77,
+      save_address: false,
+      payment_method: 'COD',
+      custom_forge_items: [{ variant_id: 2, quantity: 1 }],
+      shipping_address: {
+        name: syntheticRahul.name,
+        phone: syntheticRahul.validPhone,
+        addressLine1: syntheticRahul.addressLine1,
+        addressLine2: syntheticRahul.addressLine2,
+        city: syntheticRahul.city,
+        state: syntheticRahul.state,
+        pincode: syntheticRahul.pincode
+      }
+    }
+  });
+  assert.equal(directPersistedAddr.address_line1, 'Flat 101, Example Street');
+  assert.equal(directPersistedAddr.address_line2, 'Near Example Park');
+
+  delete process.env.MARSHANS_COD_CUSTOM_FORGE_ALLOWED;
+  delete process.env.MARSHANS_SHIPROCKET_PICKUP_LOCATION;
+});

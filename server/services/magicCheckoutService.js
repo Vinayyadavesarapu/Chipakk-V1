@@ -1066,6 +1066,9 @@ const syncOrderToShiprocket = async ({ orderId, isCustomForge = false, forceDisp
   const addr = safeJsonParse(ord.shipping_address, {});
   let orderItems = [];
   let totalWeightGrams = 500;
+  let packageDims = isCustomForge
+    ? { length: 22, breadth: 20, height: 22 }
+    : { length: 18, breadth: 15, height: 15 };
 
   if (isCustomForge) {
     const [cfItems] = await pool.execute(
@@ -1073,44 +1076,66 @@ const syncOrderToShiprocket = async ({ orderId, isCustomForge = false, forceDisp
        FROM custom_forge_order_items WHERE order_id = ?`,
       [orderId]
     );
-    orderItems = (cfItems || []).map((it) => ({
-      name: `${it.product_name_snapshot} (${it.size_label_snapshot})`.slice(0, 120),
-      sku: String(it.variant_sku_snapshot || 'CF-ITEM').slice(0, 50),
-      units: parseInt(it.quantity, 10) || 1,
-      selling_price: Math.round((parseInt(it.unit_price, 10) || 0) / 100)
-    }));
+    let computedCfWeight = 0;
+    orderItems = (cfItems || []).map((it) => {
+      const skuUpper = String(it.variant_sku_snapshot || 'CF-ITEM').toUpperCase();
+      const qty = parseInt(it.quantity, 10) || 1;
+      const unitW = skuUpper.includes('6IN') ? 400
+        : skuUpper.includes('1.5FT') ? 1500
+          : skuUpper.includes('2FT') ? 2000 : 1000;
+      computedCfWeight += unitW * qty;
+      return {
+        name: `${it.product_name_snapshot} (${it.size_label_snapshot})`.slice(0, 120),
+        sku: String(it.variant_sku_snapshot || 'CF-ITEM').slice(0, 50),
+        units: qty,
+        selling_price: Math.round((parseInt(it.unit_price, 10) || 0) / 100)
+      };
+    });
+    if (computedCfWeight > 0) totalWeightGrams = computedCfWeight;
   } else {
     const [retItems] = await pool.execute(
       'SELECT product_name, sku, quantity, unit_price FROM order_items WHERE order_id = ?',
       [orderId]
     );
-    orderItems = (retItems || []).map((it) => ({
-      name: String(it.product_name || '3D Print Item').slice(0, 120),
-      sku: String(it.sku || 'MRSH-ITEM').slice(0, 50),
-      units: parseInt(it.quantity, 10) || 1,
-      selling_price: Math.round((parseInt(it.unit_price, 10) || 0) / 100)
-    }));
+    let computedRetWeight = 0;
+    orderItems = (retItems || []).map((it) => {
+      const qty = parseInt(it.quantity, 10) || 1;
+      computedRetWeight += 500 * qty;
+      return {
+        name: String(it.product_name || '3D Print Item').slice(0, 120),
+        sku: String(it.sku || 'MRSH-ITEM').slice(0, 50),
+        units: qty,
+        selling_price: Math.round((parseInt(it.unit_price, 10) || 0) / 100)
+      };
+    });
+    if (computedRetWeight > 0) totalWeightGrams = computedRetWeight;
   }
 
   if (ord.checkout_session_id) {
     const [sess] = await pool.execute(
-      'SELECT total_weight_grams FROM magic_checkout_sessions WHERE session_token = ? LIMIT 1',
+      'SELECT total_weight_grams, package_dimensions_cm FROM magic_checkout_sessions WHERE session_token = ? LIMIT 1',
       [ord.checkout_session_id]
     ).catch(() => [[]]);
-    if (sess && sess[0] && sess[0].total_weight_grams) {
-      totalWeightGrams = sess[0].total_weight_grams;
+    if (sess && sess[0]) {
+      if (sess[0].total_weight_grams) totalWeightGrams = sess[0].total_weight_grams;
+      const sessDims = safeJsonParse(sess[0].package_dimensions_cm, null);
+      if (sessDims && sessDims.length && sessDims.breadth && sessDims.height) {
+        packageDims = sessDims;
+      }
     }
   }
 
   const buyerParts = String(ord.customer_name || addr.name || 'Customer').trim().split(/\s+/);
   const shipParts = String(addr.name || ord.customer_name || 'Customer').trim().split(/\s+/);
+  const resolvedAddr1 = addr.address_line1 || addr.addressLine1 || addr.address || '';
+  const resolvedAddr2 = addr.address_line2 || addr.addressLine2 || '';
 
   const srResult = await shiprocketService.createAdhocOrder({
     order_number: ord.order_number,
     billing_customer_name: buyerParts[0] || 'Customer',
     billing_last_name: buyerParts.slice(1).join(' '),
-    billing_address: addr.address_line1 || addr.address || '',
-    billing_address_2: addr.address_line2 || '',
+    billing_address: resolvedAddr1,
+    billing_address_2: resolvedAddr2,
     billing_city: addr.city || '',
     billing_pincode: addr.pincode || '',
     billing_state: addr.state || '',
@@ -1120,8 +1145,8 @@ const syncOrderToShiprocket = async ({ orderId, isCustomForge = false, forceDisp
     shipping_is_billing: false,
     shipping_customer_name: shipParts[0] || 'Customer',
     shipping_last_name: shipParts.slice(1).join(' '),
-    shipping_address: addr.address_line1 || addr.address || '',
-    shipping_address_2: addr.address_line2 || '',
+    shipping_address: resolvedAddr1,
+    shipping_address_2: resolvedAddr2,
     shipping_city: addr.city || '',
     shipping_pincode: addr.pincode || '',
     shipping_state: addr.state || '',
@@ -1133,6 +1158,9 @@ const syncOrderToShiprocket = async ({ orderId, isCustomForge = false, forceDisp
     shipping_charges_rupees: Math.round((parseInt(ord.shipping_charge, 10) || 0) / 100),
     cod_fee_rupees: isCod ? Math.round((parseInt(ord.cod_fee, 10) || 0) / 100) : 0,
     total_discount_rupees: Math.round((parseInt(ord.discount_total, 10) || 0) / 100),
+    length_cm: Math.max(10, Number(packageDims.length) || 20),
+    breadth_cm: Math.max(10, Number(packageDims.breadth) || 20),
+    height_cm: Math.max(5, Number(packageDims.height) || 20),
     weight_kg: Math.max(0.5, Number((totalWeightGrams / 1000).toFixed(2)))
   });
 
@@ -1912,13 +1940,15 @@ const createStore2DirectOrder = async ({ payload = {}, firebaseUser = null, gues
       err.statusCode = 404;
       throw err;
     }
+    const overrideLine1 = effectiveAddress.address_line1 ?? effectiveAddress.addressLine1 ?? effectiveAddress.address;
+    const overrideLine2 = effectiveAddress.address_line2 ?? effectiveAddress.addressLine2;
     effectiveAddress = {
       name: effectiveAddress.name || saved.full_name,
       phone: effectiveAddress.phone || saved.phone,
       email: effectiveAddress.email || firebaseUser.email,
-      address: effectiveAddress.address || saved.address_line,
-      address_line1: effectiveAddress.address_line1 || saved.address_line,
-      address_line2: effectiveAddress.address_line2 || saved.address_line2 || '',
+      address: (overrideLine1 !== undefined && String(overrideLine1).trim()) ? String(overrideLine1).trim() : saved.address_line,
+      address_line1: (overrideLine1 !== undefined && String(overrideLine1).trim()) ? String(overrideLine1).trim() : saved.address_line,
+      address_line2: overrideLine2 !== undefined ? String(overrideLine2).trim() : (saved.address_line2 || ''),
       city: effectiveAddress.city || saved.city,
       state: effectiveAddress.state || saved.state,
       pincode: effectiveAddress.pincode || saved.pincode,
@@ -2460,15 +2490,17 @@ const finalizeMagicCheckoutOrder = async ({
       subtotal_paise: parseInt(sessionRow.items_subtotal_paise, 10) || 0
     };
 
+    const shipPhoneRes = normalizeIndianPhoneNumber(rzpShipping.contact || '');
+    const shipPhone = shipPhoneRes.valid ? shipPhoneRes.phone : (buyerPhone || String(rzpShipping.contact || '').trim());
     const shipAddr = {
       name: String(rzpShipping.name || buyerName).trim(),
-      phone: buyerPhone,
+      phone: shipPhone,
       email: buyerEmail,
-      address_line1: String(rzpShipping.line1 || '').trim(),
-      address_line2: String(rzpShipping.line2 || '').trim(),
+      address_line1: String(rzpShipping.line1 || rzpShipping.address_line1 || rzpShipping.address || '').trim(),
+      address_line2: String(rzpShipping.line2 || rzpShipping.address_line2 || '').trim(),
       city: String(rzpShipping.city || '').trim(),
       state: String(rzpShipping.state || '').trim(),
-      pincode: String(rzpShipping.zipcode || '').trim(),
+      pincode: String(rzpShipping.zipcode || rzpShipping.pincode || '').trim(),
       country: String(rzpShipping.country || 'India').trim()
     };
 
