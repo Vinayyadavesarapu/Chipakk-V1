@@ -45,7 +45,9 @@ const defaultAllowedOrigins = [
   'https://www.themarshans.shop',
   'https://themarshans.com',
   'https://www.themarshans.com',
-  'https://mediumturquoise-coyote-345247.hostingersite.com'
+  'https://mediumturquoise-coyote-345247.hostingersite.com',
+  'https://localhost',
+  'capacitor://localhost'
 ];
 
 const envOrigins = process.env.CORS_ORIGIN

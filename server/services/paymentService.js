@@ -622,6 +622,17 @@ const verifyPayment = async (params, firebaseUser, reqStoreId) => {
       console.warn(`[WhatsApp CF Verify Init Error] Order ${order.id}:`, err.message);
     }
 
+    try {
+      const adminPushService = require('./adminPushService');
+      adminPushService.notifyNewMarshansOrder({
+        order,
+        orderId: order.id,
+        storeId: 2,
+        isCustomForge: true,
+        paymentStatus: 'paid'
+      }).catch((pErr) => console.warn(`[AdminPush CF Verify Error] Order ${order.id}:`, pErr.message));
+    } catch (_) {}
+
     return {
       success: true,
       payment_status: 'paid',
@@ -688,6 +699,17 @@ const verifyPayment = async (params, firebaseUser, reqStoreId) => {
 
   // Sync Store 2 retail paid orders to Shiprocket idempotently (Store 1 untouched)
   if (orderStoreId === 2) {
+    try {
+      const adminPushService = require('./adminPushService');
+      adminPushService.notifyNewMarshansOrder({
+        order,
+        orderId: order.id,
+        storeId: 2,
+        isCustomForge: false,
+        paymentStatus: 'paid',
+        paymentMethod: 'RAZORPAY'
+      }).catch((pErr) => console.warn(`[AdminPush Retail Verify Error] Order ${order.id}:`, pErr.message));
+    } catch (_) {}
     try {
       const magicCheckoutService = require('./magicCheckoutService');
       magicCheckoutService.syncOrderToShiprocket({ orderId: order.id, isCustomForge: false }).catch(() => {});
@@ -913,6 +935,17 @@ const handleWebhook = async (rawBody, signatureHeader) => {
         console.warn(`[WhatsApp CF Webhook Confirm Init Error] Order ${order.id}:`, err.message);
       }
 
+      try {
+        const adminPushService = require('./adminPushService');
+        adminPushService.notifyNewMarshansOrder({
+          order,
+          orderId: order.id,
+          storeId: 2,
+          isCustomForge: true,
+          paymentStatus: 'paid'
+        }).catch((pErr) => console.warn(`[AdminPush CF Webhook Error] Order ${order.id}:`, pErr.message));
+      } catch (_) {}
+
       return { status: 'reconciled', order_number: order.order_number, payment_status: 'paid' };
     }
 
@@ -974,6 +1007,17 @@ const handleWebhook = async (rawBody, signatureHeader) => {
         }
       }
       if (webhookStoreId === 2) {
+        try {
+          const adminPushService = require('./adminPushService');
+          adminPushService.notifyNewMarshansOrder({
+            order,
+            orderId: order.id,
+            storeId: 2,
+            isCustomForge: false,
+            paymentStatus: 'paid',
+            paymentMethod: 'RAZORPAY'
+          }).catch((pErr) => console.warn(`[AdminPush Retail Webhook Error] Order ${order.id}:`, pErr.message));
+        } catch (_) {}
         try {
           const magicCheckoutService = require('./magicCheckoutService');
           magicCheckoutService.syncOrderToShiprocket({ orderId: order.id, isCustomForge: false }).catch(() => {});

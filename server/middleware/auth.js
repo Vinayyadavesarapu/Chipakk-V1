@@ -192,8 +192,75 @@ const requireAdminSession = async (req, res, next) => {
   }
 };
 
+/**
+ * Middleware to strictly enforce Store ID 2 (THE MARSHANS) admin authorization.
+ * Must be executed AFTER verifyFirebaseToken, requireAdmin, and requireAdminSession.
+ *
+ * Security guarantees:
+ * - Never trusts client-supplied X-Store-ID / X-Store-Code headers or query params.
+ * - Explicitly pins req.storeId = 2 / req.storeCode = 'marshans'.
+ * - If MARSHANS_ADMIN_ALLOWED_EMAILS or MARSHANS_ADMIN_ALLOWED_UIDS are set in env,
+ *   the authenticated admin must match one of them.
+ * - If the admin record carries an explicit store_id or allowed_stores restriction,
+ *   Store ID 2 must be authorized.
+ */
+const requireStore2Admin = (req, res, next) => {
+  if (!req.admin || !req.admin.active) {
+    return sendError(res, 'Access denied. Active administrator account required.', 403, 'STORE2_ADMIN_REQUIRED');
+  }
+
+  // Optional record-level store restriction (forward-compatible if columns exist on admins)
+  if (req.admin.store_id !== undefined && req.admin.store_id !== null) {
+    const recStore = parseInt(req.admin.store_id, 10);
+    if (!isNaN(recStore) && recStore !== 2) {
+      return sendError(res, 'Access denied. Administrator account is not authorized for THE MARSHANS (Store 2).', 403, 'STORE2_ACCESS_DENIED');
+    }
+  }
+  if (req.admin.allowed_stores !== undefined && req.admin.allowed_stores !== null) {
+    const rawAllowed = Array.isArray(req.admin.allowed_stores)
+      ? req.admin.allowed_stores.map(String)
+      : String(req.admin.allowed_stores).split(',').map(s => s.trim()).filter(Boolean);
+    if (rawAllowed.length > 0 && !rawAllowed.includes('2') && !rawAllowed.includes('*')) {
+      return sendError(res, 'Access denied. Administrator account is not authorized for Store 2.', 403, 'STORE2_ACCESS_DENIED');
+    }
+  }
+
+  // Optional env-level allowlist for THE MARSHANS admin mobile access
+  const envEmailsRaw = (process.env.MARSHANS_ADMIN_ALLOWED_EMAILS || '').trim();
+  const envUidsRaw = (process.env.MARSHANS_ADMIN_ALLOWED_UIDS || '').trim();
+  if (envEmailsRaw || envUidsRaw) {
+    const allowedEmails = envEmailsRaw.split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
+    const allowedUids = envUidsRaw.split(',').map(s => s.trim()).filter(Boolean);
+    const adminEmail = String(req.admin.email || req.user?.email || '').trim().toLowerCase();
+    const adminUid = String(req.admin.firebase_uid || req.user?.uid || '').trim();
+
+    const matchedEmail = adminEmail && allowedEmails.includes(adminEmail);
+    const matchedUid = adminUid && allowedUids.includes(adminUid);
+    if (!matchedEmail && !matchedUid) {
+      return sendError(res, 'Access denied. Account is not allowlisted for THE MARSHANS admin alerts.', 403, 'STORE2_ALLOWLIST_DENIED');
+    }
+  }
+
+  // Pin Store 2 server-side regardless of any client header/query parameter
+  req.storeId = 2;
+  req.storeCode = 'marshans';
+  req.store = {
+    id: 2,
+    code: 'marshans',
+    name: 'THE MARSHANS',
+    domain: 'themarshans.shop'
+  };
+  if (typeof res.setHeader === 'function') {
+    res.setHeader('X-Store-ID', '2');
+    res.setHeader('X-Store-Code', 'marshans');
+  }
+
+  return next();
+};
+
 module.exports = {
   verifyFirebaseToken,
   requireAdmin,
-  requireAdminSession
+  requireAdminSession,
+  requireStore2Admin
 };

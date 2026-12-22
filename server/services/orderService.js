@@ -1682,6 +1682,19 @@ const createCustomerOrder = async (orderPayload, firebaseUser) => {
       }
     }
 
+    // Store ID 2 ONLY: non-blocking, idempotent FCM admin alert (Store 1 untouched)
+    if (activeStoreId === 2) {
+      try {
+        const adminPushService = require('./adminPushService');
+        adminPushService.notifyNewMarshansOrder({
+          order: createdOrder,
+          orderId,
+          storeId: 2,
+          isCustomForge: false
+        }).catch((pErr) => console.warn(`[AdminPush Retail Order Error] Order ${orderId}:`, pErr.message));
+      } catch (_) {}
+    }
+
     return createdOrder;
   } catch (error) {
     await connection.rollback();

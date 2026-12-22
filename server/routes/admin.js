@@ -1,7 +1,7 @@
 const express = require('express');
 const fs = require('fs');
 const path = require('path');
-const { verifyFirebaseToken, requireAdmin, requireAdminSession } = require('../middleware/auth');
+const { verifyFirebaseToken, requireAdmin, requireAdminSession, requireStore2Admin } = require('../middleware/auth');
 const { uploadProductImage, uploadCustomArtwork, uploadDir } = require('../middleware/upload');
 const {
   getAdminDashboardHandler,
@@ -147,6 +147,15 @@ const {
   processDueFeedbackHandler
 } = require('../controllers/whatsappController');
 const chipakkMaterialController = require('../controllers/chipakkMaterialController');
+const {
+  getMarshansOrdersHandler,
+  getMarshansOrderByIdHandler,
+  acknowledgeMarshansOrdersHandler,
+  registerDeviceTokenHandler,
+  unregisterDeviceTokenHandler,
+  getDeviceStatusHandler,
+  getPushReadinessHandler
+} = require('../controllers/marshansAdminController');
 
 const router = express.Router();
 
@@ -398,5 +407,15 @@ router.get('/production-inventory/types', chipakkMaterialController.getMaterialT
 router.get('/whatsapp/status', getWhatsAppStatusHandler);
 router.get('/orders/:id/notifications', getOrderNotificationHistoryHandler);
 router.post('/whatsapp/process-due-feedback', processDueFeedbackHandler);
+
+// THE MARSHANS (Store ID 2 ONLY) Mobile Admin Orders & FCM Push Device Routes
+// Strictly pinned server-side to Store 2 via requireStore2Admin (never trusts X-Store-ID alone)
+router.get('/marshans/orders', requireStore2Admin, getMarshansOrdersHandler);
+router.post('/marshans/orders/acknowledge', requireStore2Admin, acknowledgeMarshansOrdersHandler);
+router.get('/marshans/orders/:feedId', requireStore2Admin, getMarshansOrderByIdHandler);
+router.post('/marshans/devices/register', requireStore2Admin, registerDeviceTokenHandler);
+router.post('/marshans/devices/unregister', requireStore2Admin, unregisterDeviceTokenHandler);
+router.get('/marshans/devices/status', requireStore2Admin, getDeviceStatusHandler);
+router.get('/marshans/push/readiness', requireStore2Admin, getPushReadinessHandler);
 
 module.exports = router;

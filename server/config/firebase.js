@@ -48,6 +48,18 @@ const initializeFirebaseAdmin = () => {
 // Initialize Admin App
 initializeFirebaseAdmin();
 
+const isMessagingConfigured = () => {
+  const clientEmail = process.env.FIREBASE_CLIENT_EMAIL;
+  const privateKey = process.env.FIREBASE_PRIVATE_KEY;
+  if (clientEmail && String(clientEmail).trim() && privateKey && String(privateKey).trim()) {
+    return true;
+  }
+  if (process.env.GOOGLE_APPLICATION_CREDENTIALS && String(process.env.GOOGLE_APPLICATION_CREDENTIALS).trim()) {
+    return true;
+  }
+  return false;
+};
+
 const getAuth = () => {
   if (!admin.apps.length) {
     initializeFirebaseAdmin();
@@ -55,8 +67,29 @@ const getAuth = () => {
   return admin.auth();
 };
 
+const getMessaging = () => {
+  if (!admin.apps.length) {
+    initializeFirebaseAdmin();
+  }
+  if (!isMessagingConfigured()) {
+    return null;
+  }
+  return admin.messaging();
+};
+
+const describeFirebaseReadiness = () => ({
+  project_id: process.env.FIREBASE_PROJECT_ID || 'chipakk-77b99',
+  has_service_account_email: Boolean(process.env.FIREBASE_CLIENT_EMAIL && String(process.env.FIREBASE_CLIENT_EMAIL).trim()),
+  has_service_account_key: Boolean(process.env.FIREBASE_PRIVATE_KEY && String(process.env.FIREBASE_PRIVATE_KEY).trim()),
+  has_adc_path: Boolean(process.env.GOOGLE_APPLICATION_CREDENTIALS && String(process.env.GOOGLE_APPLICATION_CREDENTIALS).trim()),
+  messaging_ready: isMessagingConfigured()
+});
+
 module.exports = {
   admin,
   getAuth,
+  getMessaging,
+  isMessagingConfigured,
+  describeFirebaseReadiness,
   initializeFirebaseAdmin
 };

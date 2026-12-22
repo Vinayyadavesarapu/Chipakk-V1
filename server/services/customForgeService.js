@@ -1195,6 +1195,17 @@ const createCustomForgeOrder = async (orderPayload, firebaseUser, requestStoreId
       console.warn(`[WhatsApp CF Init Error] Order ${orderId}:`, err.message);
     }
 
+    // Asynchronously dispatch Store 2 admin FCM alert (idempotent; paid or confirmed COD only)
+    try {
+      const adminPushService = require('./adminPushService');
+      adminPushService.notifyNewMarshansOrder({
+        order: createdOrder,
+        orderId,
+        storeId: 2,
+        isCustomForge: true
+      }).catch((pErr) => console.warn(`[AdminPush CF Order Error] Order ${orderId}:`, pErr.message));
+    } catch (_) {}
+
     return createdOrder;
   } catch (error) {
     await connection.rollback();
@@ -1804,6 +1815,18 @@ const recordCustomForgePaymentSuccess = async ({
       console.warn(`[WhatsApp CF Payment Confirm Init Error] Order ${order.id}:`, err.message);
     }
 
+    // Asynchronously dispatch Store 2 admin FCM alert (idempotent; verified paid)
+    try {
+      const adminPushService = require('./adminPushService');
+      adminPushService.notifyNewMarshansOrder({
+        order: updatedOrder,
+        orderId: order.id,
+        storeId: 2,
+        isCustomForge: true,
+        paymentStatus: 'paid'
+      }).catch((pErr) => console.warn(`[AdminPush CF Payment Error] Order ${order.id}:`, pErr.message));
+    } catch (_) {}
+
     return updatedOrder;
   } catch (err) {
     await connection.rollback();
@@ -1814,8 +1837,9 @@ const recordCustomForgePaymentSuccess = async ({
 };
 
 /**
- * Admin: Get Count and IDs of Paid, Unacknowledged Custom Forge Orders
- * Strict isolation: Store 2 only, payment_status = 'paid' only.
+ * Admin: Get Count and IDs of Paid or Confirmed COD, Unacknowledged Custom Forge Orders
+ * Strict isolation: Store 2 only. Includes verified paid orders AND confirmed COD orders
+ * (excludes failed/refunded/cancelled unpaid orders).
  * Unacknowledged = no status history record with note = 'ORDER_ACKNOWLEDGED'.
  * Exposes zero customer PII.
  */
@@ -1836,7 +1860,10 @@ const getUnreadCustomForgeOrdersCount = async (requestStoreId = 2) => {
     SELECT o.id
     FROM custom_forge_orders o
     WHERE o.store_id = 2
-      AND o.payment_status = 'paid'
+      AND (
+        o.payment_status = 'paid'
+        OR (UPPER(o.payment_method) = 'COD' AND o.payment_status NOT IN ('failed', 'refunded', 'cancelled'))
+      )
       AND o.production_status = 'order_placed'
       AND NOT EXISTS (
         SELECT 1
@@ -1855,7 +1882,7 @@ const getUnreadCustomForgeOrdersCount = async (requestStoreId = 2) => {
 };
 
 /**
- * Admin: Acknowledge Paid Custom Forge Orders
+ * Admin: Acknowledge Paid or Confirmed COD Custom Forge Orders
  * Creates an explicit ORDER_ACKNOWLEDGED marker in custom_forge_order_status_history.
  * Safe against duplicates: only acknowledges orders not already marked ORDER_ACKNOWLEDGED.
  */
@@ -1896,7 +1923,10 @@ const acknowledgeCustomForgeOrders = async (orderIds = [], adminActor = {}, requ
       FROM custom_forge_orders o
       WHERE o.id IN (${placeholders})
         AND o.store_id = 2
-        AND o.payment_status = 'paid'
+        AND (
+          o.payment_status = 'paid'
+          OR (UPPER(o.payment_method) = 'COD' AND o.payment_status NOT IN ('failed', 'refunded', 'cancelled'))
+        )
         AND o.production_status = 'order_placed'
         AND NOT EXISTS (
           SELECT 1

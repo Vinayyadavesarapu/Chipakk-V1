@@ -2153,6 +2153,19 @@ const createStore2DirectOrder = async ({ payload = {}, firebaseUser = null, gues
       console.warn(`[WhatsApp Direct COD Error] Order ${created.order_number}:`, waErr.message);
     });
 
+    try {
+      const adminPushService = require('./adminPushService');
+      adminPushService.notifyNewMarshansOrder({
+        order: created,
+        orderId: created.id,
+        orderNumber: created.order_number,
+        storeId: STORE_2_ID,
+        isCustomForge: created.is_custom_forge,
+        paymentMethod: 'COD',
+        paymentStatus: created.payment_status || 'pending'
+      }).catch((pErr) => console.warn(`[AdminPush Direct COD Error] Order ${created.order_number}:`, pErr.message));
+    } catch (_) {}
+
     if (firebaseUser?.uid || guestSessionId) {
       const field = firebaseUser?.uid ? 'customer_uid = ?' : 'session_id = ?';
       const val = firebaseUser?.uid || guestSessionId;
@@ -2346,6 +2359,19 @@ const verifyStore2DirectPayment = async ({
   }
 
   await syncOrderToShiprocket({ orderId: order.id, isCustomForge }).catch(() => {});
+
+  try {
+    const adminPushService = require('./adminPushService');
+    adminPushService.notifyNewMarshansOrder({
+      order,
+      orderId: order.id,
+      orderNumber: order.order_number,
+      storeId: STORE_2_ID,
+      isCustomForge,
+      paymentMethod: 'RAZORPAY',
+      paymentStatus: 'paid'
+    }).catch((pErr) => console.warn(`[AdminPush Direct Prepaid Error] Order ${order.order_number}:`, pErr.message));
+  } catch (_) {}
 
   if (!isCustomForge) {
     dispatchStore2WhatsAppConfirmation({
@@ -2660,6 +2686,19 @@ const finalizeMagicCheckoutOrder = async ({
   }).catch((waErr) => {
     console.warn(`[WhatsApp Magic Checkout Error] Order ${finalized.order_number}:`, waErr.message);
   });
+
+  try {
+    const adminPushService = require('./adminPushService');
+    adminPushService.notifyNewMarshansOrder({
+      order: finalized,
+      orderId: finalized.id,
+      orderNumber: finalized.order_number,
+      storeId: STORE_2_ID,
+      isCustomForge: finalized.is_custom_forge,
+      paymentMethod: finalized.payment_method,
+      paymentStatus: finalized.payment_status
+    }).catch((pErr) => console.warn(`[AdminPush Magic Checkout Error] Order ${finalized.order_number}:`, pErr.message));
+  } catch (_) {}
 
   return {
     found: true,
