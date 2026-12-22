@@ -187,12 +187,75 @@ function isSendingActive(storeId) {
   return cfg.isSendingActive;
 }
 
+let metaApiTransportOverride = null;
+function setMetaApiTransportForTest(fn) {
+  metaApiTransportOverride = typeof fn === 'function' ? fn : null;
+}
+
+/**
+ * Safely parses shipping_address whether already an object, JSON string, or double-stringified JSON.
+ */
+function parseShippingAddress(rawAddr) {
+  let addr = rawAddr;
+  for (let i = 0; i < 2; i++) {
+    if (typeof addr === 'string' && addr.trim()) {
+      try {
+        addr = JSON.parse(addr);
+      } catch (_) {
+        break;
+      }
+    }
+  }
+  return addr && typeof addr === 'object' ? addr : null;
+}
+
+/**
+ * Sanitizes Meta template body parameter strings so Meta Cloud API never rejects
+ * empty strings, newlines, tabs, or >4 consecutive spaces (#131008 / #132018).
+ */
+function sanitizeTemplateParam(value, fallback = 'NA', maxLen = 240) {
+  const raw = value === undefined || value === null ? '' : String(value);
+  const cleaned = raw.replace(/[\r\n\t]+/g, ' ').replace(/\s{2,}/g, ' ').trim();
+  if (!cleaned) return fallback;
+  return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen - 1)}…` : cleaned;
+}
+
+/**
+ * Builds a concise human-readable product summary from order items.
+ */
+function resolveOrderProductSummary(order, isCustomForge = false) {
+  if (!order) return isCustomForge ? 'Lady Justice Statue' : 'THE MARSHANS Order';
+  if (typeof order.product_summary === 'string' && order.product_summary.trim()) {
+    return sanitizeTemplateParam(order.product_summary, 'THE MARSHANS Order', 180);
+  }
+  const items = Array.isArray(order.items) ? order.items : [];
+  if (items.length > 0) {
+    const first = items[0] || {};
+    const baseName = String(first.product_name_snapshot || first.product_name || first.name || (isCustomForge ? 'Lady Justice Statue' : 'Artifact')).trim();
+    const edition = String(first.size_label_snapshot || first.size_label || first.finishing || first.edition || '').trim();
+    const qty = parseInt(first.quantity, 10) || 1;
+    const label = edition ? `${baseName} (${edition})` : baseName;
+    const withQty = qty > 1 ? `${label} x${qty}` : label;
+    if (items.length === 1) {
+      return sanitizeTemplateParam(withQty, 'Lady Justice Statue', 180);
+    }
+    return sanitizeTemplateParam(`${withQty} + ${items.length - 1} more item${items.length > 2 ? 's' : ''}`, 'Lady Justice Statue', 180);
+  }
+  if (order.product_name && String(order.product_name).trim()) {
+    return sanitizeTemplateParam(order.product_name, 'THE MARSHANS Order', 180);
+  }
+  return isCustomForge ? 'Lady Justice Statue' : 'THE MARSHANS Order';
+}
+
 /**
  * Normalizes customer phone number to WhatsApp international format (e.g. 919876543210)
  */
 function resolveWhatsAppRecipientPhone(rawPhone) {
   if (!rawPhone) return null;
-  const check = normalizeIndianPhoneNumber(rawPhone);
+  const cleanedInput = typeof rawPhone === 'string'
+    ? rawPhone.replace(/[().]/g, '').trim()
+    : rawPhone;
+  const check = normalizeIndianPhoneNumber(cleanedInput);
   if (!check.valid || !check.phone) return null;
   return `91${check.phone}`;
 }
@@ -202,7 +265,8 @@ function resolveWhatsAppRecipientPhone(rawPhone) {
  */
 function resolveCustomerName(order) {
   if (!order) return 'Customer';
-  const name = order.customer_name || (order.shipping_address && typeof order.shipping_address === 'object' && order.shipping_address.name);
+  const addr = parseShippingAddress(order.shipping_address);
+  const name = order.customer_name || (addr && (addr.name || addr.full_name));
   if (name && typeof name === 'string' && name.trim()) {
     return name.trim();
   }
@@ -215,8 +279,12 @@ function resolveCustomerName(order) {
  */
 function formatOrderTotalRupees(order, isCustomForge = false, storeId = null) {
   if (!order) return '₹0';
-  if (order.total_price_rupees !== undefined) {
+  if (order.total_price_rupees !== undefined && order.total_price_rupees !== null) {
     return `₹${Number(order.total_price_rupees).toLocaleString('en-IN')}`;
+  }
+  if (order.total_price_paise !== undefined && order.total_price_paise !== null) {
+    const rupees = Math.round((parseInt(order.total_price_paise, 10) || 0) / 100);
+    return `₹${rupees.toLocaleString('en-IN')}`;
   }
   const sId = parseInt(storeId !== null ? storeId : (order.store_id ?? 2), 10);
   const rawTotal = parseInt(order.total_price, 10) || 0;
@@ -230,7 +298,8 @@ function formatOrderTotalRupees(order, isCustomForge = false, storeId = null) {
 function formatPaymentMethod(paymentMethod, storeId = 2) {
   const method = String(paymentMethod || '').trim().toUpperCase();
   let label = 'Prepaid';
-  if (method === 'UPI') label = 'UPI (Prepaid)';
+  if (method === 'COD' || method === 'CASH ON DELIVERY' || method === 'CASH_ON_DELIVERY') label = 'Cash on Delivery';
+  else if (method === 'UPI') label = 'UPI (Prepaid)';
   else if (method === 'CARD') label = 'Debit/Credit Card (Prepaid)';
   else if (method === 'NETBANKING') label = 'Net Banking (Prepaid)';
   else if (method === 'RAZORPAY' || method === 'ONLINE') label = 'Online Payment (Prepaid)';
@@ -355,35 +424,124 @@ async function logNotificationRecord({
 }
 
 /**
- * Builds Meta Cloud API template parameters according to template event type
+ * Builds Meta Cloud API template parameters according to template event type.
+ *
+ * Store 2 (THE MARSHANS) matches the 5 approved Meta WABA templates verbatim:
+ * - marshans_order_confirmation (5 params): Name, Order ID, Product, Amount, Payment Status
+ * - marshans_shipping_update     (5 params): Name, Order ID, Courier Partner, Tracking ID, Tracking URL
+ * - marshans_out_for_delivery    (6 params): Name, Order ID, Courier Partner, Tracking ID, Expected Delivery, Tracking URL
+ * - marshans_order_delivered     (4 params): Name, Order ID, Product, Delivered On
+ * - marshans_customer_feedback   (2 params): Name, Feedback URL
+ *
+ * Store 1 (CHIPAKK) format is preserved untouched.
  */
 function buildTemplateBodyParameters(eventType, order, isCustomForge = false, extraData = {}, storeId = null) {
   const sId = parseInt(storeId !== null ? storeId : (order?.store_id ?? 2), 10) === 1 ? 1 : 2;
-  const customerName = resolveCustomerName(order);
-  const orderNumber = String(order.order_number || '');
+  const customerName = sanitizeTemplateParam(resolveCustomerName(order), 'Customer', 100);
+  const orderNumber = sanitizeTemplateParam(order?.order_number, 'ORDER', 64);
   const cfg = getConfig(sId);
   const orderUrl = cfg.orderUrl;
+  const addr = parseShippingAddress(order?.shipping_address);
+
+  // Preserve Store 1 (CHIPAKK) template parameter structure untouched
+  if (sId === 1) {
+    switch (eventType) {
+      case EVENT_TYPES.ORDER_CONFIRMATION: {
+        const orderTotal = formatOrderTotalRupees(order, isCustomForge, sId);
+        const paymentMethod = formatPaymentMethod(order.payment_method, sId);
+        const isCod = String(order.payment_method || '').trim().toUpperCase() === 'COD' && String(order.payment_status || '').toLowerCase() !== 'paid';
+        const paymentStatus = isCod ? 'Cash on Delivery' : 'Paid (CHIPAKK)';
+        return [
+          { type: 'text', text: customerName },
+          { type: 'text', text: orderNumber },
+          { type: 'text', text: orderTotal },
+          { type: 'text', text: paymentMethod },
+          { type: 'text', text: paymentStatus },
+          { type: 'text', text: orderUrl }
+        ];
+      }
+      case EVENT_TYPES.SHIPPING_UPDATE: {
+        const courier = (extraData.courier || order.courier_name || order.courier || 'CHIPAKK Partner Courier').trim();
+        const trackingNo = (extraData.tracking_no || order.awb_code || order.tracking_no || orderNumber).trim();
+        const trackingUrl = extraData.tracking_url || orderUrl;
+        return [
+          { type: 'text', text: customerName },
+          { type: 'text', text: orderNumber },
+          { type: 'text', text: courier },
+          { type: 'text', text: trackingNo },
+          { type: 'text', text: trackingUrl }
+        ];
+      }
+      case EVENT_TYPES.OUT_FOR_DELIVERY: {
+        const deliveryCity = addr ? (addr.city || addr.state || 'your address') : 'your address';
+        return [
+          { type: 'text', text: customerName },
+          { type: 'text', text: orderNumber },
+          { type: 'text', text: deliveryCity },
+          { type: 'text', text: orderUrl }
+        ];
+      }
+      case EVENT_TYPES.ORDER_DELIVERED: {
+        const deliveryDate = extraData.delivery_date || new Date().toLocaleDateString('en-IN', {
+          day: 'numeric',
+          month: 'short',
+          year: 'numeric'
+        });
+        return [
+          { type: 'text', text: customerName },
+          { type: 'text', text: orderNumber },
+          { type: 'text', text: deliveryDate },
+          { type: 'text', text: orderUrl }
+        ];
+      }
+      case EVENT_TYPES.CUSTOMER_FEEDBACK: {
+        const reviewUrl = cfg.buildReviewUrl(orderNumber);
+        return [
+          { type: 'text', text: customerName },
+          { type: 'text', text: orderNumber },
+          { type: 'text', text: reviewUrl }
+        ];
+      }
+      default:
+        return [
+          { type: 'text', text: customerName },
+          { type: 'text', text: orderNumber }
+        ];
+    }
+  }
+
+  // Store 2 (THE MARSHANS): Match exact Meta Cloud API approved template bodies
+  const rawAwb = String(extraData.tracking_no || order?.awb_code || order?.tracking_no || '').trim();
+  const courier = sanitizeTemplateParam(
+    extraData.courier || order?.courier_name || order?.courier || 'Shiprocket Partner Courier',
+    'Shiprocket Partner Courier',
+    100
+  );
+  const trackingNo = sanitizeTemplateParam(rawAwb || orderNumber, orderNumber, 80);
+  const trackingUrl = sanitizeTemplateParam(
+    extraData.tracking_url ||
+      order?.track_url ||
+      (rawAwb ? `https://shiprocket.co/tracking/${encodeURIComponent(rawAwb)}` : orderUrl),
+    orderUrl,
+    240
+  );
 
   switch (eventType) {
     case EVENT_TYPES.ORDER_CONFIRMATION: {
-      const orderTotal = formatOrderTotalRupees(order, isCustomForge, sId);
-      const paymentMethod = formatPaymentMethod(order.payment_method, sId);
-      const isCod = String(order.payment_method || '').trim().toUpperCase() === 'COD' && String(order.payment_status || '').toLowerCase() !== 'paid';
-      const paymentStatus = isCod ? 'Cash on Delivery' : (sId === 1 ? 'Paid (CHIPAKK)' : 'Paid');
+      const productSummary = resolveOrderProductSummary(order, isCustomForge);
+      const orderTotal = sanitizeTemplateParam(formatOrderTotalRupees(order, isCustomForge, sId), '₹0', 60);
+      const isCod = String(order?.payment_method || '').trim().toUpperCase() === 'COD' && String(order?.payment_status || '').toLowerCase() !== 'paid';
+      const paymentStatus = isCod ? 'Cash on Delivery' : 'Paid';
       return [
         { type: 'text', text: customerName },
         { type: 'text', text: orderNumber },
+        { type: 'text', text: productSummary },
         { type: 'text', text: orderTotal },
-        { type: 'text', text: paymentMethod },
-        { type: 'text', text: paymentStatus },
-        { type: 'text', text: orderUrl }
+        { type: 'text', text: paymentStatus }
       ];
     }
 
     case EVENT_TYPES.SHIPPING_UPDATE: {
-      const courier = (extraData.courier || order.courier_name || order.courier || (sId === 1 ? 'CHIPAKK Partner Courier' : 'Shiprocket Partner Courier')).trim();
-      const trackingNo = (extraData.tracking_no || order.awb_code || order.tracking_no || orderNumber).trim();
-      const trackingUrl = extraData.tracking_url || orderUrl;
       return [
         { type: 'text', text: customerName },
         { type: 'text', text: orderNumber },
@@ -394,37 +552,47 @@ function buildTemplateBodyParameters(eventType, order, isCustomForge = false, ex
     }
 
     case EVENT_TYPES.OUT_FOR_DELIVERY: {
-      let deliveryCity = 'your address';
-      if (order.shipping_address && typeof order.shipping_address === 'object') {
-        deliveryCity = order.shipping_address.city || order.shipping_address.state || 'your address';
-      }
+      const expectedDelivery = sanitizeTemplateParam(
+        extraData.expected_delivery ||
+          order?.pickup_scheduled_date ||
+          order?.etd ||
+          new Date().toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' }),
+        'Today',
+        80
+      );
       return [
         { type: 'text', text: customerName },
         { type: 'text', text: orderNumber },
-        { type: 'text', text: deliveryCity },
-        { type: 'text', text: orderUrl }
+        { type: 'text', text: courier },
+        { type: 'text', text: trackingNo },
+        { type: 'text', text: expectedDelivery },
+        { type: 'text', text: trackingUrl }
       ];
     }
 
     case EVENT_TYPES.ORDER_DELIVERED: {
-      const deliveryDate = extraData.delivery_date || new Date().toLocaleDateString('en-IN', {
-        day: 'numeric',
-        month: 'short',
-        year: 'numeric'
-      });
+      const productSummary = resolveOrderProductSummary(order, isCustomForge);
+      const deliveryDate = sanitizeTemplateParam(
+        extraData.delivery_date || new Date().toLocaleDateString('en-IN', {
+          day: 'numeric',
+          month: 'short',
+          year: 'numeric'
+        }),
+        'Today',
+        80
+      );
       return [
         { type: 'text', text: customerName },
         { type: 'text', text: orderNumber },
-        { type: 'text', text: deliveryDate },
-        { type: 'text', text: orderUrl }
+        { type: 'text', text: productSummary },
+        { type: 'text', text: deliveryDate }
       ];
     }
 
     case EVENT_TYPES.CUSTOMER_FEEDBACK: {
-      const reviewUrl = cfg.buildReviewUrl(orderNumber);
+      const reviewUrl = sanitizeTemplateParam(cfg.buildReviewUrl(orderNumber), `${cfg.storefrontUrl}/review`, 240);
       return [
         { type: 'text', text: customerName },
-        { type: 'text', text: orderNumber },
         { type: 'text', text: reviewUrl }
       ];
     }
@@ -465,6 +633,9 @@ function buildMetaMessagePayload({ recipientPhone, templateName, languageCode, p
  * Executes an HTTPS POST request to Meta Cloud API
  */
 async function callMetaCloudApi(payload, cfg) {
+  if (metaApiTransportOverride) {
+    return metaApiTransportOverride(payload, cfg);
+  }
   return new Promise((resolve, reject) => {
     const postData = JSON.stringify(payload);
     const options = {
@@ -489,7 +660,12 @@ async function callMetaCloudApi(payload, cfg) {
           if (res.statusCode >= 200 && res.statusCode < 300) {
             resolve({ statusCode: res.statusCode, body: parsed });
           } else {
-            const errMsg = parsed?.error?.message || `Meta API returned HTTP ${res.statusCode}`;
+            const metaErr = parsed?.error || {};
+            const codePart = metaErr.code ? `(#${metaErr.code}${metaErr.error_subcode ? `/${metaErr.error_subcode}` : ''}) ` : '';
+            const detailPart = metaErr.error_data?.details ? ` — ${metaErr.error_data.details}` : '';
+            const errMsg = metaErr.message
+              ? `${codePart}${metaErr.message}${detailPart}`.trim()
+              : `Meta API returned HTTP ${res.statusCode}`;
             const err = new Error(errMsg);
             err.statusCode = res.statusCode;
             err.metaResponse = parsed;
@@ -579,9 +755,9 @@ async function dispatchNotification({
     inFlightLocks.add(lockKey);
 
     try {
-      // 3. Database deduplication check
+      // 3. Database deduplication check (treat sent, delivered, and read as already sent)
       const existing = await hasEventBeenRecorded(sId, eventType, numOrderId, isCustomForge);
-      if (existing && (existing.status === 'sent' || existing.status === 'delivered')) {
+      if (existing && ['sent', 'delivered', 'read'].includes(String(existing.status || '').toLowerCase())) {
         return {
           success: true,
           status: 'already_sent',
@@ -591,23 +767,26 @@ async function dispatchNotification({
       }
 
       // 4. Resolve customer recipient phone number
+      const parsedAddr = parseShippingAddress(order.shipping_address);
       const candidatePhone = order.customer_phone ||
-        (order.shipping_address && typeof order.shipping_address === 'object' && (order.shipping_address.phone || order.shipping_address.phoneNumber)) ||
+        (parsedAddr && (parsedAddr.phone || parsedAddr.phoneNumber)) ||
         null;
 
+      const storeCfgForPhoneSkip = getConfig(sId);
       const recipientPhone = resolveWhatsAppRecipientPhone(candidatePhone);
       if (!recipientPhone) {
+        console.warn(`[WhatsApp Service] Skipped ${eventType} for order ${orderNumber} (store ${sId}): PHONE_NUMBER_INVALID_OR_MISSING`);
         await logNotificationRecord({
           storeId: sId,
           orderId: numOrderId,
           orderNumber,
           isCustomForge,
           eventType,
-          recipientPhone: candidatePhone || 'UNKNOWN',
+          recipientPhone: candidatePhone ? 'INVALID' : 'UNKNOWN',
           customerName: resolveCustomerName(order),
-          templateName: getConfig().templates[eventType] || 'unknown',
-          templateLanguage: getConfig().languageCode,
-          templateStatus: getConfig().approvalStatus,
+          templateName: storeCfgForPhoneSkip.templates[eventType] || 'unknown',
+          templateLanguage: storeCfgForPhoneSkip.languageCode,
+          templateStatus: storeCfgForPhoneSkip.approvalStatus,
           status: 'skipped',
           errorMessage: 'Valid Indian mobile phone number not found on order record.'
         });
@@ -621,7 +800,7 @@ async function dispatchNotification({
       }
 
       // 5. Check configuration and gating for this store
-      const cfg = getConfig(sId);
+      const cfg = storeCfgForPhoneSkip;
       const templateName = cfg.templates[eventType];
       const customerName = resolveCustomerName(order);
       const parameters = buildTemplateBodyParameters(eventType, order, isCustomForge, extraData, sId);
@@ -638,6 +817,7 @@ async function dispatchNotification({
         const reasonMsg = cfg.activationState === 'PENDING_APPROVAL'
           ? `Meta template '${templateName}' is in review (${cfg.approvalStatus}). Outbound delivery held.`
           : `WhatsApp notifications are inactive (state: ${cfg.activationState}).`;
+        console.warn(`[WhatsApp Service] Withheld ${eventType} for order ${orderNumber} (store ${sId}): ${reasonMsg}`);
 
         await logNotificationRecord({
           storeId: sId,
@@ -669,6 +849,7 @@ async function dispatchNotification({
       try {
         const apiRes = await callMetaCloudApi(metaPayload, cfg);
         const metaMessageId = apiRes.body?.messages?.[0]?.id || null;
+        console.log(`[WhatsApp Service] Sent ${eventType} (${templateName}) for order ${orderNumber} (store ${sId}, msgId=${metaMessageId || 'none'})`);
 
         await logNotificationRecord({
           storeId: sId,
@@ -695,7 +876,8 @@ async function dispatchNotification({
           template_name: templateName
         };
       } catch (sendErr) {
-        console.error(`[WhatsApp Service Error] Failed to send ${eventType} to ${recipientPhone}:`, sendErr.message);
+        const maskedPhone = `${recipientPhone.slice(0, 4)}****${recipientPhone.slice(-2)}`;
+        console.error(`[WhatsApp Service Error] Failed to send ${eventType} for order ${orderNumber} (${maskedPhone}):`, sendErr.message);
 
         await logNotificationRecord({
           storeId: sId,
@@ -734,8 +916,9 @@ async function dispatchNotification({
 
 /**
  * 1. Order Confirmation Trigger
- * Strictly checks that payment_status is 'paid'.
- * Pending and failed payments MUST NOT receive order confirmation!
+ * Strictly checks that online payment is verified ('paid'), or for Store 2 (THE MARSHANS)
+ * allows confirmed Cash on Delivery ('COD') orders unless failed/cancelled/refunded/expired.
+ * Pending and failed online payments MUST NOT receive order confirmation!
  */
 async function notifyOrderConfirmation({ order, orderId, storeId = 2, isCustomForge = false, paymentUpdated = false }) {
   try {
@@ -746,9 +929,14 @@ async function notifyOrderConfirmation({ order, orderId, storeId = 2, isCustomFo
 
     if (!order) return { success: false, status: 'skipped', reason: 'ORDER_DATA_MISSING' };
 
-    // STRICT PAYMENT REQUIREMENT: Pending or Failed orders NEVER receive order confirmation
     const paymentStatus = String(order.payment_status || '').trim().toLowerCase();
-    if (paymentStatus !== 'paid') {
+    const paymentMethod = String(order.payment_method || '').trim().toUpperCase();
+    const isConfirmedStore2Cod =
+      sId === 2 &&
+      (paymentMethod === 'COD' || paymentMethod === 'CASH ON DELIVERY' || paymentMethod === 'CASH_ON_DELIVERY') &&
+      !['failed', 'cancelled', 'canceled', 'refunded', 'expired'].includes(paymentStatus);
+
+    if (paymentStatus !== 'paid' && !isConfirmedStore2Cod) {
       return {
         success: true,
         status: 'skipped',
@@ -844,8 +1032,9 @@ async function notifyOrderDelivered({ order, orderId, storeId = 2, isCustomForge
       if (order) {
         const scheduledAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
         const customerName = resolveCustomerName(order);
+        const parsedAddr = parseShippingAddress(order.shipping_address);
         const candidatePhone = order.customer_phone ||
-          (order.shipping_address && typeof order.shipping_address === 'object' && (order.shipping_address.phone || order.shipping_address.phoneNumber));
+          (parsedAddr && (parsedAddr.phone || parsedAddr.phoneNumber));
         const recipientPhone = resolveWhatsAppRecipientPhone(candidatePhone);
 
         if (recipientPhone) {
@@ -1378,13 +1567,33 @@ async function handleWebhookEvent({ payload }) {
   return summary;
 }
 
+/**
+ * Safe non-secret readiness summary for /api/health (booleans only, never exposes tokens, IDs, or PII).
+ */
+function describeReadiness(storeId = 2) {
+  const cfg = getConfig(storeId);
+  return {
+    enabled: cfg.isEnabled,
+    template_approval_status: cfg.approvalStatus,
+    credentials_configured: cfg.hasCredentials,
+    waba_id_configured: Boolean(cfg.wabaId),
+    webhook_verify_configured: Boolean(cfg.webhookVerifyToken),
+    app_secret_configured: Boolean(cfg.appSecret),
+    sending_active: cfg.isSendingActive,
+    activation_state: cfg.activationState
+  };
+}
+
 module.exports = {
   EVENT_TYPES,
   STATUS_RANK,
   VALID_WEBHOOK_STATUSES,
   getConfig,
   isSendingActive,
+  describeReadiness,
+  setMetaApiTransportForTest,
   resolveWhatsAppRecipientPhone,
+  resolveOrderProductSummary,
   buildTemplateBodyParameters,
   buildMetaMessagePayload,
   dispatchNotification,

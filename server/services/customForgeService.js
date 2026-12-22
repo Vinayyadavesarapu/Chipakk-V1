@@ -132,6 +132,44 @@ const ALLOWED_PRODUCTION_STATUSES = [
   'cancelled'
 ];
 
+const LADY_JUSTICE_6IN_IMAGE = '/assets/products/custom-forge/6 inches front.png';
+const LADY_JUSTICE_DEFAULT_IMAGE = '/assets/products/custom-forge/name plate front.png';
+
+/**
+ * Resolves a reliable product image URL for Custom Forge items (Store 2).
+ * When custom_forge_products.hero_image_url is NULL/missing or points at the broken
+ * placeholder path, maps Lady Justice SKUs/titles to authentic storefront assets.
+ */
+const resolveCustomForgeProductImage = (itemOrSku = {}, heroImageUrl = null) => {
+  const candidate = (heroImageUrl && typeof heroImageUrl === 'string' ? heroImageUrl.trim() : '') ||
+    (itemOrSku && typeof itemOrSku === 'object'
+      ? String(itemOrSku.hero_image_url || itemOrSku.img || itemOrSku.product_image || itemOrSku.image_url || '').trim()
+      : '');
+
+  if (candidate && candidate !== '/assets/placeholders/product-placeholder.svg') {
+    return candidate;
+  }
+
+  const sku = typeof itemOrSku === 'string'
+    ? itemOrSku.trim().toUpperCase()
+    : String(itemOrSku?.variant_sku_snapshot || itemOrSku?.variant_sku || itemOrSku?.sku || itemOrSku?.slug || '').trim().toUpperCase();
+  const sizeLabel = typeof itemOrSku === 'object'
+    ? String(itemOrSku?.size_label_snapshot || itemOrSku?.size_label || itemOrSku?.finishing || '').trim().toLowerCase()
+    : '';
+  const name = typeof itemOrSku === 'object'
+    ? String(itemOrSku?.product_name_snapshot || itemOrSku?.product_name || itemOrSku?.name || '').trim().toLowerCase()
+    : '';
+
+  if (sku.startsWith('MRSH-CF-LJ') || sku === 'LADY-JUSTICE' || /lady[\s-]*justice/.test(name)) {
+    if (sku === 'MRSH-CF-LJ-6IN' || sku.endsWith('-6IN') || /\b6\s*in/.test(sizeLabel)) {
+      return LADY_JUSTICE_6IN_IMAGE;
+    }
+    return LADY_JUSTICE_DEFAULT_IMAGE;
+  }
+
+  return '/assets/placeholders/product-placeholder.svg';
+};
+
 /**
  * Hardcoded fallback for Lady Justice product & variants if database migration is not yet executed
  */
@@ -143,6 +181,7 @@ const FALLBACK_LADY_JUSTICE = {
   tagline: 'Symbol of Impartial Justice — Precision Crafted',
   description: 'Exquisite additive manufacturing sculpture of Lady Justice, featuring precision balance scales and optional personalized legal nameplate.',
   base_model_sku: 'MRSH-CF-LJ',
+  hero_image_url: LADY_JUSTICE_DEFAULT_IMAGE,
   active: 1,
   variants: [
     {
@@ -363,6 +402,7 @@ const getLadyJusticeProduct = async () => {
 
     return {
       ...product,
+      hero_image_url: resolveCustomForgeProductImage(product, product.hero_image_url),
       variants: variants.map(v => ({
         ...v,
         price_rupees: Math.round(Number(v.price) / 100)
@@ -1150,8 +1190,10 @@ const createCustomForgeOrder = async (orderPayload, firebaseUser, requestStoreId
         orderId,
         storeId: 2,
         isCustomForge: true
-      }).catch(() => {});
-    } catch (_) {}
+      }).catch((waErr) => console.warn(`[WhatsApp CF Order Error] Order ${orderId}:`, waErr.message));
+    } catch (err) {
+      console.warn(`[WhatsApp CF Init Error] Order ${orderId}:`, err.message);
+    }
 
     return createdOrder;
   } catch (error) {
@@ -1194,12 +1236,14 @@ const getCustomForgeOrderByIdInternal = async (orderId, connection = pool) => {
     `SELECT oi.id, oi.order_id, oi.product_id, oi.variant_id, oi.product_name_snapshot,
             oi.variant_sku_snapshot, oi.size_label_snapshot, oi.height_mm_snapshot,
             oi.unit_price, oi.quantity, oi.total_price,
+            p.hero_image_url,
             oc.custom_mode_enabled, oc.customer_name AS engraved_name,
             oc.customer_designation AS engraved_designation,
             ${secondColsSql}
             oc.nameplate_material,
             oc.verification_status
      FROM custom_forge_order_items oi
+     LEFT JOIN custom_forge_products p ON oi.product_id = p.id
      LEFT JOIN custom_forge_order_customizations oc ON oc.order_item_id = oi.id
      WHERE oi.order_id = ?`,
     [order.id]
@@ -1278,19 +1322,25 @@ const getCustomForgeOrderByIdInternal = async (orderId, connection = pool) => {
     label_url: order.label_url || null,
     manifest_url: order.manifest_url || null,
     is_custom_forge: true,
-    items: items.map(it => ({
-      ...it,
-      unit_price_rupees: Math.round(Number(it.unit_price) / 100),
-      total_price_rupees: Math.round(Number(it.total_price) / 100),
-      customization: it.custom_mode_enabled ? {
-        name: it.engraved_name,
-        designation: it.engraved_designation,
-        second_name: it.second_customer_name || null,
-        second_designation: it.second_customer_designation || null,
-        material: it.nameplate_material,
-        status: it.verification_status
-      } : null
-    })),
+    items: items.map(it => {
+      const resolvedImage = resolveCustomForgeProductImage(it, it.hero_image_url);
+      return {
+        ...it,
+        hero_image_url: resolvedImage,
+        img: resolvedImage,
+        product_image: resolvedImage,
+        unit_price_rupees: Math.round(Number(it.unit_price) / 100),
+        total_price_rupees: Math.round(Number(it.total_price) / 100),
+        customization: it.custom_mode_enabled ? {
+          name: it.engraved_name,
+          designation: it.engraved_designation,
+          second_name: it.second_customer_name || null,
+          second_designation: it.second_customer_designation || null,
+          material: it.nameplate_material,
+          status: it.verification_status
+        } : null
+      };
+    }),
     status_history: history
   };
 };
@@ -1623,16 +1673,18 @@ const updateCustomForgeOrderStatus = async (orderId, { status, note } = {}, admi
           orderId: order.id,
           storeId: 2,
           isCustomForge: true
-        }).catch(() => {});
+        }).catch((waErr) => console.warn(`[WhatsApp CF Shipping Error] Order ${order.id}:`, waErr.message));
       } else if (cleanStatus === 'delivered') {
         whatsappNotificationService.notifyOrderDelivered({
           order: updatedOrder,
           orderId: order.id,
           storeId: 2,
           isCustomForge: true
-        }).catch(() => {});
+        }).catch((waErr) => console.warn(`[WhatsApp CF Delivered Error] Order ${order.id}:`, waErr.message));
       }
-    } catch (_) {}
+    } catch (err) {
+      console.warn(`[WhatsApp CF Status Init Error] Order ${order.id}:`, err.message);
+    }
 
     return updatedOrder;
   } catch (error) {
@@ -1747,8 +1799,10 @@ const recordCustomForgePaymentSuccess = async ({
         storeId: 2,
         isCustomForge: true,
         paymentUpdated: true
-      }).catch(() => {});
-    } catch (_) {}
+      }).catch((waErr) => console.warn(`[WhatsApp CF Payment Confirm Error] Order ${order.id}:`, waErr.message));
+    } catch (err) {
+      console.warn(`[WhatsApp CF Payment Confirm Init Error] Order ${order.id}:`, err.message);
+    }
 
     return updatedOrder;
   } catch (err) {
@@ -1882,6 +1936,7 @@ module.exports = {
   ALLOWED_NAMEPLATE_MATERIALS,
   ALLOWED_PRODUCTION_STATUSES,
   FALLBACK_LADY_JUSTICE,
+  resolveCustomForgeProductImage,
   validateCustomization,
   generateUniqueOrderNumber,
   getLadyJusticeProduct,

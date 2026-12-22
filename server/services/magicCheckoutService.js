@@ -1907,6 +1907,38 @@ const persistStore2Order = async ({
 };
 
 /**
+ * Loads full normalized Store 2 order (with items, customer_phone, parsed shipping_address)
+ * and dispatches WhatsApp confirmation non-blocking while surfacing failures in logs.
+ */
+const dispatchStore2WhatsAppConfirmation = async ({ orderId, isCustomForge, fallbackOrder = null, paymentUpdated = false }) => {
+  try {
+    const whatsappNotificationService = require('./whatsappNotificationService');
+    let fullOrder = null;
+    if (isCustomForge) {
+      fullOrder = await customForgeService.getCustomForgeOrderByIdInternal(orderId).catch(() => null);
+    } else {
+      const orderService = require('./orderService');
+      fullOrder = await orderService.getOrderById(orderId, STORE_2_ID).catch(() => null);
+    }
+    const targetOrder = fullOrder || fallbackOrder;
+    const res = await whatsappNotificationService.notifyOrderConfirmation({
+      order: targetOrder,
+      orderId,
+      storeId: STORE_2_ID,
+      isCustomForge: Boolean(isCustomForge),
+      paymentUpdated
+    });
+    if (res && !res.success && res.status !== 'skipped') {
+      console.error(`[WhatsApp Checkout Trigger Failed] Order ${targetOrder?.order_number || orderId}:`, res.error || res.status);
+    }
+    return res;
+  } catch (err) {
+    console.warn(`[WhatsApp Checkout Trigger Error] Order ${orderId}:`, err.message);
+    return null;
+  }
+};
+
+/**
  * Direct Store 2 Checkout Order Creation (Guest OR Logged-In, Prepaid OR COD, Retail OR Custom Forge).
  * Uses authoritative Shiprocket / Store 2 shipping + COD fees without double-charging.
  */
@@ -2099,15 +2131,27 @@ const createStore2DirectOrder = async ({ payload = {}, firebaseUser = null, gues
       isCustomForge: created.is_custom_forge
     }).catch(() => null);
 
-    try {
-      const whatsappNotificationService = require('./whatsappNotificationService');
-      whatsappNotificationService.notifyOrderConfirmation({
-        order: created,
-        orderId: created.id,
-        storeId: STORE_2_ID,
-        isCustomForge: created.is_custom_forge
-      }).catch(() => {});
-    } catch (_) {}
+    dispatchStore2WhatsAppConfirmation({
+      orderId: created.id,
+      isCustomForge: created.is_custom_forge,
+      fallbackOrder: {
+        ...created,
+        store_id: STORE_2_ID,
+        customer_name: buyerName,
+        customer_phone: buyerPhone,
+        shipping_address: {
+          name: recipientName,
+          phone: cleanPhoneCheck.phone,
+          email: buyerEmail,
+          city,
+          state,
+          pincode: cleanPin
+        },
+        items: snapshot.items
+      }
+    }).catch((waErr) => {
+      console.warn(`[WhatsApp Direct COD Error] Order ${created.order_number}:`, waErr.message);
+    });
 
     if (firebaseUser?.uid || guestSessionId) {
       const field = firebaseUser?.uid ? 'customer_uid = ?' : 'session_id = ?';
@@ -2303,16 +2347,21 @@ const verifyStore2DirectPayment = async ({
 
   await syncOrderToShiprocket({ orderId: order.id, isCustomForge }).catch(() => {});
 
-  try {
-    const whatsappNotificationService = require('./whatsappNotificationService');
-    whatsappNotificationService.notifyOrderConfirmation({
-      order,
+  if (!isCustomForge) {
+    dispatchStore2WhatsAppConfirmation({
       orderId: order.id,
-      storeId: STORE_2_ID,
-      isCustomForge,
+      isCustomForge: false,
+      fallbackOrder: {
+        ...order,
+        store_id: STORE_2_ID,
+        payment_status: 'paid',
+        payment_method: 'RAZORPAY'
+      },
       paymentUpdated: true
-    }).catch(() => {});
-  } catch (_) {}
+    }).catch((waErr) => {
+      console.warn(`[WhatsApp Direct Prepaid Error] Order ${order.order_number}:`, waErr.message);
+    });
+  }
 
   return {
     success: true,
@@ -2600,16 +2649,17 @@ const finalizeMagicCheckoutOrder = async ({
 
   await syncOrderToShiprocket({ orderId: finalized.id, isCustomForge: finalized.is_custom_forge }).catch(() => {});
 
-  try {
-    const whatsappNotificationService = require('./whatsappNotificationService');
-    whatsappNotificationService.notifyOrderConfirmation({
-      order: finalized,
-      orderId: finalized.id,
-      storeId: STORE_2_ID,
-      isCustomForge: finalized.is_custom_forge,
-      paymentUpdated: finalized.payment_status === 'paid'
-    }).catch(() => {});
-  } catch (_) {}
+  dispatchStore2WhatsAppConfirmation({
+    orderId: finalized.id,
+    isCustomForge: finalized.is_custom_forge,
+    fallbackOrder: {
+      ...finalized,
+      store_id: STORE_2_ID
+    },
+    paymentUpdated: finalized.payment_status === 'paid'
+  }).catch((waErr) => {
+    console.warn(`[WhatsApp Magic Checkout Error] Order ${finalized.order_number}:`, waErr.message);
+  });
 
   return {
     found: true,
@@ -2705,24 +2755,53 @@ const handleShiprocketWebhook = async (payload = {}, headerToken = '') => {
     );
   }
 
-  // Trigger Store 2 WhatsApp milestone update non-blocking
-  try {
-    const whatsappNotificationService = require('./whatsappNotificationService');
-    const isCf = targetTable === 'custom_forge_orders';
-    if (norm.shippingState === 'out_for_delivery') {
-      whatsappNotificationService.notifyOutForDelivery({ order: orderRow, orderId: orderRow.id, storeId: 2, isCustomForge: isCf }).catch(() => {});
-    } else if (norm.shippingState === 'delivered') {
-      whatsappNotificationService.notifyOrderDelivered({ order: orderRow, orderId: orderRow.id, storeId: 2, isCustomForge: isCf }).catch(() => {});
-    } else if (norm.shippingState === 'in_transit' && awbCode) {
-      whatsappNotificationService.notifyShippingUpdate({
-        order: orderRow,
-        orderId: orderRow.id,
-        storeId: 2,
-        isCustomForge: isCf,
-        trackingInfo: { courier: courierName, tracking_no: awbCode }
-      }).catch(() => {});
+  // Trigger Store 2 WhatsApp milestone update non-blocking (hydrate full order for item names & parsed address)
+  (async () => {
+    try {
+      const whatsappNotificationService = require('./whatsappNotificationService');
+      const isCf = targetTable === 'custom_forge_orders';
+      let hydratedOrder = null;
+      if (isCf) {
+        hydratedOrder = await customForgeService.getCustomForgeOrderByIdInternal(orderRow.id).catch(() => null);
+      } else {
+        const orderService = require('./orderService');
+        hydratedOrder = await orderService.getOrderById(orderRow.id, STORE_2_ID).catch(() => null);
+      }
+      const targetOrder = hydratedOrder || orderRow;
+      const trackUrl = awbCode ? `https://shiprocket.co/tracking/${encodeURIComponent(awbCode)}` : undefined;
+      if (norm.shippingState === 'out_for_delivery') {
+        await whatsappNotificationService.notifyOutForDelivery({
+          order: targetOrder,
+          orderId: orderRow.id,
+          storeId: 2,
+          isCustomForge: isCf,
+          extraData: {
+            courier: courierName,
+            tracking_no: awbCode,
+            expected_delivery: payload.etd || orderRow.pickup_scheduled_date || 'Today',
+            tracking_url: trackUrl
+          }
+        });
+      } else if (norm.shippingState === 'delivered') {
+        await whatsappNotificationService.notifyOrderDelivered({
+          order: targetOrder,
+          orderId: orderRow.id,
+          storeId: 2,
+          isCustomForge: isCf
+        });
+      } else if (norm.shippingState === 'in_transit' && awbCode) {
+        await whatsappNotificationService.notifyShippingUpdate({
+          order: targetOrder,
+          orderId: orderRow.id,
+          storeId: 2,
+          isCustomForge: isCf,
+          trackingInfo: { courier: courierName, tracking_no: awbCode, tracking_url: trackUrl }
+        });
+      }
+    } catch (waErr) {
+      console.warn(`[WhatsApp Shiprocket Webhook Error] Order ${orderRow.order_number}:`, waErr.message);
     }
-  } catch (_) {}
+  })();
 
   return {
     updated: true,
@@ -2774,42 +2853,71 @@ const getCheckoutConfirmationOrder = async ({ orderNumber, firebaseUser = null, 
   let items = [];
   if (isCf) {
     const [cfItems] = await pool.execute(
-      `SELECT i.*, c.custom_mode_enabled, c.customer_name AS c_name, c.customer_designation AS c_desig,
+      `SELECT i.*, p.hero_image_url, c.custom_mode_enabled, c.customer_name AS c_name, c.customer_designation AS c_desig,
               c.second_customer_name AS c_sec_name, c.second_customer_designation AS c_sec_desig,
               c.nameplate_material AS c_mat
        FROM custom_forge_order_items i
+       LEFT JOIN custom_forge_products p ON i.product_id = p.id
        LEFT JOIN custom_forge_order_customizations c ON c.order_item_id = i.id
        WHERE i.order_id = ?`,
       [order.id]
     );
-    items = (cfItems || []).map((it) => ({
-      id: it.id,
-      name: it.product_name_snapshot || 'Lady Justice',
-      edition: it.size_label_snapshot,
-      quantity: it.quantity || 1,
-      price: Math.round((parseInt(it.unit_price, 10) || 0) / 100),
-      total_price: Math.round((parseInt(it.total_price, 10) || 0) / 100),
-      nameplate_material: it.c_mat || '',
-      customization: it.custom_mode_enabled
-        ? {
-            custom_mode_enabled: true,
-            name: it.c_name,
-            designation: it.c_desig,
-            second_name: it.c_sec_name,
-            second_designation: it.c_sec_desig,
-            material: it.c_mat
-          }
-        : null
-    }));
+    items = (cfItems || []).map((it) => {
+      const resolvedImage = customForgeService.resolveCustomForgeProductImage(it, it.hero_image_url);
+      return {
+        id: it.id,
+        name: it.product_name_snapshot || 'Lady Justice',
+        product_name: it.product_name_snapshot || 'Lady Justice',
+        sku: it.variant_sku_snapshot || '',
+        edition: it.size_label_snapshot,
+        size_label: it.size_label_snapshot,
+        quantity: it.quantity || 1,
+        price: Math.round((parseInt(it.unit_price, 10) || 0) / 100),
+        total_price: Math.round((parseInt(it.total_price, 10) || 0) / 100),
+        img: resolvedImage,
+        product_image: resolvedImage,
+        image_url: resolvedImage,
+        nameplate_material: it.c_mat || '',
+        customization: it.custom_mode_enabled
+          ? {
+              custom_mode_enabled: true,
+              name: it.c_name,
+              designation: it.c_desig,
+              second_name: it.c_sec_name,
+              second_designation: it.c_sec_desig,
+              material: it.c_mat
+            }
+          : null
+      };
+    });
   } else {
-    const [retItems] = await pool.execute('SELECT * FROM order_items WHERE order_id = ?', [order.id]);
-    items = (retItems || []).map((it) => ({
-      id: it.id,
-      name: it.product_name,
-      quantity: it.quantity || 1,
-      price: Math.round((parseInt(it.unit_price, 10) || 0) / 100),
-      total_price: Math.round((parseInt(it.total_price, 10) || 0) / 100)
-    }));
+    const oiCols = await tableHasColumns('order_items', ['marshans_product_id'], pool);
+    const [retItems] = await pool.execute(
+      `SELECT oi.*,
+              COALESCE(
+                ${oiCols.marshans_product_id ? '(SELECT image_url FROM marshans_product_images WHERE product_id = oi.marshans_product_id ORDER BY is_primary DESC, sort_order ASC, id ASC LIMIT 1),' : ''}
+                (SELECT image_url FROM product_images WHERE product_id = oi.product_id ORDER BY is_primary DESC, sort_order ASC, id ASC LIMIT 1),
+                NULL
+              ) AS product_image
+       FROM order_items oi
+       WHERE oi.order_id = ?`,
+      [order.id]
+    );
+    items = (retItems || []).map((it) => {
+      const resolvedImage = it.product_image || it.img || it.image_url || customForgeService.resolveCustomForgeProductImage(it);
+      return {
+        id: it.id,
+        name: it.product_name,
+        product_name: it.product_name,
+        sku: it.sku || '',
+        quantity: it.quantity || 1,
+        price: Math.round((parseInt(it.unit_price, 10) || 0) / 100),
+        total_price: Math.round((parseInt(it.total_price, 10) || 0) / 100),
+        img: resolvedImage,
+        product_image: resolvedImage,
+        image_url: resolvedImage
+      };
+    });
   }
 
   return {

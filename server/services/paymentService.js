@@ -617,8 +617,10 @@ const verifyPayment = async (params, firebaseUser, reqStoreId) => {
         storeId: 2,
         isCustomForge: true,
         paymentUpdated: true
-      }).catch(() => {});
-    } catch (_) {}
+      }).catch((waErr) => console.warn(`[WhatsApp CF Verify Error] Order ${order.id}:`, waErr.message));
+    } catch (err) {
+      console.warn(`[WhatsApp CF Verify Init Error] Order ${order.id}:`, err.message);
+    }
 
     return {
       success: true,
@@ -678,8 +680,10 @@ const verifyPayment = async (params, firebaseUser, reqStoreId) => {
         storeId: orderStoreId,
         isCustomForge: false,
         paymentUpdated: true
-      }).catch(() => {});
-    } catch (_) {}
+      }).catch((waErr) => console.warn(`[WhatsApp Retail Verify Error] Order ${order.id}:`, waErr.message));
+    } catch (err) {
+      console.warn(`[WhatsApp Retail Verify Init Error] Order ${order.id}:`, err.message);
+    }
   }
 
   // Sync Store 2 retail paid orders to Shiprocket idempotently (Store 1 untouched)
@@ -904,8 +908,10 @@ const handleWebhook = async (rawBody, signatureHeader) => {
           storeId: 2,
           isCustomForge: true,
           paymentUpdated: true
-        }).catch(() => {});
-      } catch (_) {}
+        }).catch((waErr) => console.warn(`[WhatsApp CF Webhook Confirm Error] Order ${order.id}:`, waErr.message));
+      } catch (err) {
+        console.warn(`[WhatsApp CF Webhook Confirm Init Error] Order ${order.id}:`, err.message);
+      }
 
       return { status: 'reconciled', order_number: order.order_number, payment_status: 'paid' };
     }
@@ -962,8 +968,10 @@ const handleWebhook = async (rawBody, signatureHeader) => {
             storeId: webhookStoreId,
             isCustomForge: false,
             paymentUpdated: true
-          }).catch(() => {});
-        } catch (_) {}
+          }).catch((waErr) => console.warn(`[WhatsApp Retail Webhook Confirm Error] Order ${order.id}:`, waErr.message));
+        } catch (err) {
+          console.warn(`[WhatsApp Retail Webhook Confirm Init Error] Order ${order.id}:`, err.message);
+        }
       }
       if (webhookStoreId === 2) {
         try {

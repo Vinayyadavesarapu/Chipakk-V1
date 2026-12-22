@@ -759,23 +759,25 @@ const updateOrderStatus = async (id, status, options = {}) => {
             courier: updatedOrder.courier,
             tracking_no: updatedOrder.tracking_no
           }
-        }).catch(() => {});
+        }).catch((waErr) => console.warn(`[WhatsApp Status Shipped Error] Order ${numId}:`, waErr.message));
       } else if (normalizedStatus === 'OUT_FOR_DELIVERY') {
         whatsappNotificationService.notifyOutForDelivery({
           order: updatedOrder,
           orderId: numId,
           storeId: notifyStoreId,
           isCustomForge: false
-        }).catch(() => {});
+        }).catch((waErr) => console.warn(`[WhatsApp Status OutForDelivery Error] Order ${numId}:`, waErr.message));
       } else if (normalizedStatus === 'DELIVERED') {
         whatsappNotificationService.notifyOrderDelivered({
           order: updatedOrder,
           orderId: numId,
           storeId: notifyStoreId,
           isCustomForge: false
-        }).catch(() => {});
+        }).catch((waErr) => console.warn(`[WhatsApp Status Delivered Error] Order ${numId}:`, waErr.message));
       }
-    } catch (_) {}
+    } catch (err) {
+      console.warn(`[WhatsApp Status Update Init Error] Order ${numId}:`, err.message);
+    }
   }
 
   return updatedOrder;
@@ -836,8 +838,10 @@ const updateOrderShipping = async (id, shippingData = {}, storeId = null) => {
           courier: safeCourier,
           tracking_no: safeTrackingNo
         }
-      }).catch(() => {});
-    } catch (_) {}
+      }).catch((waErr) => console.warn(`[WhatsApp Shipping Update Error] Order ${numId}:`, waErr.message));
+    } catch (err) {
+      console.warn(`[WhatsApp Shipping Update Init Error] Order ${numId}:`, err.message);
+    }
   }
 
   return updatedOrder;
@@ -1672,8 +1676,10 @@ const createCustomerOrder = async (orderPayload, firebaseUser) => {
           orderId,
           storeId: activeStoreId,
           isCustomForge: false
-        }).catch(() => {});
-      } catch (_) {}
+        }).catch((waErr) => console.warn(`[WhatsApp Order Create Error] Order ${orderId}:`, waErr.message));
+      } catch (err) {
+        console.warn(`[WhatsApp Order Create Init Error] Order ${orderId}:`, err.message);
+      }
     }
 
     return createdOrder;
@@ -1766,24 +1772,25 @@ const normalizeCustomForgeOrder = (cfOrder) => {
       } : null);
       const mat = it.nameplate_material || (customData ? customData.material : null) || (it.custom_mode_enabled ? 'Custom Nameplate' : null);
 
-      return {
-        id: it.id,
-        order_id: it.order_id || cfOrder.id,
-        product_id: it.product_id,
-        variant_id: it.variant_id,
-        product_name: prodName,
-        name: prodName,
-        sku,
-        size_label: sizeLabel,
-        finishing: sizeLabel,
-        height_mm: it.height_mm_snapshot || it.height_mm || null,
-        unit_price: parseInt(it.unit_price, 10) || 0,
-        quantity: parseInt(it.quantity, 10) || 1,
-        total_price: parseInt(it.total_price, 10) || 0,
-        unit_price_rupees: it.unit_price_rupees !== undefined ? it.unit_price_rupees : Math.round((parseInt(it.unit_price, 10) || 0) / 100),
-        total_price_rupees: it.total_price_rupees !== undefined ? it.total_price_rupees : Math.round((parseInt(it.total_price, 10) || 0) / 100),
-        img: it.hero_image_url || it.img || it.product_image || '/assets/placeholders/product-placeholder.svg',
-        product_image: it.hero_image_url || it.product_image || it.img || '/assets/placeholders/product-placeholder.svg',
+        const resolvedImg = customForgeService.resolveCustomForgeProductImage(it, it.hero_image_url);
+        return {
+          id: it.id,
+          order_id: it.order_id || cfOrder.id,
+          product_id: it.product_id,
+          variant_id: it.variant_id,
+          product_name: prodName,
+          name: prodName,
+          sku,
+          size_label: sizeLabel,
+          finishing: sizeLabel,
+          height_mm: it.height_mm_snapshot || it.height_mm || null,
+          unit_price: parseInt(it.unit_price, 10) || 0,
+          quantity: parseInt(it.quantity, 10) || 1,
+          total_price: parseInt(it.total_price, 10) || 0,
+          unit_price_rupees: it.unit_price_rupees !== undefined ? it.unit_price_rupees : Math.round((parseInt(it.unit_price, 10) || 0) / 100),
+          total_price_rupees: it.total_price_rupees !== undefined ? it.total_price_rupees : Math.round((parseInt(it.total_price, 10) || 0) / 100),
+          img: resolvedImg,
+          product_image: resolvedImg,
         material: mat,
         nameplate_material: it.nameplate_material || (customData ? customData.material : null),
         customization: customData,
@@ -2405,6 +2412,7 @@ const getCustomerOrders = async (firebaseUserOrUid, { limit = 20, offset = 0, st
             status: it.verification_status
           } : null;
 
+          const resolvedCfImg = customForgeService.resolveCustomForgeProductImage(it, it.hero_image_url);
           cfItemsByOrderId[it.order_id].push({
             id: it.id,
             order_id: it.order_id,
@@ -2421,8 +2429,8 @@ const getCustomerOrders = async (firebaseUserOrUid, { limit = 20, offset = 0, st
             total_price: it.total_price,
             unit_price_rupees: Math.round(Number(it.unit_price) / 100),
             total_price_rupees: Math.round(Number(it.total_price) / 100),
-            img: it.hero_image_url || '/assets/placeholders/product-placeholder.svg',
-            product_image: it.hero_image_url || '/assets/placeholders/product-placeholder.svg',
+            img: resolvedCfImg,
+            product_image: resolvedCfImg,
             material: it.nameplate_material || (customData ? customData.material : null) || (it.custom_mode_enabled ? 'Custom Nameplate' : null),
             nameplate_material: it.nameplate_material || (customData ? customData.material : null),
             customization: customData,

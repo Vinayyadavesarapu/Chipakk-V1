@@ -25,13 +25,24 @@ const getHealth = async (req, res) => {
     };
   } catch (_) { payment_gateway = null; }
 
+  // WhatsApp readiness per store: booleans and env state ONLY (zero tokens, IDs, or PII)
+  let whatsapp = null;
+  try {
+    const whatsappNotificationService = require('../services/whatsappNotificationService');
+    whatsapp = {
+      chipakk: whatsappNotificationService.describeReadiness(1),
+      marshans: whatsappNotificationService.describeReadiness(2)
+    };
+  } catch (_) { whatsapp = null; }
+
   const data = {
     service: 'CHIPAKK API',
     status: 'online',
     environment: process.env.NODE_ENV || 'development',
     uploads: describeUploads(),
     tax,
-    payment_gateway
+    payment_gateway,
+    whatsapp
   };
 
   if (req.query.diagnostic === 'true' || req.query.file) {

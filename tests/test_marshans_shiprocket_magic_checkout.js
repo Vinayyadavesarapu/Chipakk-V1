@@ -11,6 +11,12 @@ const shiprocketService = require('../server/services/shiprocketService');
 const addressService = require('../server/services/addressService');
 const magicCheckoutService = require('../server/services/magicCheckoutService');
 const magicCheckoutController = require('../server/controllers/magicCheckoutController');
+const whatsappNotificationService = require('../server/services/whatsappNotificationService');
+
+whatsappNotificationService.setMetaApiTransportForTest(async () => ({
+  statusCode: 200,
+  body: { messages: [{ id: 'wamid.mock_shiprocket_suite' }] }
+}));
 
 const makeMockRes = () => {
   const out = { statusCode: 200, body: null };
