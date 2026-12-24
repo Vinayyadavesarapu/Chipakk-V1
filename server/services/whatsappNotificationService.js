@@ -33,8 +33,12 @@ const crypto = require('crypto');
 const { pool } = require('../config/database');
 const { normalizeIndianPhoneNumber } = require('../utils/phoneUtils');
 
-// Supported Store IDs sharing the Meta Cloud API number (1 = CHIPAKK, 2 = THE MARSHANS)
+// Supported Store IDs (Store 1 requires explicit independent CHIPAKK_WHATSAPP_* config and defaults to disabled)
 const SUPPORTED_WHATSAPP_STORES = new Set([1, 2]);
+
+// Verified Meta Graph API versions (empirically checked read-only: v21.0..v27.0 supported; v28.0 unsupported)
+const DEFAULT_GRAPH_API_VERSION = 'v21.0';
+const SUPPORTED_GRAPH_API_VERSIONS = new Set(['v21.0', 'v22.0', 'v23.0', 'v24.0', 'v25.0', 'v26.0', 'v27.0']);
 
 // Supported Event Types
 const EVENT_TYPES = {
@@ -52,9 +56,10 @@ const inFlightLocks = new Set();
 const MAX_WEBHOOK_EVENT_CACHE_SIZE = 2000;
 const processedWebhookEvents = new Map();
 
-// Valid status transitions (failed may follow sent/delivered, never overwrite read)
+// Valid status transitions (failed may follow queued/sent/delivered, never overwrite read)
 const STATUS_RANK = {
   queued: 0,
+  accepted: 0,
   scheduled: 0,
   gated: 0,
   skipped: 0,
@@ -64,6 +69,24 @@ const STATUS_RANK = {
   failed: 3
 };
 const VALID_WEBHOOK_STATUSES = new Set(['sent', 'delivered', 'read', 'failed']);
+
+/**
+ * Validates and resolves the Meta Graph API version, safely falling back to v21.0.
+ */
+function resolveGraphApiVersion(rawVersion) {
+  if (rawVersion === undefined || rawVersion === null || String(rawVersion).trim() === '') {
+    return DEFAULT_GRAPH_API_VERSION;
+  }
+  let clean = String(rawVersion).trim().toLowerCase();
+  if (/^\d+\.\d+$/.test(clean)) {
+    clean = `v${clean}`;
+  }
+  if (SUPPORTED_GRAPH_API_VERSIONS.has(clean)) {
+    return clean;
+  }
+  console.warn(`[WhatsApp Config] Unsupported Graph API version '${rawVersion}'. Falling back to ${DEFAULT_GRAPH_API_VERSION}.`);
+  return DEFAULT_GRAPH_API_VERSION;
+}
 
 /**
  * Builds the unique lock key for an event
@@ -98,20 +121,72 @@ function resolveStoreMeta(storeId = 2) {
 }
 
 /**
- * Resolves current WhatsApp configuration from environment variables (supports Store 1 & Store 2)
+ * Resolves current WhatsApp configuration from environment variables with strict Store 1 / Store 2 isolation.
+ * Store ID 1 (CHIPAKK) NEVER inherits credentials, toggles, approval state, or templates from Store ID 2 (THE MARSHANS).
  */
 function getConfig(storeId = 2) {
   const sId = parseInt(storeId, 10) === 1 ? 1 : 2;
   const storeMeta = resolveStoreMeta(sId);
 
-  const marshansEnabled = process.env.MARSHANS_WHATSAPP_ENABLED === 'true' || process.env.MARSHANS_WHATSAPP_ENABLED === true;
-  const rawChipakkToggle = process.env.CHIPAKK_WHATSAPP_ENABLED;
-  // Store 1 inherits active shared sending unless explicitly set to 'false'
-  const chipakkEnabled = rawChipakkToggle === undefined || rawChipakkToggle === ''
-    ? marshansEnabled
-    : (rawChipakkToggle === 'true' || rawChipakkToggle === true);
-  const isEnabled = sId === 1 ? chipakkEnabled : marshansEnabled;
+  if (sId === 1) {
+    const isEnabled = process.env.CHIPAKK_WHATSAPP_ENABLED === 'true' || process.env.CHIPAKK_WHATSAPP_ENABLED === true;
+    const rawApproval = (process.env.CHIPAKK_WHATSAPP_TEMPLATE_APPROVAL_STATUS || 'PENDING').trim().toUpperCase();
+    const isApproved = rawApproval === 'APPROVED';
 
+    const phoneNumberId = (process.env.CHIPAKK_WHATSAPP_PHONE_NUMBER_ID || '').trim();
+    const accessToken = (process.env.CHIPAKK_WHATSAPP_ACCESS_TOKEN || '').trim();
+    const wabaId = (process.env.CHIPAKK_WHATSAPP_WABA_ID || process.env.CHIPAKK_WHATSAPP_BUSINESS_ACCOUNT_ID || '').trim();
+    const webhookVerifyToken = (process.env.CHIPAKK_WHATSAPP_WEBHOOK_VERIFY_TOKEN || '').trim();
+    const appSecret = (process.env.CHIPAKK_WHATSAPP_APP_SECRET || '').trim();
+    const languageCode = (process.env.CHIPAKK_WHATSAPP_TEMPLATE_LANG || 'en').trim();
+    const graphApiVersion = resolveGraphApiVersion(
+      process.env.CHIPAKK_WHATSAPP_GRAPH_API_VERSION || process.env.CHIPAKK_WHATSAPP_API_VERSION
+    );
+
+    const templates = {
+      [EVENT_TYPES.ORDER_CONFIRMATION]: (process.env.CHIPAKK_WHATSAPP_TEMPLATE_ORDER_CONFIRMATION || '').trim(),
+      [EVENT_TYPES.SHIPPING_UPDATE]: (process.env.CHIPAKK_WHATSAPP_TEMPLATE_SHIPPING_UPDATE || '').trim(),
+      [EVENT_TYPES.OUT_FOR_DELIVERY]: (process.env.CHIPAKK_WHATSAPP_TEMPLATE_OUT_FOR_DELIVERY || '').trim(),
+      [EVENT_TYPES.ORDER_DELIVERED]: (process.env.CHIPAKK_WHATSAPP_TEMPLATE_ORDER_DELIVERED || '').trim(),
+      [EVENT_TYPES.CUSTOMER_FEEDBACK]: (process.env.CHIPAKK_WHATSAPP_TEMPLATE_CUSTOMER_FEEDBACK || '').trim()
+    };
+
+    const hasCredentials = Boolean(phoneNumberId && accessToken);
+    const isSendingActive = isEnabled && isApproved && hasCredentials;
+
+    let activationState = 'ACTIVE';
+    if (!isEnabled) {
+      activationState = 'DISABLED';
+    } else if (!hasCredentials) {
+      activationState = 'CREDENTIALS_MISSING';
+    } else if (!isApproved) {
+      activationState = 'PENDING_APPROVAL';
+    }
+
+    return {
+      storeId: 1,
+      storeName: storeMeta.storeName,
+      isEnabled,
+      approvalStatus: rawApproval,
+      isApproved,
+      hasCredentials,
+      isSendingActive,
+      activationState,
+      phoneNumberId,
+      accessToken,
+      wabaId,
+      webhookVerifyToken,
+      appSecret,
+      languageCode,
+      graphApiVersion,
+      storefrontUrl: storeMeta.storefrontUrl,
+      orderUrl: storeMeta.orderUrl,
+      buildReviewUrl: storeMeta.buildReviewUrl,
+      templates
+    };
+  }
+
+  const isEnabled = process.env.MARSHANS_WHATSAPP_ENABLED === 'true' || process.env.MARSHANS_WHATSAPP_ENABLED === true;
   const rawApproval = (process.env.MARSHANS_WHATSAPP_TEMPLATE_APPROVAL_STATUS || 'PENDING').trim().toUpperCase();
   const isApproved = rawApproval === 'APPROVED';
 
@@ -120,28 +195,18 @@ function getConfig(storeId = 2) {
   const wabaId = (process.env.MARSHANS_WHATSAPP_WABA_ID || process.env.MARSHANS_WHATSAPP_BUSINESS_ACCOUNT_ID || '').trim();
   const webhookVerifyToken = (process.env.MARSHANS_WHATSAPP_WEBHOOK_VERIFY_TOKEN || '').trim();
   const appSecret = (process.env.MARSHANS_WHATSAPP_APP_SECRET || '').trim();
-  const languageCode = (
-    (sId === 1 && process.env.CHIPAKK_WHATSAPP_TEMPLATE_LANG) ||
-    process.env.MARSHANS_WHATSAPP_TEMPLATE_LANG ||
-    'en'
-  ).trim();
-  const storefrontUrl = storeMeta.storefrontUrl;
+  const languageCode = (process.env.MARSHANS_WHATSAPP_TEMPLATE_LANG || 'en').trim();
+  const graphApiVersion = resolveGraphApiVersion(
+    process.env.MARSHANS_WHATSAPP_GRAPH_API_VERSION || process.env.MARSHANS_WHATSAPP_API_VERSION
+  );
 
-  const sharedTemplates = {
+  const templates = {
     [EVENT_TYPES.ORDER_CONFIRMATION]: (process.env.MARSHANS_WHATSAPP_TEMPLATE_ORDER_CONFIRMATION || process.env.MARSHANS_WHATSAPP_TEMPLATE_NAME || 'marshans_order_confirmation').trim(),
     [EVENT_TYPES.SHIPPING_UPDATE]: (process.env.MARSHANS_WHATSAPP_TEMPLATE_SHIPPING_UPDATE || 'marshans_shipping_update').trim(),
     [EVENT_TYPES.OUT_FOR_DELIVERY]: (process.env.MARSHANS_WHATSAPP_TEMPLATE_OUT_FOR_DELIVERY || 'marshans_out_for_delivery').trim(),
     [EVENT_TYPES.ORDER_DELIVERED]: (process.env.MARSHANS_WHATSAPP_TEMPLATE_ORDER_DELIVERED || 'marshans_order_delivered').trim(),
     [EVENT_TYPES.CUSTOMER_FEEDBACK]: (process.env.MARSHANS_WHATSAPP_TEMPLATE_CUSTOMER_FEEDBACK || 'marshans_customer_feedback').trim()
   };
-
-  const templates = sId === 1 ? {
-    [EVENT_TYPES.ORDER_CONFIRMATION]: (process.env.CHIPAKK_WHATSAPP_TEMPLATE_ORDER_CONFIRMATION || sharedTemplates[EVENT_TYPES.ORDER_CONFIRMATION]).trim(),
-    [EVENT_TYPES.SHIPPING_UPDATE]: (process.env.CHIPAKK_WHATSAPP_TEMPLATE_SHIPPING_UPDATE || sharedTemplates[EVENT_TYPES.SHIPPING_UPDATE]).trim(),
-    [EVENT_TYPES.OUT_FOR_DELIVERY]: (process.env.CHIPAKK_WHATSAPP_TEMPLATE_OUT_FOR_DELIVERY || sharedTemplates[EVENT_TYPES.OUT_FOR_DELIVERY]).trim(),
-    [EVENT_TYPES.ORDER_DELIVERED]: (process.env.CHIPAKK_WHATSAPP_TEMPLATE_ORDER_DELIVERED || sharedTemplates[EVENT_TYPES.ORDER_DELIVERED]).trim(),
-    [EVENT_TYPES.CUSTOMER_FEEDBACK]: (process.env.CHIPAKK_WHATSAPP_TEMPLATE_CUSTOMER_FEEDBACK || sharedTemplates[EVENT_TYPES.CUSTOMER_FEEDBACK]).trim()
-  } : sharedTemplates;
 
   const hasCredentials = Boolean(phoneNumberId && accessToken);
   const isSendingActive = isEnabled && isApproved && hasCredentials;
@@ -156,7 +221,7 @@ function getConfig(storeId = 2) {
   }
 
   return {
-    storeId: sId,
+    storeId: 2,
     storeName: storeMeta.storeName,
     isEnabled,
     approvalStatus: rawApproval,
@@ -170,7 +235,8 @@ function getConfig(storeId = 2) {
     webhookVerifyToken,
     appSecret,
     languageCode,
-    storefrontUrl,
+    graphApiVersion,
+    storefrontUrl: storeMeta.storefrontUrl,
     orderUrl: storeMeta.orderUrl,
     buildReviewUrl: storeMeta.buildReviewUrl,
     templates
@@ -637,11 +703,12 @@ async function callMetaCloudApi(payload, cfg) {
     return metaApiTransportOverride(payload, cfg);
   }
   return new Promise((resolve, reject) => {
+    const graphVer = resolveGraphApiVersion(cfg?.graphApiVersion);
     const postData = JSON.stringify(payload);
     const options = {
       hostname: 'graph.facebook.com',
       port: 443,
-      path: `/v21.0/${cfg.phoneNumberId}/messages`,
+      path: `/${graphVer}/${cfg.phoneNumberId}/messages`,
       method: 'POST',
       headers: {
         'Authorization': `Bearer ${cfg.accessToken}`,
@@ -702,13 +769,22 @@ async function dispatchNotification({
   try {
     const sId = parseInt(storeId, 10);
 
-    // 1. Multi-Store Isolation Gate: Only Store 1 (CHIPAKK) and Store 2 (THE MARSHANS)
+    // 1. Multi-Store Isolation Gate: Only Store 2 (THE MARSHANS) or explicitly configured Store 1 (CHIPAKK)
     if (!SUPPORTED_WHATSAPP_STORES.has(sId)) {
       return {
         success: true,
         status: 'skipped',
         reason: 'STORE_ISOLATION_EXCLUDED',
-        message: 'WhatsApp notifications are active only for Store ID 1 (CHIPAKK) and Store ID 2 (THE MARSHANS).'
+        message: 'WhatsApp notifications are not enabled for this store.'
+      };
+    }
+
+    if (sId === 1 && !getConfig(1).isEnabled) {
+      return {
+        success: true,
+        status: 'skipped',
+        reason: 'STORE_ISOLATION_EXCLUDED',
+        message: 'WhatsApp notifications for CHIPAKK (Store ID 1) are disabled.'
       };
     }
 
@@ -755,14 +831,21 @@ async function dispatchNotification({
     inFlightLocks.add(lockKey);
 
     try {
-      // 3. Database deduplication check (treat sent, delivered, and read as already sent)
+      // 3. Database deduplication check: never blindly retry messages already accepted/queued, sent, delivered, or read
       const existing = await hasEventBeenRecorded(sId, eventType, numOrderId, isCustomForge);
-      if (existing && ['sent', 'delivered', 'read'].includes(String(existing.status || '').toLowerCase())) {
+      const existingStatus = existing ? String(existing.status || '').trim().toLowerCase() : '';
+      const alreadyAcceptedOrSent = existing && (
+        ['queued', 'accepted', 'sent', 'delivered', 'read'].includes(existingStatus) ||
+        (Boolean(existing.meta_message_id) && !['failed', 'skipped', 'gated', 'scheduled'].includes(existingStatus))
+      );
+      if (alreadyAcceptedOrSent) {
         return {
           success: true,
           status: 'already_sent',
+          prior_status: existingStatus,
+          delivery_confirmed: existingStatus === 'delivered' || existingStatus === 'read',
           meta_message_id: existing.meta_message_id,
-          message: `Notification for ${eventType} on order ${orderNumber} has already been sent.`
+          message: `Notification for ${eventType} on order ${orderNumber} was already accepted/sent (status: ${existingStatus}).`
         };
       }
 
@@ -802,6 +885,28 @@ async function dispatchNotification({
       // 5. Check configuration and gating for this store
       const cfg = storeCfgForPhoneSkip;
       const templateName = cfg.templates[eventType];
+      if (!templateName) {
+        await logNotificationRecord({
+          storeId: sId,
+          orderId: numOrderId,
+          orderNumber,
+          isCustomForge,
+          eventType,
+          recipientPhone,
+          customerName: resolveCustomerName(order),
+          templateName: 'UNCONFIGURED',
+          templateLanguage: cfg.languageCode,
+          templateStatus: cfg.approvalStatus,
+          status: 'skipped',
+          errorMessage: `No Meta template configured for store ${sId} event ${eventType}.`
+        });
+        return {
+          success: true,
+          status: 'skipped',
+          reason: 'TEMPLATE_NOT_CONFIGURED',
+          message: `No Meta template configured for store ${sId} event ${eventType}.`
+        };
+      }
       const customerName = resolveCustomerName(order);
       const parameters = buildTemplateBodyParameters(eventType, order, isCustomForge, extraData, sId);
       const metaPayload = buildMetaMessagePayload({
@@ -849,7 +954,13 @@ async function dispatchNotification({
       try {
         const apiRes = await callMetaCloudApi(metaPayload, cfg);
         const metaMessageId = apiRes.body?.messages?.[0]?.id || null;
-        console.log(`[WhatsApp Service] Sent ${eventType} (${templateName}) for order ${orderNumber} (store ${sId}, msgId=${metaMessageId || 'none'})`);
+        if (!metaMessageId) {
+          throw new Error('Meta Cloud API returned HTTP 2xx without a messages[0].id acceptance ID.');
+        }
+
+        // Meta HTTP 200 proves API queue acceptance ONLY (not handset delivery).
+        // Webhook status events later transition queued -> sent -> delivered -> read (or failed).
+        console.log(`[WhatsApp Service] Accepted by Meta (${cfg.graphApiVersion}) for ${eventType} (${templateName}) order ${orderNumber} (store ${sId}, msgId=${metaMessageId})`);
 
         await logNotificationRecord({
           storeId: sId,
@@ -864,16 +975,20 @@ async function dispatchNotification({
           templateStatus: cfg.approvalStatus,
           payload: metaPayload,
           metaMessageId,
-          status: 'sent',
-          sentAt: new Date()
+          status: 'queued',
+          errorMessage: null,
+          sentAt: null
         });
 
         return {
           success: true,
-          status: 'sent',
+          status: 'queued',
+          accepted_by_meta: true,
+          delivery_confirmed: false,
           meta_message_id: metaMessageId,
           recipient: recipientPhone,
-          template_name: templateName
+          template_name: templateName,
+          graph_api_version: cfg.graphApiVersion
         };
       } catch (sendErr) {
         const maskedPhone = `${recipientPhone.slice(0, 4)}****${recipientPhone.slice(-2)}`;
@@ -926,6 +1041,9 @@ async function notifyOrderConfirmation({ order, orderId, storeId = 2, isCustomFo
     if (!SUPPORTED_WHATSAPP_STORES.has(sId)) {
       return { success: true, status: 'skipped', reason: 'STORE_ISOLATION_EXCLUDED' };
     }
+    if (sId === 1 && !getConfig(1).isEnabled) {
+      return { success: true, status: 'skipped', reason: 'STORE_ISOLATION_EXCLUDED' };
+    }
 
     if (!order) return { success: false, status: 'skipped', reason: 'ORDER_DATA_MISSING' };
 
@@ -968,6 +1086,9 @@ async function notifyShippingUpdate({ order, orderId, storeId = 2, isCustomForge
     if (!SUPPORTED_WHATSAPP_STORES.has(sId)) {
       return { success: true, status: 'skipped', reason: 'STORE_ISOLATION_EXCLUDED' };
     }
+    if (sId === 1 && !getConfig(1).isEnabled) {
+      return { success: true, status: 'skipped', reason: 'STORE_ISOLATION_EXCLUDED' };
+    }
 
     return dispatchNotification({
       order,
@@ -985,21 +1106,27 @@ async function notifyShippingUpdate({ order, orderId, storeId = 2, isCustomForge
 
 /**
  * 3. Out for Delivery Trigger
- * Triggered when courier or Admin confirms out for delivery
+ * Triggered when courier or Admin confirms out for delivery (forwards Shiprocket extraData)
  */
-async function notifyOutForDelivery({ order, orderId, storeId = 2, isCustomForge = false }) {
+async function notifyOutForDelivery({ order, orderId, storeId = 2, isCustomForge = false, extraData = {}, trackingInfo = null }) {
   try {
     const sId = parseInt(storeId, 10);
     if (!SUPPORTED_WHATSAPP_STORES.has(sId)) {
       return { success: true, status: 'skipped', reason: 'STORE_ISOLATION_EXCLUDED' };
     }
+    if (sId === 1 && !getConfig(1).isEnabled) {
+      return { success: true, status: 'skipped', reason: 'STORE_ISOLATION_EXCLUDED' };
+    }
+
+    const forwardExtra = trackingInfo && typeof trackingInfo === 'object' ? trackingInfo : (extraData || {});
 
     return dispatchNotification({
       order,
       orderId,
       storeId: sId,
       isCustomForge,
-      eventType: EVENT_TYPES.OUT_FOR_DELIVERY
+      eventType: EVENT_TYPES.OUT_FOR_DELIVERY,
+      extraData: forwardExtra
     });
   } catch (err) {
     console.warn('[WhatsApp notifyOutForDelivery Non-blocking Error]', err.message);
@@ -1015,6 +1142,9 @@ async function notifyOrderDelivered({ order, orderId, storeId = 2, isCustomForge
   try {
     const sId = parseInt(storeId, 10);
     if (!SUPPORTED_WHATSAPP_STORES.has(sId)) {
+      return { success: true, status: 'skipped', reason: 'STORE_ISOLATION_EXCLUDED' };
+    }
+    if (sId === 1 && !getConfig(1).isEnabled) {
       return { success: true, status: 'skipped', reason: 'STORE_ISOLATION_EXCLUDED' };
     }
 
@@ -1078,6 +1208,9 @@ async function notifyCustomerFeedback({ order, orderId, storeId = 2, isCustomFor
   try {
     const sId = parseInt(storeId, 10);
     if (!SUPPORTED_WHATSAPP_STORES.has(sId)) {
+      return { success: true, status: 'skipped', reason: 'STORE_ISOLATION_EXCLUDED' };
+    }
+    if (sId === 1 && !getConfig(1).isEnabled) {
       return { success: true, status: 'skipped', reason: 'STORE_ISOLATION_EXCLUDED' };
     }
 
@@ -1168,15 +1301,19 @@ async function getWhatsAppStatus() {
         ORDER BY id DESC
         LIMIT 25
       `);
-      recentLogs = rows;
+      recentLogs = (rows || []).map((row) => ({
+        ...row,
+        api_accepted: ['queued', 'accepted', 'sent', 'delivered', 'read'].includes(String(row.status || '').toLowerCase()),
+        delivery_confirmed: ['delivered', 'read'].includes(String(row.status || '').toLowerCase())
+      }));
     } catch (_) {}
   }
 
   return {
-    service: 'shared-whatsapp-cloud-api',
+    service: 'marshans-whatsapp-cloud-api',
     store_id: 2,
     store_name: 'THE MARSHANS',
-    supported_stores: [1, 2],
+    supported_stores: chipakkCfg.isEnabled ? [1, 2] : [2],
     stores: {
       1: {
         store_id: 1,
@@ -1184,6 +1321,7 @@ async function getWhatsAppStatus() {
         is_enabled: chipakkCfg.isEnabled,
         is_active: chipakkCfg.isSendingActive,
         activation_state: chipakkCfg.activationState,
+        graph_api_version: chipakkCfg.graphApiVersion,
         storefront_url: chipakkCfg.storefrontUrl,
         templates: chipakkCfg.templates
       },
@@ -1193,6 +1331,7 @@ async function getWhatsAppStatus() {
         is_enabled: cfg.isEnabled,
         is_active: cfg.isSendingActive,
         activation_state: cfg.activationState,
+        graph_api_version: cfg.graphApiVersion,
         storefront_url: cfg.storefrontUrl,
         templates: cfg.templates
       }
@@ -1207,6 +1346,7 @@ async function getWhatsAppStatus() {
     webhook_verify_token_configured: Boolean(cfg.webhookVerifyToken),
     app_secret_configured: Boolean(cfg.appSecret),
     language_code: cfg.languageCode,
+    graph_api_version: cfg.graphApiVersion,
     storefront_url: cfg.storefrontUrl,
     templates: cfg.templates,
     notification_table_available: hasTable,
@@ -1392,7 +1532,7 @@ async function processWebhookStatusItem(statusItem, accountMeta = {}) {
     const [rows] = await pool.execute(
       `SELECT id, store_id, status, error_message, sent_at
        FROM whatsapp_notification_logs
-       WHERE meta_message_id = ? AND store_id IN (1, 2)
+       WHERE meta_message_id = ? AND store_id = 2
        LIMIT 1`,
       [wamid]
     );
@@ -1402,7 +1542,6 @@ async function processWebhookStatusItem(statusItem, accountMeta = {}) {
     }
 
     const existing = rows[0];
-    const rowStoreId = parseInt(existing.store_id, 10) === 1 ? 1 : 2;
     const currentStatus = String(existing.status || '').trim().toLowerCase();
 
     if (currentStatus === incomingStatus) {
@@ -1420,7 +1559,7 @@ async function processWebhookStatusItem(statusItem, accountMeta = {}) {
 
     const errorMessage = incomingStatus === 'failed'
       ? (formatWebhookStatusError(statusItem.errors) || existing.error_message)
-      : existing.error_message;
+      : null;
     const sentAtValue = incomingStatus === 'sent'
       ? (parseMetaTimestamp(eventTs) || new Date())
       : null;
@@ -1429,19 +1568,19 @@ async function processWebhookStatusItem(statusItem, accountMeta = {}) {
       await pool.execute(
         `UPDATE whatsapp_notification_logs
          SET status = ?, error_message = ?, sent_at = COALESCE(sent_at, ?), updated_at = NOW()
-         WHERE id = ? AND store_id = ?`,
-        [incomingStatus, errorMessage, sentAtValue, existing.id, rowStoreId]
+         WHERE id = ? AND store_id = 2`,
+        [incomingStatus, errorMessage, sentAtValue, existing.id]
       );
     } else {
       await pool.execute(
         `UPDATE whatsapp_notification_logs
          SET status = ?, error_message = ?, updated_at = NOW()
-         WHERE id = ? AND store_id = ?`,
-        [incomingStatus, errorMessage, existing.id, rowStoreId]
+         WHERE id = ? AND store_id = 2`,
+        [incomingStatus, errorMessage, existing.id]
       );
     }
 
-    return { outcome: 'updated', meta_message_id: wamid, store_id: rowStoreId, status: incomingStatus };
+    return { outcome: 'updated', meta_message_id: wamid, store_id: 2, status: incomingStatus };
   } catch (err) {
     console.warn('[WhatsApp Webhook] Status log update warning:', err.message);
     return { outcome: 'error', meta_message_id: wamid, status: incomingStatus };
@@ -1579,15 +1718,19 @@ function describeReadiness(storeId = 2) {
     waba_id_configured: Boolean(cfg.wabaId),
     webhook_verify_configured: Boolean(cfg.webhookVerifyToken),
     app_secret_configured: Boolean(cfg.appSecret),
+    graph_api_version: cfg.graphApiVersion,
     sending_active: cfg.isSendingActive,
     activation_state: cfg.activationState
   };
 }
 
 module.exports = {
+  DEFAULT_GRAPH_API_VERSION,
+  SUPPORTED_GRAPH_API_VERSIONS,
   EVENT_TYPES,
   STATUS_RANK,
   VALID_WEBHOOK_STATUSES,
+  resolveGraphApiVersion,
   getConfig,
   isSendingActive,
   describeReadiness,

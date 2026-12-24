@@ -49,62 +49,74 @@ async function runTestSuite() {
     // -------------------------------------------------------------------------
     // SUITE 1: STORE ISOLATION & BOUNDARY ENFORCEMENT
     // -------------------------------------------------------------------------
-    console.log('--- SUITE 1: MULTI-STORE ROUTING & ISOLATION ENFORCEMENT ---');
+    console.log('--- SUITE 1: STRICT STORE 1 / STORE 2 ISOLATION ---');
 
-    check('1.1 Store 1 (CHIPAKK) and Store 2 (THE MARSHANS) share active credentials while unknown stores are rejected', () => {
+    check('1.1 CHIPAKK_WHATSAPP_ENABLED defaults false and Store 1 NEVER inherits Store 2 credentials/approval/templates', () => {
+      delete process.env.CHIPAKK_WHATSAPP_ENABLED;
+      delete process.env.CHIPAKK_WHATSAPP_TEMPLATE_APPROVAL_STATUS;
+      delete process.env.CHIPAKK_WHATSAPP_PHONE_NUMBER_ID;
+      delete process.env.CHIPAKK_WHATSAPP_ACCESS_TOKEN;
+      delete process.env.CHIPAKK_WHATSAPP_WABA_ID;
+      delete process.env.CHIPAKK_WHATSAPP_TEMPLATE_ORDER_CONFIRMATION;
+
       process.env.MARSHANS_WHATSAPP_ENABLED = 'true';
       process.env.MARSHANS_WHATSAPP_TEMPLATE_APPROVAL_STATUS = 'APPROVED';
       process.env.MARSHANS_WHATSAPP_PHONE_NUMBER_ID = 'test_phone_id';
       process.env.MARSHANS_WHATSAPP_ACCESS_TOKEN = 'test_access_token';
+      process.env.MARSHANS_WHATSAPP_WABA_ID = '2546993972470762';
 
-      assert.strictEqual(whatsappService.isSendingActive(1), true);
+      assert.strictEqual(whatsappService.isSendingActive(1), false);
       assert.strictEqual(whatsappService.isSendingActive(2), true);
       assert.strictEqual(whatsappService.isSendingActive(3), false);
       assert.strictEqual(whatsappService.isSendingActive(null), false);
+
+      const chipakkCfg = whatsappService.getConfig(1);
+      assert.strictEqual(chipakkCfg.isEnabled, false);
+      assert.strictEqual(chipakkCfg.isApproved, false);
+      assert.strictEqual(chipakkCfg.approvalStatus, 'PENDING');
+      assert.strictEqual(chipakkCfg.phoneNumberId, '');
+      assert.strictEqual(chipakkCfg.accessToken, '');
+      assert.strictEqual(chipakkCfg.wabaId, '');
+      assert.strictEqual(chipakkCfg.templates.order_confirmation, '');
     });
 
-    await asyncCheck('1.2 Store mismatch (Store 2 order dispatched as Store 1) is strictly rejected', async () => {
+    await asyncCheck('1.2 Store 1 notifications are strictly skipped even when Store 2 is active and paid', async () => {
       const res = await whatsappService.notifyOrderConfirmation({
-        order: { id: 101, store_id: 2, payment_status: 'paid' },
+        order: { id: 101, store_id: 1, payment_status: 'paid', customer_phone: '9876543210' },
         orderId: 101,
         storeId: 1
       });
       assert.strictEqual(res.success, true);
       assert.strictEqual(res.status, 'skipped');
-      assert.strictEqual(res.reason, 'STORE_ISOLATION_MISMATCH');
-    });
+      assert.strictEqual(res.reason, 'STORE_ISOLATION_EXCLUDED');
 
-    await asyncCheck('1.3 Store 1 (CHIPAKK) whole-rupee formatting & brand identity in parameters', async () => {
-      const chipakkOrder = {
-        id: 103,
-        store_id: 1,
-        order_number: 'CHP-2026-103',
-        customer_name: 'Neha Verma',
-        total_price: 250, // Whole rupees (₹250, NOT paise)
-        payment_method: 'ONLINE',
-        payment_status: 'paid'
-      };
-      const params = whatsappService.buildTemplateBodyParameters(
-        whatsappService.EVENT_TYPES.ORDER_CONFIRMATION,
-        chipakkOrder,
-        false,
-        {},
-        1
-      );
-      assert.strictEqual(params[0].text, 'Neha Verma');
-      assert.strictEqual(params[1].text, 'CHP-2026-103');
-      assert.strictEqual(params[2].text, '₹250');
-      assert.ok(params[3].text.includes('CHIPAKK'), 'Payment method label must identify CHIPAKK');
-      assert.ok(params[4].text.includes('CHIPAKK'), 'Status label must identify CHIPAKK');
-      assert.ok(params[5].text.includes('chipakk.shop/account.html'), 'Order URL must route to CHIPAKK storefront');
-
-      const pendingChipakk = await whatsappService.notifyOrderConfirmation({
-        order: { id: 104, store_id: 1, payment_status: 'pending' },
-        orderId: 104,
+      const outRes = await whatsappService.notifyOutForDelivery({
+        order: { id: 102, store_id: 1, customer_phone: '9876543210' },
+        orderId: 102,
         storeId: 1
       });
-      assert.strictEqual(pendingChipakk.status, 'skipped');
-      assert.strictEqual(pendingChipakk.reason, 'PAYMENT_NOT_PAID');
+      assert.strictEqual(outRes.status, 'skipped');
+      assert.strictEqual(outRes.reason, 'STORE_ISOLATION_EXCLUDED');
+    });
+
+    await asyncCheck('1.3 Store mismatch (Store 1 order dispatched as Store 2) is rejected cleanly', async () => {
+      const mismatchRes = await whatsappService.notifyOrderConfirmation({
+        order: { id: 103, store_id: 1, payment_status: 'paid', customer_phone: '9876543210' },
+        orderId: 103,
+        storeId: 2
+      });
+      assert.strictEqual(mismatchRes.status, 'skipped');
+      assert.strictEqual(mismatchRes.reason, 'STORE_ISOLATION_MISMATCH');
+    });
+
+    check('1.4 Configurable Graph API version validates supported range and falls back safely to v21.0', () => {
+      delete process.env.MARSHANS_WHATSAPP_GRAPH_API_VERSION;
+      assert.strictEqual(whatsappService.getConfig(2).graphApiVersion, 'v21.0');
+      assert.strictEqual(whatsappService.resolveGraphApiVersion('v27.0'), 'v27.0');
+      assert.strictEqual(whatsappService.resolveGraphApiVersion('25.0'), 'v25.0');
+      assert.strictEqual(whatsappService.resolveGraphApiVersion('v99.0'), 'v21.0');
+      assert.strictEqual(whatsappService.resolveGraphApiVersion('v28.0'), 'v21.0');
+      assert.strictEqual(whatsappService.resolveGraphApiVersion('bad-ver'), 'v21.0');
     });
 
     // -------------------------------------------------------------------------
@@ -507,7 +519,9 @@ async function runTestSuite() {
         isCustomForge: true
       });
       assert.strictEqual(codRes.success, true);
-      assert.strictEqual(codRes.status, 'sent');
+      assert.strictEqual(codRes.status, 'queued');
+      assert.strictEqual(codRes.accepted_by_meta, true);
+      assert.strictEqual(codRes.delivery_confirmed, false);
       assert.strictEqual(codRes.recipient, '919876543210');
 
       const prepaidRes = await whatsappService.notifyOrderConfirmation({
@@ -527,7 +541,54 @@ async function runTestSuite() {
         isCustomForge: true
       });
       assert.strictEqual(prepaidRes.success, true);
-      assert.strictEqual(prepaidRes.status, 'sent');
+      assert.strictEqual(prepaidRes.status, 'queued');
+      assert.strictEqual(prepaidRes.delivery_confirmed, false);
+
+      // notifyOutForDelivery forwards Shiprocket extraData into 6-param template payload
+      process.env.MARSHANS_WHATSAPP_GRAPH_API_VERSION = 'v27.0';
+      let capturedCfgVer = null;
+      whatsappService.setMetaApiTransportForTest(async (payload, cfg) => {
+        sentPayloads.push(payload);
+        capturedCfgVer = cfg.graphApiVersion;
+        return { statusCode: 200, body: { messages: [{ id: `wamid.ofd_${sentPayloads.length}` }] } };
+      });
+      const ofdRes = await whatsappService.notifyOutForDelivery({
+        order: {
+          id: 905,
+          order_number: 'MRSH-2026-905',
+          store_id: 2,
+          customer_name: 'Anita',
+          customer_phone: '9876543210'
+        },
+        orderId: 905,
+        storeId: 2,
+        extraData: {
+          courier: 'Delhivery Air',
+          tracking_no: 'DLV778899',
+          expected_delivery: '26 Dec 2026',
+          tracking_url: 'https://shiprocket.co/tracking/DLV778899'
+        }
+      });
+      assert.strictEqual(ofdRes.status, 'queued');
+      assert.strictEqual(ofdRes.delivery_confirmed, false);
+      assert.strictEqual(capturedCfgVer, 'v27.0');
+      const ofdParams = sentPayloads[2].template.components[0].parameters;
+      assert.strictEqual(ofdParams.length, 6);
+      assert.strictEqual(ofdParams[2].text, 'Delhivery Air');
+      assert.strictEqual(ofdParams[3].text, 'DLV778899');
+      assert.strictEqual(ofdParams[4].text, '26 Dec 2026');
+      assert.strictEqual(ofdParams[5].text, 'https://shiprocket.co/tracking/DLV778899');
+
+      // HTTP 200 without messages[0].id fails cleanly instead of claiming acceptance
+      whatsappService.setMetaApiTransportForTest(async () => ({ statusCode: 200, body: {} }));
+      const emptyIdRes = await whatsappService.notifyShippingUpdate({
+        order: { id: 906, order_number: 'MRSH-2026-906', store_id: 2, customer_name: 'Anita', customer_phone: '9876543210' },
+        orderId: 906,
+        storeId: 2,
+        trackingInfo: { courier: 'Blue Dart', tracking_no: 'BD001' }
+      });
+      assert.strictEqual(emptyIdRes.success, false);
+      assert.strictEqual(emptyIdRes.status, 'failed');
 
       // Failed COD order must STILL be blocked
       const failedCod = await whatsappService.notifyOrderConfirmation({
@@ -545,7 +606,7 @@ async function runTestSuite() {
       assert.strictEqual(failedCod.status, 'skipped');
       assert.strictEqual(failedCod.reason, 'PAYMENT_NOT_PAID');
 
-      assert.strictEqual(sentPayloads.length, 2);
+      assert.strictEqual(sentPayloads.length, 3);
       assert.strictEqual(sentPayloads[0].template.components[0].parameters.length, 5);
       assert.strictEqual(sentPayloads[0].template.components[0].parameters[4].text, 'Cash on Delivery');
       assert.strictEqual(sentPayloads[1].template.components[0].parameters[4].text, 'Paid');
@@ -575,6 +636,7 @@ async function runTestSuite() {
       assert.ok(errRes.error.includes('132000'));
       assert.strictEqual(errRes.error.includes('mock_access_token'), false);
 
+      delete process.env.MARSHANS_WHATSAPP_GRAPH_API_VERSION;
       whatsappService.setMetaApiTransportForTest(null);
     });
 
@@ -636,7 +698,7 @@ async function runTestSuite() {
           return logStatus ? [[{ id: 1, status: logStatus, meta_message_id: 'wamid.e2e_1' }]] : [[]];
         }
         if (q.includes('INSERT INTO whatsapp_notification_logs')) {
-          logStatus = 'sent';
+          logStatus = 'queued';
           return [{ insertId: 1 }];
         }
         if (q.includes('INFORMATION_SCHEMA.TABLES')) {
@@ -729,13 +791,24 @@ async function runTestSuite() {
         assert.strictEqual(sentEvents[0].template.components[0].parameters[2].text, 'Lady Justice (1 foot)');
         assert.strictEqual(sentEvents[0].template.components[0].parameters[4].text, 'Cash on Delivery');
 
-        // 2) Duplicate check when DB status is 'read' -> must NOT re-send
+        // 2) Duplicate check when DB status is 'queued' (Meta API accepted, pending webhook delivery) OR 'read' -> NEVER blindly retried
+        logStatus = 'queued';
+        const queuedDupRes = await whatsappService.notifyOrderConfirmation({
+          order: { id: 888, store_id: 2, order_number: 'CF-MRSH-2026-888', payment_method: 'COD', payment_status: 'pending', customer_phone: '9876543210' },
+          orderId: 888, storeId: 2, isCustomForge: true
+        });
+        assert.strictEqual(queuedDupRes.status, 'already_sent');
+        assert.strictEqual(queuedDupRes.prior_status, 'queued');
+        assert.strictEqual(queuedDupRes.delivery_confirmed, false);
+        assert.strictEqual(sentEvents.length, 1);
+
         logStatus = 'read';
         const dupRes = await whatsappService.notifyOrderConfirmation({
           order: { id: 888, store_id: 2, order_number: 'CF-MRSH-2026-888', payment_method: 'COD', payment_status: 'pending', customer_phone: '9876543210' },
           orderId: 888, storeId: 2, isCustomForge: true
         });
         assert.strictEqual(dupRes.status, 'already_sent');
+        assert.strictEqual(dupRes.delivery_confirmed, true);
         assert.strictEqual(sentEvents.length, 1);
 
         // 3) Direct Prepaid Retail verifyStore2DirectPayment -> must send after reloading updated 'paid' order
@@ -786,11 +859,46 @@ async function runTestSuite() {
       process.env.MARSHANS_WHATSAPP_TEMPLATE_APPROVAL_STATUS = 'APPROVED';
       process.env.MARSHANS_WHATSAPP_PHONE_NUMBER_ID = 'secret_phone_123';
       process.env.MARSHANS_WHATSAPP_ACCESS_TOKEN = 'secret_token_999';
+      process.env.MARSHANS_WHATSAPP_GRAPH_API_VERSION = 'v27.0';
       const summary = whatsappService.describeReadiness(2);
       assert.strictEqual(summary.sending_active, true);
       assert.strictEqual(summary.credentials_configured, true);
+      assert.strictEqual(summary.graph_api_version, 'v27.0');
       assert.strictEqual(JSON.stringify(summary).includes('secret_token_999'), false);
       assert.strictEqual(JSON.stringify(summary).includes('secret_phone_123'), false);
+
+      const chipakkSummary = whatsappService.describeReadiness(1);
+      assert.strictEqual(chipakkSummary.enabled, false);
+      assert.strictEqual(chipakkSummary.credentials_configured, false);
+      assert.strictEqual(chipakkSummary.sending_active, false);
+    });
+
+    await asyncCheck('9.4 Disabled production config suppresses ALL Meta API calls across all 5 Store 2 events & Store 1', async () => {
+      process.env.MARSHANS_WHATSAPP_ENABLED = 'false';
+      delete process.env.CHIPAKK_WHATSAPP_ENABLED;
+      let calls = 0;
+      whatsappService.setMetaApiTransportForTest(async () => {
+        calls++;
+        return { statusCode: 200, body: { messages: [{ id: 'should_not_send' }] } };
+      });
+
+      const order2 = { id: 991, order_number: 'MRSH-991', store_id: 2, payment_status: 'paid', customer_phone: '9876543210' };
+      const r1 = await whatsappService.notifyOrderConfirmation({ order: order2, orderId: 991, storeId: 2 });
+      const r2 = await whatsappService.notifyShippingUpdate({ order: order2, orderId: 991, storeId: 2 });
+      const r3 = await whatsappService.notifyOutForDelivery({ order: order2, orderId: 991, storeId: 2 });
+      const r4 = await whatsappService.notifyOrderDelivered({ order: order2, orderId: 991, storeId: 2 });
+      const r5 = await whatsappService.notifyCustomerFeedback({ order: order2, orderId: 991, storeId: 2 });
+      const s1 = await whatsappService.notifyOrderConfirmation({
+        order: { id: 992, order_number: 'CHP-992', store_id: 1, payment_status: 'paid', customer_phone: '9876543210' },
+        orderId: 992,
+        storeId: 1
+      });
+
+      for (const res of [r1, r2, r3, r4, r5, s1]) {
+        assert.strictEqual(res.status, 'skipped');
+      }
+      assert.strictEqual(calls, 0);
+      whatsappService.setMetaApiTransportForTest(null);
     });
 
     console.log('\n===============================================================');
