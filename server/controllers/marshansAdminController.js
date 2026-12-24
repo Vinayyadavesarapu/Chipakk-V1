@@ -188,6 +188,22 @@ function normalizeCustomForgeOrder(ord) {
   };
 }
 
+let cachedHasMarshansOrderCol = null;
+
+async function hasMarshansProductIdColumn() {
+  if (cachedHasMarshansOrderCol === true) return true;
+  try {
+    const [rows] = await pool.execute(
+      "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'order_items' AND COLUMN_NAME = 'marshans_product_id' LIMIT 1"
+    );
+    const exists = Array.isArray(rows) && rows.length > 0;
+    if (exists) cachedHasMarshansOrderCol = true;
+    return exists;
+  } catch (_) {
+    return false;
+  }
+}
+
 /**
  * Batch load line items + product images for Store 2 retail orders.
  */
@@ -196,13 +212,31 @@ async function attachRetailLineItems(retailOrders) {
   const ids = retailOrders.map(o => o.order_id).filter(Boolean);
   if (ids.length === 0) return;
   try {
+    const hasMarshansCol = await hasMarshansProductIdColumn();
     const placeholders = ids.map(() => '?').join(',');
+    const marshansColSelect = hasMarshansCol ? 'oi.marshans_product_id,' : 'NULL AS marshans_product_id,';
+    const mpJoinTarget = hasMarshansCol ? 'oi.marshans_product_id' : 'oi.product_id';
     const [rows] = await pool.execute(
-      `SELECT oi.id, oi.order_id, oi.product_id, oi.product_name, oi.sku, oi.variant_options,
+      `SELECT oi.id, oi.order_id, oi.product_id, ${marshansColSelect} oi.product_name, oi.sku, oi.variant_options,
               oi.unit_price, oi.quantity, oi.total_price,
-              mp.image_url AS marshans_image
+              COALESCE(
+                (SELECT NULLIF(TRIM(mpi.image_url), '')
+                 FROM marshans_product_images mpi
+                 WHERE mpi.product_id = ${mpJoinTarget}
+                 ORDER BY mpi.is_primary DESC, mpi.sort_order ASC, mpi.id ASC
+                 LIMIT 1),
+                NULLIF(TRIM(mp.lumo_light_image), ''),
+                NULLIF(TRIM(mp.lumo_dark_image), ''),
+                (SELECT NULLIF(TRIM(pi.image_url), '')
+                 FROM product_images pi
+                 WHERE pi.product_id = oi.product_id
+                 ORDER BY pi.is_primary DESC, pi.sort_order ASC, pi.id ASC
+                 LIMIT 1),
+                NULL
+              ) AS marshans_image
        FROM order_items oi
-       LEFT JOIN marshans_products mp ON mp.id = oi.product_id AND mp.store_id = 2
+       INNER JOIN orders o ON o.id = oi.order_id AND o.store_id = 2
+       LEFT JOIN marshans_products mp ON mp.id = ${mpJoinTarget} AND mp.store_id = 2
        WHERE oi.order_id IN (${placeholders})
        ORDER BY oi.id ASC`,
       ids
@@ -219,7 +253,8 @@ async function attachRetailLineItems(retailOrders) {
         : (variant ? String(variant) : null);
       byOrder[r.order_id].push({
         id: r.id,
-        product_id: r.product_id || null,
+        product_id: r.marshans_product_id || r.product_id || null,
+        marshans_product_id: r.marshans_product_id || null,
         product_name: r.product_name || 'Product',
         sku: r.sku || null,
         variant_options: variant,
@@ -551,5 +586,6 @@ module.exports = {
   getPushReadinessHandler,
   normalizeRetailOrder,
   normalizeCustomForgeOrder,
+  attachRetailLineItems,
   resolveMediaUrl
 };
