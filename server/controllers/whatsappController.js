@@ -11,8 +11,11 @@ const {
   processDueFeedbackNotifications,
   verifyWebhookChallenge,
   verifyWebhookSignature,
-  handleWebhookEvent
+  handleWebhookEvent,
+  dispatchInternalQaTestMessage
 } = require('../services/whatsappNotificationService');
+const whatsappConsentService = require('../services/whatsappConsentService');
+const { writeAuditLog } = require('../services/auditService');
 const { pool } = require('../config/database');
 
 /**
@@ -171,10 +174,151 @@ const handleWhatsAppWebhookHandler = async (req, res) => {
   }
 };
 
+// Bounded rate limiter for internal Admin QA test sends (max 10 per 15 min per actor)
+const qaRateBuckets = new Map();
+function checkQaTestRateLimit(actorKey) {
+  const now = Date.now();
+  const windowMs = 15 * 60 * 1000;
+  let entry = qaRateBuckets.get(actorKey);
+  if (!entry || now > entry.resetAt) {
+    entry = { count: 0, resetAt: now + windowMs };
+    qaRateBuckets.set(actorKey, entry);
+  }
+  entry.count += 1;
+  if (qaRateBuckets.size > 500) {
+    for (const [k, v] of qaRateBuckets.entries()) {
+      if (now > v.resetAt) qaRateBuckets.delete(k);
+    }
+  }
+  return entry.count <= 10;
+}
+
+/**
+ * POST /api/admin/whatsapp/opt-out
+ * Allows authorized Store 2 Admin support staff to record a customer opt-out request.
+ */
+const adminWhatsAppOptOutHandler = async (req, res) => {
+  try {
+    if (hasExplicitUnsupportedStoreRequest(req)) {
+      return sendError(res, 'WhatsApp opt-out management is restricted exclusively to Store 2 (THE MARSHANS).', 403);
+    }
+    const { phone, order_id, is_custom_forge } = req.body || {};
+    const optOutRes = await whatsappConsentService.recordOptOut({
+      phone,
+      source: 'admin_support_optout',
+      orderId: order_id ? parseInt(order_id, 10) : null,
+      isCustomForge: Boolean(is_custom_forge)
+    });
+
+    if (!optOutRes.ok) {
+      const status = optOutRes.reason === 'CONSENT_TABLES_UNAVAILABLE' ? 503 : 400;
+      return sendError(res, `Failed to record opt-out (${optOutRes.reason}).`, status);
+    }
+
+    const actorUid = req.admin?.firebase_uid || req.user?.uid;
+    if (actorUid) {
+      await writeAuditLog(
+        actorUid,
+        req.admin?.email || req.user?.email || null,
+        'whatsapp.admin_opt_out',
+        'whatsapp_phone_preferences',
+        optOutRes.event_id || null,
+        { outcome: optOutRes.outcome }
+      ).catch(() => {});
+    }
+
+    return sendSuccess(res, {
+      opted_out: true,
+      outcome: optOutRes.outcome,
+      masked_phone: `${optOutRes.phone.slice(0, 4)}****${optOutRes.phone.slice(-2)}`
+    }, 'Customer WhatsApp opt-out recorded successfully');
+  } catch (error) {
+    console.error('[WhatsApp Controller] Error in adminWhatsAppOptOutHandler:', error.message);
+    return sendError(res, 'Failed to record WhatsApp opt-out', 500);
+  }
+};
+
+/**
+ * POST /api/admin/whatsapp/test-send
+ * Sends a synthetic QA template message ONLY when MARSHANS_WHATSAPP_TEST_MODE=true
+ * and ONLY to a recipient listed in MARSHANS_WHATSAPP_TEST_RECIPIENT_ALLOWLIST.
+ */
+const adminWhatsAppQaTestSendHandler = async (req, res) => {
+  try {
+    if (hasExplicitUnsupportedStoreRequest(req)) {
+      return sendError(res, 'Internal QA WhatsApp test-send is restricted exclusively to Store 2 (THE MARSHANS).', 403);
+    }
+    const actorUid = req.admin?.firebase_uid || req.user?.uid || 'admin';
+    if (!checkQaTestRateLimit(actorUid)) {
+      return sendError(res, 'Too many QA test-send requests. Please wait before retrying.', 429);
+    }
+
+    const { recipient_phone, event_type, idempotency_key } = req.body || {};
+    const result = await dispatchInternalQaTestMessage({
+      recipientPhone: recipient_phone,
+      eventType: event_type || 'order_confirmation',
+      actorUid,
+      actorEmail: req.admin?.email || req.user?.email || null,
+      idempotencyKey: idempotency_key || null
+    });
+
+    await writeAuditLog(
+      actorUid,
+      req.admin?.email || req.user?.email || null,
+      'whatsapp.qa_test_send',
+      'whatsapp_qa_test_logs',
+      result.data?.test_reference || result.test_reference || null,
+      {
+        ok: result.ok,
+        code: result.code || 'OK',
+        event_type: event_type || 'order_confirmation'
+      }
+    ).catch(() => {});
+
+    if (!result.ok) {
+      return sendError(res, result.message, result.statusCode || 403, { code: result.code });
+    }
+
+    return sendSuccess(res, result.data, 'Internal QA WhatsApp message queued cleanly at Meta Cloud API');
+  } catch (error) {
+    console.error('[WhatsApp Controller] Error in adminWhatsAppQaTestSendHandler:', error.message);
+    return sendError(res, 'Failed to execute internal QA WhatsApp send', 500);
+  }
+};
+
+/**
+ * GET /api/admin/whatsapp/qa-logs
+ * Returns recent internal QA test log entries without exposing sensitive secrets.
+ */
+const adminWhatsAppQaLogsHandler = async (req, res) => {
+  try {
+    if (hasExplicitUnsupportedStoreRequest(req)) {
+      return sendError(res, 'Internal QA WhatsApp logs are restricted exclusively to Store 2 (THE MARSHANS).', 403);
+    }
+    const [rows] = await pool.execute(`
+      SELECT
+        id, test_reference, event_type,
+        CONCAT(SUBSTRING(recipient_phone, 1, 4), '****', SUBSTRING(recipient_phone, 9)) AS masked_phone,
+        template_name, template_language, graph_api_version, meta_message_id, status, error_message, sent_at, created_at
+      FROM whatsapp_qa_test_logs
+      WHERE store_id = 2
+      ORDER BY id DESC
+      LIMIT 25
+    `).catch(() => [[]]);
+
+    return sendSuccess(res, { qa_logs: rows || [] }, 'QA test logs retrieved successfully');
+  } catch (error) {
+    return sendError(res, 'Failed to retrieve QA test logs', 500);
+  }
+};
+
 module.exports = {
   getWhatsAppStatusHandler,
   getOrderNotificationHistoryHandler,
   processDueFeedbackHandler,
   verifyWhatsAppWebhookHandler,
-  handleWhatsAppWebhookHandler
+  handleWhatsAppWebhookHandler,
+  adminWhatsAppOptOutHandler,
+  adminWhatsAppQaTestSendHandler,
+  adminWhatsAppQaLogsHandler
 };

@@ -386,64 +386,113 @@ async function runTestSuite() {
     });
 
     // -------------------------------------------------------------------------
-    // SUITE 6: SHIPPING LIFECYCLE & GATED DISPATCH
+    // SUITE 6: SHIPPING LIFECYCLE & GATED DISPATCH (WITH EXPLICIT CONSENT MOCK)
     // -------------------------------------------------------------------------
     console.log('\n--- SUITE 6: SHIPPING LIFECYCLE & GATED DISPATCH ---');
 
-    await asyncCheck('6.1 Shipping update dispatches in gated status when pending approval', async () => {
-      process.env.MARSHANS_WHATSAPP_ENABLED = 'true';
-      process.env.MARSHANS_WHATSAPP_TEMPLATE_APPROVAL_STATUS = 'PENDING';
+    const { pool: lifecyclePool } = require('../server/config/database');
+    const whatsappConsentService = require('../server/services/whatsappConsentService');
+    const origLifecycleExecute = lifecyclePool.execute.bind(lifecyclePool);
 
-      const res = await whatsappService.notifyShippingUpdate({
-        order: {
+    const consentedMockOrders = new Map();
+    const consentAtNow = new Date();
+    function makeConsentedOrder(base) {
+      const full = {
+        whatsapp_opt_in: 1,
+        whatsapp_feedback_opt_in: 1,
+        whatsapp_consent_phone: '919876543210',
+        whatsapp_consent_at: consentAtNow,
+        whatsapp_consent_source: 'store2_direct_prepaid',
+        whatsapp_consent_version: 'mrsh_wa_tx_v1_2026_12',
+        ...base
+      };
+      consentedMockOrders.set(Number(full.id), full);
+      return full;
+    }
+
+    lifecyclePool.execute = async (sql, params = []) => {
+      const q = String(sql);
+      if (q.includes('INFORMATION_SCHEMA.TABLES')) {
+        return [[{ TABLE_NAME: 'whatsapp_consent_events' }, { TABLE_NAME: 'whatsapp_phone_preferences' }]];
+      }
+      if (q.includes('INFORMATION_SCHEMA.COLUMNS')) {
+        return [[
+          { COLUMN_NAME: 'whatsapp_opt_in' }, { COLUMN_NAME: 'whatsapp_feedback_opt_in' },
+          { COLUMN_NAME: 'whatsapp_consent_phone' }, { COLUMN_NAME: 'whatsapp_consent_at' },
+          { COLUMN_NAME: 'whatsapp_consent_source' }, { COLUMN_NAME: 'whatsapp_consent_version' }
+        ]];
+      }
+      if (q.includes('SELECT id, store_id, customer_id, whatsapp_opt_in')) {
+        const o = consentedMockOrders.get(Number(params[0]));
+        return [o ? [o] : []];
+      }
+      if (q.includes('FROM whatsapp_phone_preferences')) return [[]];
+      return [[]];
+    };
+
+    try {
+      await asyncCheck('6.1 Shipping update dispatches in gated status when pending approval', async () => {
+        process.env.MARSHANS_WHATSAPP_ENABLED = 'true';
+        process.env.MARSHANS_WHATSAPP_TEMPLATE_APPROVAL_STATUS = 'PENDING';
+        whatsappConsentService.clearConsentSchemaCache();
+
+        const ord = makeConsentedOrder({
           id: 401,
           order_number: 'MRSH-2026-401',
           store_id: 2,
           customer_name: 'Priya',
           customer_phone: '9876543210'
-        },
-        orderId: 401,
-        storeId: 2,
-        trackingInfo: { courier: 'Velocity', tracking_no: 'TRK100' }
+        });
+        const res = await whatsappService.notifyShippingUpdate({
+          order: ord,
+          orderId: 401,
+          storeId: 2,
+          trackingInfo: { courier: 'Velocity', tracking_no: 'TRK100' }
+        });
+        assert.strictEqual(res.success, true);
+        assert.strictEqual(res.status, 'gated');
+        assert.strictEqual(res.template_name, 'marshans_shipping_update');
       });
-      assert.strictEqual(res.success, true);
-      assert.strictEqual(res.status, 'gated');
-      assert.strictEqual(res.template_name, 'marshans_shipping_update');
-    });
 
-    await asyncCheck('6.2 Out for delivery dispatches in gated status when pending approval', async () => {
-      const res = await whatsappService.notifyOutForDelivery({
-        order: {
+      await asyncCheck('6.2 Out for delivery dispatches in gated status when pending approval', async () => {
+        const ord = makeConsentedOrder({
           id: 402,
           order_number: 'MRSH-2026-402',
           store_id: 2,
           customer_name: 'Priya',
           customer_phone: '9876543210'
-        },
-        orderId: 402,
-        storeId: 2
+        });
+        const res = await whatsappService.notifyOutForDelivery({
+          order: ord,
+          orderId: 402,
+          storeId: 2
+        });
+        assert.strictEqual(res.success, true);
+        assert.strictEqual(res.status, 'gated');
+        assert.strictEqual(res.template_name, 'marshans_out_for_delivery');
       });
-      assert.strictEqual(res.success, true);
-      assert.strictEqual(res.status, 'gated');
-      assert.strictEqual(res.template_name, 'marshans_out_for_delivery');
-    });
 
-    await asyncCheck('6.3 Order delivered dispatches and handles 24h feedback schedule', async () => {
-      const res = await whatsappService.notifyOrderDelivered({
-        order: {
+      await asyncCheck('6.3 Order delivered dispatches and handles 24h feedback schedule', async () => {
+        const ord = makeConsentedOrder({
           id: 403,
           order_number: 'MRSH-2026-403',
           store_id: 2,
           customer_name: 'Priya',
           customer_phone: '9876543210'
-        },
-        orderId: 403,
-        storeId: 2
+        });
+        const res = await whatsappService.notifyOrderDelivered({
+          order: ord,
+          orderId: 403,
+          storeId: 2
+        });
+        assert.strictEqual(res.success, true);
+        assert.strictEqual(res.status, 'gated');
+        assert.strictEqual(res.template_name, 'marshans_order_delivered');
       });
-      assert.strictEqual(res.success, true);
-      assert.strictEqual(res.status, 'gated');
-      assert.strictEqual(res.template_name, 'marshans_order_delivered');
-    });
+    } finally {
+      lifecyclePool.execute = origLifecycleExecute;
+      whatsappConsentService.clearConsentSchemaCache();
+    }
 
     // -------------------------------------------------------------------------
     // SUITE 7: ADMIN DIAGNOSTIC STATUS & SECRETS SANITIZATION
@@ -497,6 +546,28 @@ async function runTestSuite() {
       process.env.MARSHANS_WHATSAPP_PHONE_NUMBER_ID = 'mock_phone_id';
       process.env.MARSHANS_WHATSAPP_ACCESS_TOKEN = 'mock_access_token';
 
+      lifecyclePool.execute = async (sql, params = []) => {
+        const q = String(sql);
+        if (q.includes('INFORMATION_SCHEMA.TABLES')) {
+          return [[{ TABLE_NAME: 'whatsapp_consent_events' }, { TABLE_NAME: 'whatsapp_phone_preferences' }]];
+        }
+        if (q.includes('INFORMATION_SCHEMA.COLUMNS')) {
+          return [[
+            { COLUMN_NAME: 'whatsapp_opt_in' }, { COLUMN_NAME: 'whatsapp_feedback_opt_in' },
+            { COLUMN_NAME: 'whatsapp_consent_phone' }, { COLUMN_NAME: 'whatsapp_consent_at' },
+            { COLUMN_NAME: 'whatsapp_consent_source' }, { COLUMN_NAME: 'whatsapp_consent_version' }
+          ]];
+        }
+        if (q.includes('SELECT id, store_id, customer_id, whatsapp_opt_in')) {
+          const o = consentedMockOrders.get(Number(params[0]));
+          return [o ? [o] : []];
+        }
+        if (q.includes('FROM whatsapp_phone_preferences')) return [[]];
+        return [[]];
+      };
+      whatsappConsentService.clearConsentSchemaCache();
+
+      try {
       const sentPayloads = [];
       whatsappService.setMetaApiTransportForTest(async (payload) => {
         sentPayloads.push(payload);
@@ -504,7 +575,7 @@ async function runTestSuite() {
       });
 
       const codRes = await whatsappService.notifyOrderConfirmation({
-        order: {
+        order: makeConsentedOrder({
           id: 901,
           order_number: 'CF-MRSH-2026-901',
           store_id: 2,
@@ -513,7 +584,7 @@ async function runTestSuite() {
           total_price: 411900,
           shipping_address: JSON.stringify({ name: 'Rahul', phone: '+91 98765-43210', city: 'Hyderabad' }),
           items: [{ product_name_snapshot: 'Lady Justice', size_label_snapshot: '1 foot', quantity: 1 }]
-        },
+        }),
         orderId: 901,
         storeId: 2,
         isCustomForge: true
@@ -525,7 +596,7 @@ async function runTestSuite() {
       assert.strictEqual(codRes.recipient, '919876543210');
 
       const prepaidRes = await whatsappService.notifyOrderConfirmation({
-        order: {
+        order: makeConsentedOrder({
           id: 902,
           order_number: 'CF-MRSH-2026-902',
           store_id: 2,
@@ -535,7 +606,7 @@ async function runTestSuite() {
           customer_name: 'Rahul',
           customer_phone: '09876543210',
           items: [{ product_name_snapshot: 'Lady Justice', size_label_snapshot: '1.5 feet', quantity: 1 }]
-        },
+        }),
         orderId: 902,
         storeId: 2,
         isCustomForge: true
@@ -553,13 +624,13 @@ async function runTestSuite() {
         return { statusCode: 200, body: { messages: [{ id: `wamid.ofd_${sentPayloads.length}` }] } };
       });
       const ofdRes = await whatsappService.notifyOutForDelivery({
-        order: {
+        order: makeConsentedOrder({
           id: 905,
           order_number: 'MRSH-2026-905',
           store_id: 2,
           customer_name: 'Anita',
           customer_phone: '9876543210'
-        },
+        }),
         orderId: 905,
         storeId: 2,
         extraData: {
@@ -579,27 +650,28 @@ async function runTestSuite() {
       assert.strictEqual(ofdParams[4].text, '26 Dec 2026');
       assert.strictEqual(ofdParams[5].text, 'https://shiprocket.co/tracking/DLV778899');
 
-      // HTTP 200 without messages[0].id fails cleanly instead of claiming acceptance
+      // HTTP 200 without messages[0].id records acceptance_uncertain and blocks automatic resend
       whatsappService.setMetaApiTransportForTest(async () => ({ statusCode: 200, body: {} }));
       const emptyIdRes = await whatsappService.notifyShippingUpdate({
-        order: { id: 906, order_number: 'MRSH-2026-906', store_id: 2, customer_name: 'Anita', customer_phone: '9876543210' },
+        order: makeConsentedOrder({ id: 906, order_number: 'MRSH-2026-906', store_id: 2, customer_name: 'Anita', customer_phone: '9876543210' }),
         orderId: 906,
         storeId: 2,
         trackingInfo: { courier: 'Blue Dart', tracking_no: 'BD001' }
       });
       assert.strictEqual(emptyIdRes.success, false);
-      assert.strictEqual(emptyIdRes.status, 'failed');
+      assert.strictEqual(emptyIdRes.status, 'acceptance_uncertain');
+      assert.strictEqual(emptyIdRes.retry_allowed, false);
 
       // Failed COD order must STILL be blocked
       const failedCod = await whatsappService.notifyOrderConfirmation({
-        order: {
+        order: makeConsentedOrder({
           id: 903,
           order_number: 'CF-MRSH-2026-903',
           store_id: 2,
           payment_method: 'COD',
           payment_status: 'failed',
           customer_phone: '9876543210'
-        },
+        }),
         orderId: 903,
         storeId: 2
       });
@@ -611,14 +683,15 @@ async function runTestSuite() {
       assert.strictEqual(sentPayloads[0].template.components[0].parameters[4].text, 'Cash on Delivery');
       assert.strictEqual(sentPayloads[1].template.components[0].parameters[4].text, 'Paid');
 
-      // Mock Meta API error surfaces detailed error cleanly without leaking token
+      // Mock Meta 4xx error is classified as definite pre-accept rejection without leaking token
       whatsappService.setMetaApiTransportForTest(async () => {
         const err = new Error('(#132000) Number of parameters does not match');
         err.statusCode = 400;
+        err.isDefiniteRejection = true;
         throw err;
       });
       const errRes = await whatsappService.notifyOrderConfirmation({
-        order: {
+        order: makeConsentedOrder({
           id: 904,
           order_number: 'CF-MRSH-2026-904',
           store_id: 2,
@@ -627,17 +700,22 @@ async function runTestSuite() {
           total_price: 227900,
           customer_name: 'Rahul',
           customer_phone: '9876543210'
-        },
+        }),
         orderId: 904,
         storeId: 2
       });
       assert.strictEqual(errRes.success, false);
-      assert.strictEqual(errRes.status, 'failed');
+      assert.strictEqual(errRes.status, 'failed_definite');
+      assert.strictEqual(errRes.definite_rejection, true);
       assert.ok(errRes.error.includes('132000'));
       assert.strictEqual(errRes.error.includes('mock_access_token'), false);
 
       delete process.env.MARSHANS_WHATSAPP_GRAPH_API_VERSION;
       whatsappService.setMetaApiTransportForTest(null);
+      } finally {
+        lifecyclePool.execute = origLifecycleExecute;
+        whatsappConsentService.clearConsentSchemaCache();
+      }
     });
 
     await asyncCheck('9.1b Store 2 Direct Prepaid, Direct COD & Magic Checkout hydrate customer_phone/items and prevent read duplicates', async () => {
@@ -695,17 +773,28 @@ async function runTestSuite() {
         const q = String(sql);
         if (q.includes("TABLE_NAME = 'whatsapp_notification_logs'")) return [[{ TABLE_NAME: 'whatsapp_notification_logs' }]];
         if (q.includes('FROM whatsapp_notification_logs')) {
-          return logStatus ? [[{ id: 1, status: logStatus, meta_message_id: 'wamid.e2e_1' }]] : [[]];
+          return logStatus ? [[{ id: 1, status: logStatus, meta_message_id: logStatus === 'queued' ? 'wamid.e2e_1' : null }]] : [[]];
+        }
+        if (q.includes('INSERT IGNORE INTO whatsapp_notification_logs')) {
+          if (logStatus) return [{ affectedRows: 0 }];
+          logStatus = 'sending';
+          return [{ affectedRows: 1, insertId: 1 }];
         }
         if (q.includes('INSERT INTO whatsapp_notification_logs')) {
           logStatus = 'queued';
           return [{ insertId: 1 }];
         }
+        if (q.includes('UPDATE whatsapp_notification_logs')) {
+          logStatus = 'queued';
+          return [{ affectedRows: 1 }];
+        }
         if (q.includes('INFORMATION_SCHEMA.TABLES')) {
           return [[
             { TABLE_NAME: 'custom_forge_products' },
             { TABLE_NAME: 'custom_forge_product_variants' },
-            { TABLE_NAME: 'custom_forge_orders' }
+            { TABLE_NAME: 'custom_forge_orders' },
+            { TABLE_NAME: 'whatsapp_consent_events' },
+            { TABLE_NAME: 'whatsapp_phone_preferences' }
           ]];
         }
         if (q.includes('INFORMATION_SCHEMA.COLUMNS')) {
@@ -713,9 +802,24 @@ async function runTestSuite() {
             { COLUMN_NAME: 'store_id' }, { COLUMN_NAME: 'customer_phone' }, { COLUMN_NAME: 'shipping_method' },
             { COLUMN_NAME: 'cod_fee' }, { COLUMN_NAME: 'actual_shipping_cost' }, { COLUMN_NAME: 'actual_cod_cost' },
             { COLUMN_NAME: 'shipping_subsidy' }, { COLUMN_NAME: 'coupon_code' }, { COLUMN_NAME: 'discount_total' },
-            { COLUMN_NAME: 'second_customer_name' }, { COLUMN_NAME: 'marshans_product_id' }
+            { COLUMN_NAME: 'second_customer_name' }, { COLUMN_NAME: 'marshans_product_id' },
+            { COLUMN_NAME: 'whatsapp_opt_in' }, { COLUMN_NAME: 'whatsapp_feedback_opt_in' },
+            { COLUMN_NAME: 'whatsapp_consent_phone' }, { COLUMN_NAME: 'whatsapp_consent_at' },
+            { COLUMN_NAME: 'whatsapp_consent_source' }, { COLUMN_NAME: 'whatsapp_consent_version' }
           ]];
         }
+        if (q.includes('SELECT id, store_id, customer_id, whatsapp_opt_in')) {
+          const isCf = q.includes('FROM custom_forge_orders');
+          return [[{
+            id: isCf ? 888 : 505, store_id: 2, customer_id: 77,
+            whatsapp_opt_in: 1, whatsapp_feedback_opt_in: 0,
+            whatsapp_consent_phone: '919876543210',
+            whatsapp_consent_at: consentAtNow,
+            whatsapp_consent_source: isCf ? 'store2_direct_cod' : 'store2_direct_prepaid',
+            whatsapp_consent_version: 'mrsh_wa_tx_v1_2026_12'
+          }]];
+        }
+        if (q.includes('FROM whatsapp_phone_preferences')) return [[]];
         if (q.includes('FROM custom_forge_products')) {
           return [[{ id: 1, store_id: 2, slug: 'lady-justice', name: 'Lady Justice', hero_image_url: null, active: 1 }]];
         }
@@ -783,6 +887,11 @@ async function runTestSuite() {
             shipping_address: {
               name: 'Rahul', phone: '9876543210',
               address_line1: 'Flat 101, Example Street', city: 'Hyderabad', state: 'Telangana', pincode: '500001'
+            },
+            whatsapp_consent: {
+              order_updates: true,
+              feedback: false,
+              wording_version: 'mrsh_wa_tx_v1_2026_12'
             }
           }
         });
@@ -882,7 +991,7 @@ async function runTestSuite() {
         return { statusCode: 200, body: { messages: [{ id: 'should_not_send' }] } };
       });
 
-      const order2 = { id: 991, order_number: 'MRSH-991', store_id: 2, payment_status: 'paid', customer_phone: '9876543210' };
+      const order2 = makeConsentedOrder({ id: 991, order_number: 'MRSH-991', store_id: 2, payment_status: 'paid', customer_phone: '9876543210' });
       const r1 = await whatsappService.notifyOrderConfirmation({ order: order2, orderId: 991, storeId: 2 });
       const r2 = await whatsappService.notifyShippingUpdate({ order: order2, orderId: 991, storeId: 2 });
       const r3 = await whatsappService.notifyOutForDelivery({ order: order2, orderId: 991, storeId: 2 });

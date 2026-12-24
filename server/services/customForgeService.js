@@ -3,6 +3,7 @@ const couponService = require('./couponService');
 const shippingService = require('./shippingService');
 const taxProfileService = require('./taxProfileService');
 const taxCore = require('../utils/taxCore');
+const whatsappConsentService = require('./whatsappConsentService');
 const { normalizeIndianPhoneNumber } = require('../utils/phoneUtils');
 const { resolveOrCreateCustomer } = require('./customerService');
 
@@ -36,7 +37,13 @@ const checkCustomForgeOpsCols = async (conn = pool) => {
     'refund_id',
     'refund_amount',
     'refund_status',
-    'refunded_at'
+    'refunded_at',
+    'whatsapp_opt_in',
+    'whatsapp_feedback_opt_in',
+    'whatsapp_consent_phone',
+    'whatsapp_consent_at',
+    'whatsapp_consent_source',
+    'whatsapp_consent_version'
   ];
   const map = {};
   for (const col of wanted) map[col] = false;
@@ -77,7 +84,13 @@ const buildCfOpsSelectSql = (alias, map) => {
     ['refund_id', 'NULL'],
     ['refund_amount', '0'],
     ['refund_status', 'NULL'],
-    ['refunded_at', 'NULL']
+    ['refunded_at', 'NULL'],
+    ['whatsapp_opt_in', 'NULL'],
+    ['whatsapp_feedback_opt_in', 'NULL'],
+    ['whatsapp_consent_phone', 'NULL'],
+    ['whatsapp_consent_at', 'NULL'],
+    ['whatsapp_consent_source', 'NULL'],
+    ['whatsapp_consent_version', 'NULL']
   ];
   return cols
     .map(([c, def]) => (map[c] ? `${alias}.${c} AS ${c}` : `${def} AS ${c}`))
@@ -1018,11 +1031,19 @@ const createCustomForgeOrder = async (orderPayload, firebaseUser, requestStoreId
       country: country ? country.trim() : 'India'
     };
 
+    const cfConsent = whatsappConsentService.parseCheckoutConsent({
+      payload: orderPayload,
+      expectedSource: 'store2_custom_forge',
+      buyerPhone,
+      recipientPhone: cleanPhone
+    });
+
     // 12. Insert into custom_forge_orders (Aggregate Order Header)
-    // Check if optional columns (coupon_code, discount_total, discount_amount) exist in custom_forge_orders
+    // Check if optional columns (coupon_code, discount_total, discount_amount, whatsapp consent) exist
     let hasCfCouponCodeCol = false;
     let hasCfDiscountTotalCol = false;
     let hasCfSubsidyCols = false;
+    let hasCfConsentCols = false;
     let discountColName = 'discount_total';
     try {
       const [cfCols] = await connection.execute(
@@ -1031,6 +1052,7 @@ const createCustomForgeOrder = async (orderPayload, firebaseUser, requestStoreId
       const colNames = (cfCols || []).map(c => c.COLUMN_NAME.toLowerCase());
       hasCfCouponCodeCol = colNames.includes('coupon_code');
       hasCfSubsidyCols = colNames.includes('actual_shipping_cost') && colNames.includes('shipping_subsidy');
+      hasCfConsentCols = colNames.includes('whatsapp_opt_in') && colNames.includes('whatsapp_consent_at') && colNames.includes('whatsapp_consent_phone');
       if (colNames.includes('discount_total')) {
         hasCfDiscountTotalCol = true;
         discountColName = 'discount_total';
@@ -1081,11 +1103,38 @@ const createCustomForgeOrder = async (orderPayload, firebaseUser, requestStoreId
       cfParams.push(actualShippingCostPaise, shippingSubsidyPaise);
     }
 
+    if (hasCfConsentCols && cfConsent.present) {
+      cfColumns.push(
+        'whatsapp_opt_in', 'whatsapp_feedback_opt_in', 'whatsapp_consent_phone',
+        'whatsapp_consent_at', 'whatsapp_consent_source', 'whatsapp_consent_version'
+      );
+      cfPlaceholders.push('?', '?', '?', '?', '?', '?');
+      cfParams.push(
+        cfConsent.order_updates_granted ? 1 : 0,
+        cfConsent.feedback_granted ? 1 : 0,
+        cfConsent.bound_phone || null,
+        cfConsent.consent_at || null,
+        cfConsent.consent_source || null,
+        cfConsent.wording_version || null
+      );
+    }
+
     const [orderRes] = await connection.execute(
       `INSERT INTO custom_forge_orders (${cfColumns.join(', ')}) VALUES (${cfPlaceholders.join(', ')})`,
       cfParams
     );
     const orderId = orderRes.insertId;
+
+    if (cfConsent.present) {
+      await whatsappConsentService.persistOrderConsentEvents({
+        connection,
+        storeId: 2,
+        customerId,
+        orderId,
+        isCustomForge: true,
+        consent: cfConsent
+      });
+    }
 
     // 13. Insert all items into custom_forge_order_items and customizations
     for (const item of preparedItems) {

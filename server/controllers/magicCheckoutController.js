@@ -1,4 +1,6 @@
 const magicCheckoutService = require('../services/magicCheckoutService');
+const whatsappConsentService = require('../services/whatsappConsentService');
+const { pool } = require('../config/database');
 const { sendSuccess, sendError } = require('../utils/responseHandler');
 
 const enforceMarshansStore = (req, res) => {
@@ -358,6 +360,103 @@ const trackGuestOrderHandler = async (req, res, next) => {
   }
 };
 
+/**
+ * Store 2 Guest/Order-Verified WhatsApp Opt-Out
+ * POST /api/marshans/whatsapp/opt-out
+ */
+const guestWhatsAppOptOutHandler = async (req, res, next) => {
+  try {
+    if (!enforceMarshansStore(req, res)) return;
+    const { order_number, orderNumber, guest_order_token, guestOrderToken } = req.body || {};
+    const tokenHeader = req.headers['x-guest-order-token'] || guest_order_token || guestOrderToken || null;
+    const result = await magicCheckoutService.optOutStore2GuestOrder({
+      orderNumber: order_number || orderNumber || '',
+      guestOrderToken: tokenHeader,
+      firebaseUser: req.user || null
+    });
+    if (!result) {
+      return sendError(res, 'Order not found for Store 2 (THE MARSHANS).', 404);
+    }
+    return sendSuccess(res, result, 'WhatsApp notifications have been opted out for your number.');
+  } catch (err) {
+    if (err.statusCode) return sendError(res, err.message, err.statusCode);
+    return next(err);
+  }
+};
+
+/**
+ * Store 2 Authenticated Customer WhatsApp Preference Lookup
+ * GET /api/marshans/whatsapp/preferences
+ */
+const getCustomerWhatsAppPrefHandler = async (req, res, next) => {
+  try {
+    if (!enforceMarshansStore(req, res)) return;
+    if (!req.user || !req.user.uid) {
+      return sendError(res, 'Authentication required to view WhatsApp notification preferences.', 401);
+    }
+    const [uRows] = await pool.execute(
+      'SELECT id, phone FROM users WHERE firebase_uid = ? LIMIT 1',
+      [req.user.uid]
+    );
+    const phone = uRows?.[0]?.phone || req.user.phoneNumber || null;
+    if (!phone) {
+      return sendSuccess(res, { phone_available: false, opted_out: false }, 'No mobile number found on profile');
+    }
+    const pref = await whatsappConsentService.getPhonePreference({ phone });
+    return sendSuccess(res, {
+      phone_available: pref.phone_valid,
+      masked_phone: pref.phone_normalized ? `${pref.phone_normalized.slice(0, 4)}****${pref.phone_normalized.slice(-2)}` : null,
+      opted_out: Boolean(pref.opted_out),
+      opted_out_at: pref.opted_out_at || null
+    }, 'WhatsApp preference retrieved');
+  } catch (err) {
+    return next(err);
+  }
+};
+
+/**
+ * Store 2 Authenticated Customer WhatsApp Preference Update
+ * PUT /api/marshans/whatsapp/preferences
+ */
+const updateCustomerWhatsAppPrefHandler = async (req, res, next) => {
+  try {
+    if (!enforceMarshansStore(req, res)) return;
+    if (!req.user || !req.user.uid) {
+      return sendError(res, 'Authentication required to update WhatsApp notification preferences.', 401);
+    }
+    const { opted_out } = req.body || {};
+    if (typeof opted_out !== 'boolean') {
+      return sendError(res, 'Boolean opted_out field is required.', 400);
+    }
+    const [uRows] = await pool.execute(
+      'SELECT id, phone FROM users WHERE firebase_uid = ? LIMIT 1',
+      [req.user.uid]
+    );
+    const customerId = uRows?.[0]?.id || null;
+    const phone = uRows?.[0]?.phone || req.user.phoneNumber || null;
+    if (!phone) {
+      return sendError(res, 'No verified mobile number found on your customer profile.', 400);
+    }
+    const result = await whatsappConsentService.updateCustomerPreference({
+      phone,
+      optedOut: opted_out,
+      customerId,
+      source: 'customer_account_pref'
+    });
+    if (!result.ok) {
+      const code = result.reason === 'CONSENT_TABLES_UNAVAILABLE' ? 503 : 400;
+      return sendError(res, `Unable to update WhatsApp preference (${result.reason}).`, code);
+    }
+    return sendSuccess(res, {
+      opted_out,
+      outcome: result.outcome,
+      masked_phone: `${result.phone.slice(0, 4)}****${result.phone.slice(-2)}`
+    }, opted_out ? 'Opted out of WhatsApp notifications' : 'WhatsApp preference updated');
+  } catch (err) {
+    return next(err);
+  }
+};
+
 module.exports = {
   quoteDeliveryHandler,
   createMagicOrderHandler,
@@ -367,6 +466,9 @@ module.exports = {
   verifyDirectPaymentHandler,
   getCheckoutConfirmationOrderHandler,
   trackGuestOrderHandler,
+  guestWhatsAppOptOutHandler,
+  getCustomerWhatsAppPrefHandler,
+  updateCustomerWhatsAppPrefHandler,
   magicGetPromotionsHandler,
   magicApplyPromotionHandler,
   magicShippingInfoHandler,

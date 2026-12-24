@@ -9,6 +9,7 @@ const core = require('../utils/taxCore');
 const taxUtils = require('../utils/taxUtils');
 const taxProfileService = require('./taxProfileService');
 const customForgeService = require('./customForgeService');
+const whatsappConsentService = require('./whatsappConsentService');
 
 let hasTaxColsCached = null;
 const checkHasTaxCols = async () => {
@@ -59,7 +60,13 @@ const checkTableOpsCols = async (tableName = 'orders') => {
     'refund_id',
     'refund_amount',
     'refund_status',
-    'refunded_at'
+    'refunded_at',
+    'whatsapp_opt_in',
+    'whatsapp_feedback_opt_in',
+    'whatsapp_consent_phone',
+    'whatsapp_consent_at',
+    'whatsapp_consent_source',
+    'whatsapp_consent_version'
   ];
   const map = {};
   for (const col of wanted) map[col] = false;
@@ -96,7 +103,13 @@ const buildOpsSelectSql = (alias, colsMap, { includeLegacyCourierCols = false } 
     ['refund_id', 'NULL'],
     ['refund_amount', '0'],
     ['refund_status', 'NULL'],
-    ['refunded_at', 'NULL']
+    ['refunded_at', 'NULL'],
+    ['whatsapp_opt_in', 'NULL'],
+    ['whatsapp_feedback_opt_in', 'NULL'],
+    ['whatsapp_consent_phone', 'NULL'],
+    ['whatsapp_consent_at', 'NULL'],
+    ['whatsapp_consent_source', 'NULL'],
+    ['whatsapp_consent_version', 'NULL']
   ];
   if (includeLegacyCourierCols) {
     cols.push(['courier', 'NULL'], ['tracking_no', 'NULL'], ['ship_date', 'NULL']);
@@ -1438,11 +1451,21 @@ const createCustomerOrder = async (orderPayload, firebaseUser) => {
     };
 
     // 10. Insert into orders table (check for columns dynamically)
+    const store2Consent = activeStoreId === 2
+      ? whatsappConsentService.parseCheckoutConsent({
+          payload: orderPayload,
+          expectedSource: 'store2_retail_api',
+          buyerPhone,
+          recipientPhone: cleanPhone
+        })
+      : { present: false };
+
     let hasPhoneCol = false;
     let hasStoreIdCol = true;
     let hasTaxCols = false;
     let hasShippingMethodCol = false;
     let hasActualShippingCols = false;
+    let hasConsentCols = false;
 
     try {
       const [orderCols] = await connection.execute(
@@ -1454,6 +1477,7 @@ const createCustomerOrder = async (orderPayload, firebaseUser) => {
       hasTaxCols = colNames.includes('tax_amount');
       hasShippingMethodCol = colNames.includes('shipping_method');
       hasActualShippingCols = colNames.includes('actual_shipping_cost') && colNames.includes('shipping_subsidy');
+      hasConsentCols = colNames.includes('whatsapp_opt_in') && colNames.includes('whatsapp_consent_at') && colNames.includes('whatsapp_consent_phone');
     } catch (e) { }
     const hasSnapshotCols = taxSupport.orderSnapshot;
 
@@ -1538,9 +1562,36 @@ const createCustomerOrder = async (orderPayload, firebaseUser) => {
       validatedCoupon ? validatedCoupon.code : null
     );
 
+    if (activeStoreId === 2 && hasConsentCols && store2Consent.present) {
+      orderColumns.push(
+        'whatsapp_opt_in', 'whatsapp_feedback_opt_in', 'whatsapp_consent_phone',
+        'whatsapp_consent_at', 'whatsapp_consent_source', 'whatsapp_consent_version'
+      );
+      orderPlaceholders.push('?', '?', '?', '?', '?', '?');
+      orderParams.push(
+        store2Consent.order_updates_granted ? 1 : 0,
+        store2Consent.feedback_granted ? 1 : 0,
+        store2Consent.bound_phone || null,
+        store2Consent.consent_at || null,
+        store2Consent.consent_source || null,
+        store2Consent.wording_version || null
+      );
+    }
+
     const orderInsertQuery = `INSERT INTO orders (${orderColumns.join(', ')}) VALUES (${orderPlaceholders.join(', ')})`;
     const [orderResult] = await connection.execute(orderInsertQuery, orderParams);
     const orderId = orderResult.insertId;
+
+    if (activeStoreId === 2 && store2Consent.present) {
+      await whatsappConsentService.persistOrderConsentEvents({
+        connection,
+        storeId: 2,
+        customerId,
+        orderId,
+        isCustomForge: false,
+        consent: store2Consent
+      });
+    }
 
     // 11. Insert order items (Hybrid Architecture Bridge & Tax Snapshot)
     let hasMarshansProductCol = false;

@@ -32,6 +32,7 @@ const https = require('https');
 const crypto = require('crypto');
 const { pool } = require('../config/database');
 const { normalizeIndianPhoneNumber } = require('../utils/phoneUtils');
+const whatsappConsentService = require('./whatsappConsentService');
 
 // Supported Store IDs (Store 1 requires explicit independent CHIPAKK_WHATSAPP_* config and defaults to disabled)
 const SUPPORTED_WHATSAPP_STORES = new Set([1, 2]);
@@ -56,19 +57,38 @@ const inFlightLocks = new Set();
 const MAX_WEBHOOK_EVENT_CACHE_SIZE = 2000;
 const processedWebhookEvents = new Map();
 
-// Valid status transitions (failed may follow queued/sent/delivered, never overwrite read)
+// Durable cross-worker pre-send claim lease duration (seconds)
+const CLAIM_LEASE_SECONDS = 30;
+
+// Valid status transitions (failed may follow queued/sent/delivered/acceptance_uncertain/sending, never overwrite read)
 const STATUS_RANK = {
-  queued: 0,
-  accepted: 0,
   scheduled: 0,
   gated: 0,
   skipped: 0,
-  sent: 1,
-  delivered: 2,
-  read: 3,
-  failed: 3
+  rejected: 0,
+  failed_definite: 0,
+  sending: 1,
+  acceptance_uncertain: 1,
+  queued: 1,
+  accepted: 1,
+  sent: 2,
+  delivered: 3,
+  read: 4,
+  failed: 4
 };
 const VALID_WEBHOOK_STATUSES = new Set(['sent', 'delivered', 'read', 'failed']);
+// 'sending' is intentionally evaluated by acquireNotificationSendClaim() so expired worker leases
+// are promoted to 'acceptance_uncertain' and active leases return IN_FLIGHT_DB_CLAIMED.
+const NON_RESENDABLE_STATUSES = new Set([
+  'acceptance_uncertain',
+  'queued',
+  'accepted',
+  'sent',
+  'delivered',
+  'read',
+  'failed'
+]);
+const CLAIMABLE_RETRY_STATUSES = new Set(['scheduled', 'gated', 'skipped', 'failed_definite', 'rejected']);
 
 /**
  * Validates and resolves the Meta Graph API version, safely falling back to v21.0.
@@ -196,9 +216,23 @@ function getConfig(storeId = 2) {
   const webhookVerifyToken = (process.env.MARSHANS_WHATSAPP_WEBHOOK_VERIFY_TOKEN || '').trim();
   const appSecret = (process.env.MARSHANS_WHATSAPP_APP_SECRET || '').trim();
   const languageCode = (process.env.MARSHANS_WHATSAPP_TEMPLATE_LANG || 'en').trim();
-  const graphApiVersion = resolveGraphApiVersion(
-    process.env.MARSHANS_WHATSAPP_GRAPH_API_VERSION || process.env.MARSHANS_WHATSAPP_API_VERSION
-  );
+  const rawGraphEnv = process.env.MARSHANS_WHATSAPP_GRAPH_API_VERSION || process.env.MARSHANS_WHATSAPP_API_VERSION;
+  const cleanRawGraph = rawGraphEnv ? String(rawGraphEnv).trim().toLowerCase().replace(/^(\d+\.\d+)$/, 'v$1') : '';
+  const graphApiVersionValid = !cleanRawGraph || SUPPORTED_GRAPH_API_VERSIONS.has(cleanRawGraph);
+  const graphApiVersion = resolveGraphApiVersion(rawGraphEnv);
+
+  const isFeedbackEnabled =
+    process.env.MARSHANS_WHATSAPP_FEEDBACK_ENABLED === 'true' ||
+    process.env.MARSHANS_WHATSAPP_FEEDBACK_ENABLED === true;
+  const testModeEnabled =
+    process.env.MARSHANS_WHATSAPP_TEST_MODE === 'true' ||
+    process.env.MARSHANS_WHATSAPP_TEST_MODE === true;
+  const testRecipientAllowlist = Array.from(new Set(
+    String(process.env.MARSHANS_WHATSAPP_TEST_RECIPIENT_ALLOWLIST || '')
+      .split(',')
+      .map((raw) => whatsappConsentService.normalizeWhatsAppPhone(raw))
+      .filter(Boolean)
+  ));
 
   const templates = {
     [EVENT_TYPES.ORDER_CONFIRMATION]: (process.env.MARSHANS_WHATSAPP_TEMPLATE_ORDER_CONFIRMATION || process.env.MARSHANS_WHATSAPP_TEMPLATE_NAME || 'marshans_order_confirmation').trim(),
@@ -209,7 +243,7 @@ function getConfig(storeId = 2) {
   };
 
   const hasCredentials = Boolean(phoneNumberId && accessToken);
-  const isSendingActive = isEnabled && isApproved && hasCredentials;
+  const isSendingActive = isEnabled && isApproved && hasCredentials && graphApiVersionValid;
 
   let activationState = 'ACTIVE';
   if (!isEnabled) {
@@ -218,12 +252,17 @@ function getConfig(storeId = 2) {
     activationState = 'CREDENTIALS_MISSING';
   } else if (!isApproved) {
     activationState = 'PENDING_APPROVAL';
+  } else if (!graphApiVersionValid) {
+    activationState = 'UNSUPPORTED_GRAPH_API_VERSION';
   }
 
   return {
     storeId: 2,
     storeName: storeMeta.storeName,
     isEnabled,
+    isFeedbackEnabled,
+    testModeEnabled,
+    testRecipientAllowlist,
     approvalStatus: rawApproval,
     isApproved,
     hasCredentials,
@@ -236,6 +275,7 @@ function getConfig(storeId = 2) {
     appSecret,
     languageCode,
     graphApiVersion,
+    graphApiVersionValid,
     storefrontUrl: storeMeta.storefrontUrl,
     orderUrl: storeMeta.orderUrl,
     buildReviewUrl: storeMeta.buildReviewUrl,
@@ -377,18 +417,317 @@ function formatPaymentMethod(paymentMethod, storeId = 2) {
  */
 let tableChecked = false;
 let tableExists = false;
+let claimColsChecked = false;
+let claimColsExist = false;
+let qaClaimColsChecked = false;
+let qaClaimColsExist = false;
+
+function clearNotificationSchemaCache() {
+  tableChecked = false;
+  tableExists = false;
+  claimColsChecked = false;
+  claimColsExist = false;
+  qaClaimColsChecked = false;
+  qaClaimColsExist = false;
+}
+
 async function checkTableExists() {
   if (tableChecked) return tableExists;
   try {
     const [rows] = await pool.execute(
       "SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'whatsapp_notification_logs' LIMIT 1"
     );
-    tableExists = rows && rows.length > 0;
-    tableChecked = true;
+    tableExists = Array.isArray(rows) && rows.some((r) => String(r.TABLE_NAME || '').toLowerCase() === 'whatsapp_notification_logs');
+    if (tableExists) tableChecked = true;
   } catch (_) {
     tableExists = false;
   }
   return tableExists;
+}
+
+async function checkClaimColumnsExist() {
+  if (claimColsChecked && claimColsExist) return true;
+  try {
+    const [rows] = await pool.execute(
+      "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'whatsapp_notification_logs' AND COLUMN_NAME IN ('claim_token', 'correlation_id', 'lease_expires_at')"
+    );
+    const names = new Set((rows || []).map((r) => String(r.COLUMN_NAME || '').toLowerCase()));
+    claimColsExist = names.has('claim_token') && names.has('correlation_id') && names.has('lease_expires_at');
+    if (claimColsExist) claimColsChecked = true;
+  } catch (_) {
+    claimColsExist = false;
+  }
+  return claimColsExist;
+}
+
+async function checkQaClaimColumnsExist() {
+  if (qaClaimColsChecked && qaClaimColsExist) return true;
+  try {
+    const [rows] = await pool.execute(
+      "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'whatsapp_qa_test_logs' AND COLUMN_NAME IN ('claim_token', 'correlation_id', 'lease_expires_at')"
+    );
+    const names = new Set((rows || []).map((r) => String(r.COLUMN_NAME || '').toLowerCase()));
+    qaClaimColsExist = names.has('claim_token') && names.has('correlation_id') && names.has('lease_expires_at');
+    if (qaClaimColsExist) qaClaimColsChecked = true;
+  } catch (_) {
+    qaClaimColsExist = false;
+  }
+  return qaClaimColsExist;
+}
+
+/**
+ * Generates an outbound correlation ID sent as Meta Cloud API `biz_opaque_callback_data`
+ * so delayed status webhooks can correlate and reconcile ambiguous acceptances.
+ */
+function buildCorrelationId(storeId, eventType, orderId, isCustomForge) {
+  const rnd = crypto.randomBytes(6).toString('hex');
+  return `mrsh:${storeId}:${eventType}:${orderId}:${isCustomForge ? 1 : 0}:${rnd}`.slice(0, 128);
+}
+
+/**
+ * Atomically claims a notification slot BEFORE calling Meta Cloud API so concurrent
+ * Node workers can never double-send the same order event or scheduled feedback row.
+ * Expired 'sending' leases transition to 'acceptance_uncertain' and NEVER auto-resend.
+ */
+async function acquireNotificationSendClaim({
+  storeId,
+  orderId,
+  orderNumber,
+  isCustomForge,
+  eventType,
+  recipientPhone,
+  customerName,
+  templateName,
+  templateLanguage,
+  templateStatus,
+  payload
+}) {
+  const claimToken = crypto.randomBytes(16).toString('hex');
+  const correlationId = buildCorrelationId(storeId, eventType, orderId, isCustomForge);
+  const hasTable = await checkTableExists();
+  if (!hasTable) {
+    return {
+      claimed: true,
+      fallbackNoTable: true,
+      hasClaimCols: false,
+      claimToken,
+      correlationId
+    };
+  }
+
+  const hasClaimCols = await checkClaimColumnsExist();
+  const payloadJson = payload ? JSON.stringify(payload) : null;
+  const isCfFlag = isCustomForge ? 1 : 0;
+
+  try {
+    // 1. Atomic initial insert race: at most ONE worker can create the unique (store_id, event_type, order_id, is_custom_forge) row
+    let insertRes;
+    if (hasClaimCols) {
+      [insertRes] = await pool.execute(
+        `INSERT IGNORE INTO whatsapp_notification_logs (
+          store_id, order_id, order_number, is_custom_forge, event_type,
+          recipient_phone, customer_name, template_name, template_language,
+          template_status, payload, meta_message_id, status, error_message,
+          claim_token, correlation_id, lease_expires_at, attempts
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'sending', NULL, ?, ?, DATE_ADD(NOW(), INTERVAL ? SECOND), 1)`,
+        [
+          storeId, orderId, orderNumber, isCfFlag, eventType,
+          recipientPhone, customerName, templateName, templateLanguage,
+          templateStatus, payloadJson, claimToken, correlationId, CLAIM_LEASE_SECONDS
+        ]
+      );
+    } else {
+      [insertRes] = await pool.execute(
+        `INSERT IGNORE INTO whatsapp_notification_logs (
+          store_id, order_id, order_number, is_custom_forge, event_type,
+          recipient_phone, customer_name, template_name, template_language,
+          template_status, payload, meta_message_id, status, error_message, attempts
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'sending', NULL, 1)`,
+        [
+          storeId, orderId, orderNumber, isCfFlag, eventType,
+          recipientPhone, customerName, templateName, templateLanguage,
+          templateStatus, payloadJson
+        ]
+      );
+    }
+
+    if (Number(insertRes?.affectedRows || 0) === 1) {
+      return { claimed: true, hasClaimCols, claimToken, correlationId };
+    }
+
+    // 2. Row already exists (e.g. 'scheduled' feedback, 'gated', 'skipped', or 'failed_definite').
+    // Atomically transition ONLY claimable non-accepted states with meta_message_id IS NULL into 'sending'.
+    let updRes;
+    if (hasClaimCols) {
+      [updRes] = await pool.execute(
+        `UPDATE whatsapp_notification_logs
+         SET
+           recipient_phone = ?,
+           customer_name = ?,
+           template_name = ?,
+           template_language = ?,
+           template_status = ?,
+           payload = ?,
+           status = 'sending',
+           error_message = NULL,
+           claim_token = ?,
+           correlation_id = ?,
+           lease_expires_at = DATE_ADD(NOW(), INTERVAL ? SECOND),
+           attempts = attempts + 1,
+           updated_at = NOW()
+         WHERE store_id = ? AND event_type = ? AND order_id = ? AND is_custom_forge = ?
+           AND status IN ('scheduled', 'gated', 'skipped', 'failed_definite', 'rejected')
+           AND meta_message_id IS NULL`,
+        [
+          recipientPhone, customerName, templateName, templateLanguage, templateStatus, payloadJson,
+          claimToken, correlationId, CLAIM_LEASE_SECONDS,
+          storeId, eventType, orderId, isCfFlag
+        ]
+      );
+    } else {
+      [updRes] = await pool.execute(
+        `UPDATE whatsapp_notification_logs
+         SET
+           recipient_phone = ?,
+           customer_name = ?,
+           template_name = ?,
+           template_language = ?,
+           template_status = ?,
+           payload = ?,
+           status = 'sending',
+           error_message = NULL,
+           attempts = attempts + 1,
+           updated_at = NOW()
+         WHERE store_id = ? AND event_type = ? AND order_id = ? AND is_custom_forge = ?
+           AND status IN ('scheduled', 'gated', 'skipped', 'failed_definite', 'rejected')
+           AND meta_message_id IS NULL`,
+        [
+          recipientPhone, customerName, templateName, templateLanguage, templateStatus, payloadJson,
+          storeId, eventType, orderId, isCfFlag
+        ]
+      );
+    }
+
+    if (Number(updRes?.affectedRows || 0) === 1) {
+      return { claimed: true, hasClaimCols, claimToken, correlationId };
+    }
+
+    // 3. Could not claim — inspect authoritative row state cleanly
+    const [existingRows] = await pool.execute(
+      hasClaimCols
+        ? `SELECT id, status, meta_message_id, correlation_id, lease_expires_at
+           FROM whatsapp_notification_logs
+           WHERE store_id = ? AND event_type = ? AND order_id = ? AND is_custom_forge = ?
+           LIMIT 1`
+        : `SELECT id, status, meta_message_id, created_at
+           FROM whatsapp_notification_logs
+           WHERE store_id = ? AND event_type = ? AND order_id = ? AND is_custom_forge = ?
+           LIMIT 1`,
+      [storeId, eventType, orderId, isCfFlag]
+    );
+    const existing = existingRows?.[0] || null;
+    const existingStatus = String(existing?.status || '').trim().toLowerCase();
+
+    if (existingStatus === 'sending') {
+      const leaseExpired = hasClaimCols && existing?.lease_expires_at
+        ? new Date(existing.lease_expires_at).getTime() <= Date.now()
+        : false;
+      if (leaseExpired) {
+        // Worker crashed or lease elapsed without conclusive outcome -> mark acceptance_uncertain and NEVER auto-resend
+        await pool.execute(
+          `UPDATE whatsapp_notification_logs
+           SET status = 'acceptance_uncertain',
+               error_message = COALESCE(error_message, 'Previous worker claim lease expired before Meta acceptance confirmation; automatic resend blocked.'),
+               lease_expires_at = NULL,
+               updated_at = NOW()
+           WHERE id = ? AND status = 'sending' AND lease_expires_at <= NOW()`,
+          [existing.id]
+        ).catch(() => {});
+        return { claimed: false, reason: 'EXPIRED_CLAIM_AMBIGUOUS', existingStatus: 'acceptance_uncertain', existing };
+      }
+      return { claimed: false, reason: 'IN_FLIGHT_DB_CLAIMED', existingStatus: 'sending', existing };
+    }
+
+    if (existingStatus === 'acceptance_uncertain') {
+      return { claimed: false, reason: 'ACCEPTANCE_UNCERTAIN_DO_NOT_RESEND', existingStatus, existing };
+    }
+
+    if (['queued', 'accepted', 'sent', 'delivered', 'read'].includes(existingStatus) || existing?.meta_message_id) {
+      return { claimed: false, reason: 'ALREADY_SENT', existingStatus, existing };
+    }
+
+    return { claimed: false, reason: 'TERMINAL_NOTIFICATION_STATUS', existingStatus, existing };
+  } catch (err) {
+    console.warn('[WhatsApp Service] Claim acquisition failed, failing closed:', err.message);
+    return { claimed: false, reason: 'CLAIM_DB_ERROR', existingStatus: 'error', error: err.message };
+  }
+}
+
+/**
+ * Transitions an owned 'sending' claim atomically to 'queued', 'acceptance_uncertain',
+ * 'failed_definite', or 'skipped'. Never regresses webhook-advanced statuses.
+ */
+async function finalizeNotificationSendClaim({
+  storeId,
+  orderId,
+  isCustomForge,
+  eventType,
+  claimToken,
+  hasClaimCols,
+  newStatus,
+  metaMessageId = null,
+  errorMessage = null
+}) {
+  const hasTable = await checkTableExists();
+  if (!hasTable) return null;
+  const isCfFlag = isCustomForge ? 1 : 0;
+
+  try {
+    if (hasClaimCols && claimToken) {
+      if (newStatus === 'queued') {
+        const [res] = await pool.execute(
+          `UPDATE whatsapp_notification_logs
+           SET
+             meta_message_id = COALESCE(meta_message_id, ?),
+             error_message = CASE WHEN status IN ('sending', 'acceptance_uncertain') THEN NULL ELSE error_message END,
+             status = CASE WHEN status IN ('sending', 'acceptance_uncertain') THEN 'queued' ELSE status END,
+             lease_expires_at = NULL,
+             updated_at = NOW()
+           WHERE store_id = ? AND event_type = ? AND order_id = ? AND is_custom_forge = ? AND claim_token = ?`,
+          [metaMessageId, storeId, eventType, orderId, isCfFlag, claimToken]
+        );
+        return res.affectedRows;
+      }
+
+      const [res] = await pool.execute(
+        `UPDATE whatsapp_notification_logs
+         SET
+           claim_token = CASE WHEN ? = 'skipped' AND status = 'sending' THEN NULL ELSE claim_token END,
+           error_message = CASE WHEN status = 'sending' THEN ? ELSE error_message END,
+           status = CASE WHEN status = 'sending' THEN ? ELSE status END,
+           lease_expires_at = NULL,
+           updated_at = NOW()
+         WHERE store_id = ? AND event_type = ? AND order_id = ? AND is_custom_forge = ? AND claim_token = ?`,
+        [newStatus, errorMessage, newStatus, storeId, eventType, orderId, isCfFlag, claimToken]
+      );
+      return res.affectedRows;
+    }
+
+    const [res] = await pool.execute(
+      `UPDATE whatsapp_notification_logs
+       SET
+         status = CASE WHEN status = 'sending' THEN ? ELSE status END,
+         meta_message_id = COALESCE(meta_message_id, ?),
+         error_message = CASE WHEN status = 'sending' THEN ? ELSE error_message END,
+         updated_at = NOW()
+       WHERE store_id = ? AND event_type = ? AND order_id = ? AND is_custom_forge = ? AND status IN ('sending', 'acceptance_uncertain')`,
+      [newStatus, metaMessageId, errorMessage, storeId, eventType, orderId, isCfFlag]
+    );
+    return res.affectedRows;
+  } catch (err) {
+    console.warn('[WhatsApp Service] Failed finalizing notification claim:', err.message);
+    return null;
+  }
 }
 
 /**
@@ -448,17 +787,32 @@ async function logNotificationRecord({
         scheduled_at, sent_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON DUPLICATE KEY UPDATE
-        recipient_phone = VALUES(recipient_phone),
-        customer_name = VALUES(customer_name),
-        template_name = VALUES(template_name),
+        recipient_phone = CASE
+          WHEN status IN ('sending', 'acceptance_uncertain', 'queued', 'accepted', 'sent', 'delivered', 'read', 'failed') THEN recipient_phone
+          ELSE VALUES(recipient_phone)
+        END,
+        customer_name = COALESCE(customer_name, VALUES(customer_name)),
+        template_name = CASE
+          WHEN status IN ('sending', 'acceptance_uncertain', 'queued', 'accepted', 'sent', 'delivered', 'read', 'failed') THEN template_name
+          ELSE VALUES(template_name)
+        END,
         template_status = VALUES(template_status),
-        payload = VALUES(payload),
-        meta_message_id = COALESCE(VALUES(meta_message_id), meta_message_id),
-        status = VALUES(status),
-        error_message = VALUES(error_message),
-        attempts = attempts + 1,
-        scheduled_at = COALESCE(VALUES(scheduled_at), scheduled_at),
-        sent_at = COALESCE(VALUES(sent_at), sent_at),
+        payload = COALESCE(payload, VALUES(payload)),
+        meta_message_id = COALESCE(meta_message_id, VALUES(meta_message_id)),
+        status = CASE
+          WHEN status IN ('sending', 'acceptance_uncertain', 'queued', 'accepted', 'sent', 'delivered', 'read', 'failed') THEN status
+          ELSE VALUES(status)
+        END,
+        error_message = CASE
+          WHEN status IN ('sending', 'acceptance_uncertain', 'queued', 'accepted', 'sent', 'delivered', 'read', 'failed') THEN error_message
+          ELSE VALUES(error_message)
+        END,
+        attempts = CASE
+          WHEN status IN ('sending', 'acceptance_uncertain', 'queued', 'accepted', 'sent', 'delivered', 'read', 'failed') THEN attempts
+          ELSE attempts + 1
+        END,
+        scheduled_at = COALESCE(scheduled_at, VALUES(scheduled_at)),
+        sent_at = COALESCE(sent_at, VALUES(sent_at)),
         updated_at = NOW()
     `;
 
@@ -674,8 +1028,14 @@ function buildTemplateBodyParameters(eventType, order, isCustomForge = false, ex
 /**
  * Builds the complete Meta Graph API payload
  */
-function buildMetaMessagePayload({ recipientPhone, templateName, languageCode, parameters = [] }) {
-  return {
+function buildMetaMessagePayload({
+  recipientPhone,
+  templateName,
+  languageCode,
+  parameters = [],
+  bizOpaqueCallbackData = null
+}) {
+  const payload = {
     messaging_product: 'whatsapp',
     recipient_type: 'individual',
     to: recipientPhone,
@@ -693,10 +1053,15 @@ function buildMetaMessagePayload({ recipientPhone, templateName, languageCode, p
       ]
     }
   };
+  if (typeof bizOpaqueCallbackData === 'string' && bizOpaqueCallbackData.trim()) {
+    payload.biz_opaque_callback_data = bizOpaqueCallbackData.trim().slice(0, 512);
+  }
+  return payload;
 }
 
 /**
- * Executes an HTTPS POST request to Meta Cloud API
+ * Executes an HTTPS POST request to Meta Cloud API.
+ * Explicitly classifies definite 4xx rejections vs ambiguous timeouts/5xx/malformed responses.
  */
 async function callMetaCloudApi(payload, cfg) {
   if (metaApiTransportOverride) {
@@ -736,18 +1101,33 @@ async function callMetaCloudApi(payload, cfg) {
             const err = new Error(errMsg);
             err.statusCode = res.statusCode;
             err.metaResponse = parsed;
+            // HTTP 4xx with parsed Meta JSON error never queued a message at Meta.
+            // HTTP 5xx (or non-JSON gateway responses) may have partially succeeded upstream.
+            err.isDefiniteRejection = res.statusCode >= 400 && res.statusCode < 500 && Boolean(metaErr.message || metaErr.code);
+            err.isAmbiguousAcceptance = !err.isDefiniteRejection;
             reject(err);
           }
         } catch (parseErr) {
-          reject(new Error(`Failed to parse Meta API response: ${data.slice(0, 200)}`));
+          const err = new Error(`Failed to parse Meta API response (HTTP ${res.statusCode}): ${data.slice(0, 200)}`);
+          err.statusCode = res.statusCode;
+          err.isDefiniteRejection = false;
+          err.isAmbiguousAcceptance = true;
+          reject(err);
         }
       });
     });
 
-    req.on('error', (err) => { reject(err); });
+    req.on('error', (networkErr) => {
+      networkErr.isDefiniteRejection = false;
+      networkErr.isAmbiguousAcceptance = true;
+      reject(networkErr);
+    });
     req.on('timeout', () => {
       req.destroy();
-      reject(new Error('Meta Cloud API request timed out (10s)'));
+      const timeoutErr = new Error('Meta Cloud API request timed out (10s); acceptance outcome uncertain');
+      timeoutErr.isDefiniteRejection = false;
+      timeoutErr.isAmbiguousAcceptance = true;
+      reject(timeoutErr);
     });
 
     req.write(postData);
@@ -806,6 +1186,7 @@ async function dispatchNotification({
       };
     }
 
+    // Fail closed if customer explicitly opted out in memory before resolving phone
     if (order.whatsapp_opt_in === false || order.whatsapp_opt_out === true || order.whatsapp_opt_out === 1) {
       return {
         success: true,
@@ -831,22 +1212,35 @@ async function dispatchNotification({
     inFlightLocks.add(lockKey);
 
     try {
-      // 3. Database deduplication check: never blindly retry messages already accepted/queued, sent, delivered, or read
+      // 3. Fast DB pre-check: never retry accepted, sending, ambiguous, or webhook-failed messages
       const existing = await hasEventBeenRecorded(sId, eventType, numOrderId, isCustomForge);
       const existingStatus = existing ? String(existing.status || '').trim().toLowerCase() : '';
-      const alreadyAcceptedOrSent = existing && (
-        ['queued', 'accepted', 'sent', 'delivered', 'read'].includes(existingStatus) ||
-        (Boolean(existing.meta_message_id) && !['failed', 'skipped', 'gated', 'scheduled'].includes(existingStatus))
-      );
-      if (alreadyAcceptedOrSent) {
-        return {
-          success: true,
-          status: 'already_sent',
-          prior_status: existingStatus,
-          delivery_confirmed: existingStatus === 'delivered' || existingStatus === 'read',
-          meta_message_id: existing.meta_message_id,
-          message: `Notification for ${eventType} on order ${orderNumber} was already accepted/sent (status: ${existingStatus}).`
-        };
+      if (existing) {
+        if (existingStatus === 'acceptance_uncertain') {
+          return {
+            success: false,
+            status: 'acceptance_uncertain',
+            reason: 'ACCEPTANCE_UNCERTAIN_DO_NOT_RESEND',
+            accepted_by_meta: 'uncertain',
+            definite_rejection: false,
+            retry_allowed: false,
+            delivery_confirmed: false,
+            message: `Notification for ${eventType} on order ${orderNumber} has uncertain Meta acceptance status; automatic resend blocked.`
+          };
+        }
+        const alreadyHandled =
+          NON_RESENDABLE_STATUSES.has(existingStatus) ||
+          (Boolean(existing.meta_message_id) && !CLAIMABLE_RETRY_STATUSES.has(existingStatus));
+        if (alreadyHandled) {
+          return {
+            success: true,
+            status: 'already_sent',
+            prior_status: existingStatus,
+            delivery_confirmed: existingStatus === 'delivered' || existingStatus === 'read',
+            meta_message_id: existing.meta_message_id,
+            message: `Notification for ${eventType} on order ${orderNumber} was already claimed/accepted (status: ${existingStatus}).`
+          };
+        }
       }
 
       // 4. Resolve customer recipient phone number
@@ -882,6 +1276,26 @@ async function dispatchNotification({
         };
       }
 
+      // 4.5 Store 2 Fail-Closed Explicit Consent Verification
+      if (sId === 2) {
+        const consentCheck = await whatsappConsentService.checkStore2DispatchConsent({
+          order,
+          orderId: numOrderId,
+          isCustomForge,
+          eventType,
+          recipientPhone
+        });
+        if (!consentCheck.allowed) {
+          console.warn(`[WhatsApp Service] Blocked ${eventType} for order ${orderNumber} (store 2): ${consentCheck.reason}`);
+          return {
+            success: true,
+            status: 'skipped',
+            reason: consentCheck.reason,
+            message: `WhatsApp notification withheld (${consentCheck.reason}).`
+          };
+        }
+      }
+
       // 5. Check configuration and gating for this store
       const cfg = storeCfgForPhoneSkip;
       const templateName = cfg.templates[eventType];
@@ -907,6 +1321,17 @@ async function dispatchNotification({
           message: `No Meta template configured for store ${sId} event ${eventType}.`
         };
       }
+
+      // Separate feedback categorization / permitted-usage gate
+      if (sId === 2 && eventType === EVENT_TYPES.CUSTOMER_FEEDBACK && !cfg.isFeedbackEnabled) {
+        return {
+          success: true,
+          status: 'skipped',
+          reason: 'FEEDBACK_TEMPLATE_DISABLED',
+          message: 'Post-delivery WhatsApp feedback messages are disabled pending template categorization verification.'
+        };
+      }
+
       const customerName = resolveCustomerName(order);
       const parameters = buildTemplateBodyParameters(eventType, order, isCustomForge, extraData, sId);
       const metaPayload = buildMetaMessagePayload({
@@ -950,34 +1375,119 @@ async function dispatchNotification({
         };
       }
 
-      // 7. Execute live dispatch to Meta Cloud API
+      // 6.5 Acquire atomic DB pre-send claim BEFORE Meta Cloud API call across all workers
+      const claim = await acquireNotificationSendClaim({
+        storeId: sId,
+        orderId: numOrderId,
+        orderNumber,
+        isCustomForge,
+        eventType,
+        recipientPhone,
+        customerName,
+        templateName,
+        templateLanguage: cfg.languageCode,
+        templateStatus: cfg.approvalStatus,
+        payload: metaPayload
+      });
+
+      if (!claim.claimed) {
+        const claimStatus = String(claim.existingStatus || '').toLowerCase();
+        if (claimStatus === 'acceptance_uncertain') {
+          return {
+            success: false,
+            status: 'acceptance_uncertain',
+            reason: claim.reason || 'ACCEPTANCE_UNCERTAIN_DO_NOT_RESEND',
+            accepted_by_meta: 'uncertain',
+            definite_rejection: false,
+            retry_allowed: false,
+            delivery_confirmed: false,
+            message: `Notification for ${eventType} on order ${orderNumber} has ambiguous/expired claim; automatic resend blocked.`
+          };
+        }
+        if (['queued', 'accepted', 'sent', 'delivered', 'read'].includes(claimStatus) || claim.existing?.meta_message_id) {
+          return {
+            success: true,
+            status: 'already_sent',
+            prior_status: claimStatus,
+            delivery_confirmed: claimStatus === 'delivered' || claimStatus === 'read',
+            meta_message_id: claim.existing?.meta_message_id || null,
+            message: `Notification for ${eventType} on order ${orderNumber} was already claimed/sent.`
+          };
+        }
+        return {
+          success: claimStatus === 'sending',
+          status: claimStatus === 'sending' ? 'skipped' : 'error',
+          reason: claim.reason || 'IN_FLIGHT_DB_CLAIMED',
+          message: `Notification claim held or blocked (${claim.reason || claimStatus}).`
+        };
+      }
+
+      // Attach correlation ID onto outbound payload for ambiguous-acceptance webhook recovery
+      const outboundPayload = buildMetaMessagePayload({
+        recipientPhone,
+        templateName,
+        languageCode: cfg.languageCode,
+        parameters,
+        bizOpaqueCallbackData: claim.correlationId
+      });
+
+      // 6.7 Just-In-Time (Pre-Send) Consent Re-check AFTER acquiring claim (immediately before Meta call)
+      if (sId === 2) {
+        const preSendConsent = await whatsappConsentService.checkStore2DispatchConsent({
+          order,
+          orderId: numOrderId,
+          isCustomForge,
+          eventType,
+          recipientPhone
+        });
+        if (!preSendConsent.allowed) {
+          console.warn(`[WhatsApp Service] Pre-send opt-out aborted ${eventType} for order ${orderNumber}: ${preSendConsent.reason}`);
+          await finalizeNotificationSendClaim({
+            storeId: sId,
+            orderId: numOrderId,
+            isCustomForge,
+            eventType,
+            claimToken: claim.claimToken,
+            hasClaimCols: claim.hasClaimCols,
+            newStatus: 'skipped',
+            errorMessage: preSendConsent.reason
+          });
+          return {
+            success: true,
+            status: 'skipped',
+            reason: preSendConsent.reason,
+            message: `WhatsApp notification aborted by pre-send consent re-check (${preSendConsent.reason}).`
+          };
+        }
+      }
+
+      // 7. Execute live dispatch to Meta Cloud API under exclusive DB claim ownership
       try {
-        const apiRes = await callMetaCloudApi(metaPayload, cfg);
-        const metaMessageId = apiRes.body?.messages?.[0]?.id || null;
+        const apiRes = await callMetaCloudApi(outboundPayload, cfg);
+        const metaMessageId = typeof apiRes?.body?.messages?.[0]?.id === 'string'
+          ? apiRes.body.messages[0].id.trim()
+          : '';
         if (!metaMessageId) {
-          throw new Error('Meta Cloud API returned HTTP 2xx without a messages[0].id acceptance ID.');
+          const missingIdErr = new Error('Meta Cloud API returned HTTP 2xx without a messages[0].id acceptance ID.');
+          missingIdErr.isDefiniteRejection = false;
+          missingIdErr.isAmbiguousAcceptance = true;
+          throw missingIdErr;
         }
 
         // Meta HTTP 200 proves API queue acceptance ONLY (not handset delivery).
         // Webhook status events later transition queued -> sent -> delivered -> read (or failed).
         console.log(`[WhatsApp Service] Accepted by Meta (${cfg.graphApiVersion}) for ${eventType} (${templateName}) order ${orderNumber} (store ${sId}, msgId=${metaMessageId})`);
 
-        await logNotificationRecord({
+        await finalizeNotificationSendClaim({
           storeId: sId,
           orderId: numOrderId,
-          orderNumber,
           isCustomForge,
           eventType,
-          recipientPhone,
-          customerName,
-          templateName,
-          templateLanguage: cfg.languageCode,
-          templateStatus: cfg.approvalStatus,
-          payload: metaPayload,
+          claimToken: claim.claimToken,
+          hasClaimCols: claim.hasClaimCols,
+          newStatus: 'queued',
           metaMessageId,
-          status: 'queued',
-          errorMessage: null,
-          sentAt: null
+          errorMessage: null
         });
 
         return {
@@ -986,33 +1496,48 @@ async function dispatchNotification({
           accepted_by_meta: true,
           delivery_confirmed: false,
           meta_message_id: metaMessageId,
+          correlation_id: claim.correlationId,
           recipient: recipientPhone,
           template_name: templateName,
           graph_api_version: cfg.graphApiVersion
         };
       } catch (sendErr) {
         const maskedPhone = `${recipientPhone.slice(0, 4)}****${recipientPhone.slice(-2)}`;
-        console.error(`[WhatsApp Service Error] Failed to send ${eventType} for order ${orderNumber} (${maskedPhone}):`, sendErr.message);
+        const isDefiniteRejection = Boolean(
+          sendErr &&
+          sendErr.isDefiniteRejection === true &&
+          sendErr.isAmbiguousAcceptance !== true
+        ) || (
+          Number(sendErr?.statusCode) >= 400 &&
+          Number(sendErr?.statusCode) < 500 &&
+          sendErr?.isAmbiguousAcceptance !== true
+        );
 
-        await logNotificationRecord({
+        const terminalStatus = isDefiniteRejection ? 'failed_definite' : 'acceptance_uncertain';
+        console.error(
+          `[WhatsApp Service Error] ${isDefiniteRejection ? 'Definite Meta API rejection' : 'Ambiguous Meta API outcome'} on ${eventType} for order ${orderNumber} (${maskedPhone}):`,
+          sendErr.message
+        );
+
+        await finalizeNotificationSendClaim({
           storeId: sId,
           orderId: numOrderId,
-          orderNumber,
           isCustomForge,
           eventType,
-          recipientPhone,
-          customerName,
-          templateName,
-          templateLanguage: cfg.languageCode,
-          templateStatus: cfg.approvalStatus,
-          payload: metaPayload,
-          status: 'failed',
+          claimToken: claim.claimToken,
+          hasClaimCols: claim.hasClaimCols,
+          newStatus: terminalStatus,
           errorMessage: sendErr.message
         });
 
         return {
           success: false,
-          status: 'failed',
+          status: terminalStatus,
+          accepted_by_meta: isDefiniteRejection ? false : 'uncertain',
+          definite_rejection: isDefiniteRejection,
+          retry_allowed: isDefiniteRejection,
+          delivery_confirmed: false,
+          correlation_id: claim.correlationId,
           error: sendErr.message
         };
       }
@@ -1157,9 +1682,10 @@ async function notifyOrderDelivered({ order, orderId, storeId = 2, isCustomForge
       extraData: { delivery_date: deliveryDate }
     });
 
-    // Automatically schedule feedback request for 24 hours later
+    // Schedule feedback request ONLY when feedback gate + explicit feedback consent are verified
     try {
-      if (order) {
+      const cfg = getConfig(sId);
+      if (order && (sId !== 2 || cfg.isFeedbackEnabled)) {
         const scheduledAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
         const customerName = resolveCustomerName(order);
         const parsedAddr = parseShippingAddress(order.shipping_address);
@@ -1169,24 +1695,35 @@ async function notifyOrderDelivered({ order, orderId, storeId = 2, isCustomForge
 
         if (recipientPhone) {
           const numOrderId = parseInt(orderId || order.id, 10);
-          const orderNumber = String(order.order_number || '');
-          const cfg = getConfig(sId);
-          const templateName = cfg.templates[EVENT_TYPES.CUSTOMER_FEEDBACK];
+          const consentOk = sId !== 2
+            ? { allowed: true }
+            : await whatsappConsentService.checkStore2DispatchConsent({
+                order,
+                orderId: numOrderId,
+                isCustomForge,
+                eventType: EVENT_TYPES.CUSTOMER_FEEDBACK,
+                recipientPhone
+              });
 
-          await logNotificationRecord({
-            storeId: sId,
-            orderId: numOrderId,
-            orderNumber,
-            isCustomForge,
-            eventType: EVENT_TYPES.CUSTOMER_FEEDBACK,
-            recipientPhone,
-            customerName,
-            templateName,
-            templateLanguage: cfg.languageCode,
-            templateStatus: cfg.approvalStatus,
-            status: 'scheduled',
-            scheduledAt
-          });
+          if (consentOk.allowed) {
+            const orderNumber = String(order.order_number || '');
+            const templateName = cfg.templates[EVENT_TYPES.CUSTOMER_FEEDBACK];
+
+            await logNotificationRecord({
+              storeId: sId,
+              orderId: numOrderId,
+              orderNumber,
+              isCustomForge,
+              eventType: EVENT_TYPES.CUSTOMER_FEEDBACK,
+              recipientPhone,
+              customerName,
+              templateName,
+              templateLanguage: cfg.languageCode,
+              templateStatus: cfg.approvalStatus,
+              status: 'scheduled',
+              scheduledAt
+            });
+          }
         }
       }
     } catch (schedErr) {
@@ -1231,6 +1768,11 @@ async function notifyCustomerFeedback({ order, orderId, storeId = 2, isCustomFor
  * Worker: Process all feedback notifications that are due (scheduled_at <= NOW())
  */
 async function processDueFeedbackNotifications() {
+  const cfg = getConfig(2);
+  if (!cfg.isFeedbackEnabled) {
+    return { processed: 0, skipped_feedback_disabled: true, errors: [] };
+  }
+
   const hasTable = await checkTableExists();
   if (!hasTable) return { processed: 0, errors: [] };
 
@@ -1239,7 +1781,7 @@ async function processDueFeedbackNotifications() {
       SELECT
         id, store_id, order_id, order_number, is_custom_forge, recipient_phone, customer_name
       FROM whatsapp_notification_logs
-      WHERE event_type = ? AND status = 'scheduled' AND scheduled_at <= NOW()
+      WHERE store_id = 2 AND event_type = ? AND status = 'scheduled' AND scheduled_at <= NOW()
       ORDER BY scheduled_at ASC
       LIMIT 50
     `, [EVENT_TYPES.CUSTOMER_FEEDBACK]);
@@ -1309,7 +1851,9 @@ async function getWhatsAppStatus() {
     } catch (_) {}
   }
 
-  return {
+    const consentTables = await whatsappConsentService.checkConsentTablesAvailable();
+
+    return {
     service: 'marshans-whatsapp-cloud-api',
     store_id: 2,
     store_name: 'THE MARSHANS',
@@ -1330,8 +1874,13 @@ async function getWhatsAppStatus() {
         store_name: 'THE MARSHANS',
         is_enabled: cfg.isEnabled,
         is_active: cfg.isSendingActive,
+        feedback_enabled: cfg.isFeedbackEnabled,
+        test_mode_enabled: cfg.testModeEnabled,
+        test_allowlist_configured: cfg.testRecipientAllowlist.length > 0,
+        test_allowlist_count: cfg.testRecipientAllowlist.length,
         activation_state: cfg.activationState,
         graph_api_version: cfg.graphApiVersion,
+        graph_api_version_valid: cfg.graphApiVersionValid,
         storefront_url: cfg.storefrontUrl,
         templates: cfg.templates
       }
@@ -1340,6 +1889,10 @@ async function getWhatsAppStatus() {
     is_active: cfg.isSendingActive,
     template_approval_status: cfg.approvalStatus,
     is_enabled: cfg.isEnabled,
+    feedback_enabled: cfg.isFeedbackEnabled,
+    test_mode_enabled: cfg.testModeEnabled,
+    test_allowlist_configured: cfg.testRecipientAllowlist.length > 0,
+    test_allowlist_count: cfg.testRecipientAllowlist.length,
     phone_number_id_configured: Boolean(cfg.phoneNumberId),
     access_token_configured: Boolean(cfg.accessToken),
     waba_id_configured: Boolean(cfg.wabaId),
@@ -1347,9 +1900,11 @@ async function getWhatsAppStatus() {
     app_secret_configured: Boolean(cfg.appSecret),
     language_code: cfg.languageCode,
     graph_api_version: cfg.graphApiVersion,
+    graph_api_version_valid: cfg.graphApiVersionValid,
     storefront_url: cfg.storefrontUrl,
     templates: cfg.templates,
     notification_table_available: hasTable,
+    consent_tables_available: consentTables.available,
     recent_logs: recentLogs
   };
 }
@@ -1513,6 +2068,9 @@ async function processWebhookStatusItem(statusItem, accountMeta = {}) {
   const wamid = typeof statusItem.id === 'string' ? statusItem.id.trim() : '';
   const incomingStatus = typeof statusItem.status === 'string' ? statusItem.status.trim().toLowerCase() : '';
   const eventTs = statusItem.timestamp ? String(statusItem.timestamp).trim() : '';
+  const opaqueCorrelationId = typeof statusItem.biz_opaque_callback_data === 'string'
+    ? statusItem.biz_opaque_callback_data.trim()
+    : '';
 
   if (!wamid || !VALID_WEBHOOK_STATUSES.has(incomingStatus)) {
     return { outcome: 'ignored' };
@@ -1529,19 +2087,78 @@ async function processWebhookStatusItem(statusItem, accountMeta = {}) {
   }
 
   try {
-    const [rows] = await pool.execute(
-      `SELECT id, store_id, status, error_message, sent_at
+    const hasClaimCols = await checkClaimColumnsExist();
+    const hasQaClaimCols = await checkQaClaimColumnsExist();
+    const wnlCols = hasClaimCols
+      ? 'id, store_id, status, error_message, sent_at, meta_message_id, correlation_id'
+      : 'id, store_id, status, error_message, sent_at, meta_message_id, NULL AS correlation_id';
+    const qaCols = hasQaClaimCols
+      ? 'id, store_id, status, error_message, sent_at, meta_message_id, correlation_id'
+      : 'id, store_id, status, error_message, sent_at, meta_message_id, NULL AS correlation_id';
+
+    let targetTable = 'whatsapp_notification_logs';
+    let [rows] = await pool.execute(
+      `SELECT ${wnlCols}
        FROM whatsapp_notification_logs
        WHERE meta_message_id = ? AND store_id = 2
        LIMIT 1`,
       [wamid]
     );
 
+    if ((!rows || rows.length === 0) && opaqueCorrelationId && hasClaimCols) {
+      const [corrRows] = await pool.execute(
+        `SELECT ${wnlCols}
+         FROM whatsapp_notification_logs
+         WHERE correlation_id = ? AND store_id = 2
+         LIMIT 1`,
+        [opaqueCorrelationId]
+      );
+      if (corrRows && corrRows.length > 0) rows = corrRows;
+    }
+
+    if (!rows || rows.length === 0) {
+      try {
+        const [qaRows] = await pool.execute(
+          `SELECT ${qaCols}
+           FROM whatsapp_qa_test_logs
+           WHERE meta_message_id = ? AND store_id = 2
+           LIMIT 1`,
+          [wamid]
+        );
+        if (qaRows && qaRows.length > 0) {
+          rows = qaRows;
+          targetTable = 'whatsapp_qa_test_logs';
+        } else if (opaqueCorrelationId && hasQaClaimCols) {
+          const [qaCorrRows] = await pool.execute(
+            `SELECT ${qaCols}
+             FROM whatsapp_qa_test_logs
+             WHERE correlation_id = ? AND store_id = 2
+             LIMIT 1`,
+            [opaqueCorrelationId]
+          );
+          if (qaCorrRows && qaCorrRows.length > 0) {
+            rows = qaCorrRows;
+            targetTable = 'whatsapp_qa_test_logs';
+          }
+        }
+      } catch (_) {}
+    }
+
     if (!rows || rows.length === 0) {
       return { outcome: 'unmatched_message', meta_message_id: wamid, status: incomingStatus };
     }
 
     const existing = rows[0];
+    const existingWamid = typeof existing.meta_message_id === 'string' ? existing.meta_message_id.trim() : '';
+    const existingCorrId = typeof existing.correlation_id === 'string' ? existing.correlation_id.trim() : '';
+
+    // Reject conflicting meta_message_id or correlation_id rather than updating the wrong record
+    if (existingWamid && existingWamid !== wamid) {
+      return { outcome: 'mismatched_message_id', meta_message_id: wamid, status: incomingStatus };
+    }
+    if (opaqueCorrelationId && existingCorrId && existingCorrId !== opaqueCorrelationId) {
+      return { outcome: 'mismatched_correlation', meta_message_id: wamid, status: incomingStatus };
+    }
     const currentStatus = String(existing.status || '').trim().toLowerCase();
 
     if (currentStatus === incomingStatus) {
@@ -1564,23 +2181,42 @@ async function processWebhookStatusItem(statusItem, accountMeta = {}) {
       ? (parseMetaTimestamp(eventTs) || new Date())
       : null;
 
+    const useClaimColUpdate = targetTable === 'whatsapp_notification_logs' ? hasClaimCols : hasQaClaimCols;
+    const corrSetSql = useClaimColUpdate
+      ? ', meta_message_id = COALESCE(meta_message_id, ?), lease_expires_at = NULL'
+      : '';
+    const extraWamidParam = useClaimColUpdate ? [wamid] : [];
+
     if (sentAtValue) {
-      await pool.execute(
-        `UPDATE whatsapp_notification_logs
-         SET status = ?, error_message = ?, sent_at = COALESCE(sent_at, ?), updated_at = NOW()
-         WHERE id = ? AND store_id = 2`,
-        [incomingStatus, errorMessage, sentAtValue, existing.id]
+      const [updRes] = await pool.execute(
+        `UPDATE ${targetTable}
+         SET status = ?, error_message = ?, sent_at = COALESCE(sent_at, ?)${corrSetSql}, updated_at = NOW()
+         WHERE id = ? AND store_id = 2 AND status = ?`,
+        [incomingStatus, errorMessage, sentAtValue, ...extraWamidParam, existing.id, currentStatus]
       );
+      if (Number(updRes?.affectedRows || 0) === 0) {
+        return { outcome: 'ignored_stale', meta_message_id: wamid, status: incomingStatus };
+      }
     } else {
-      await pool.execute(
-        `UPDATE whatsapp_notification_logs
-         SET status = ?, error_message = ?, updated_at = NOW()
-         WHERE id = ? AND store_id = 2`,
-        [incomingStatus, errorMessage, existing.id]
+      const [updRes] = await pool.execute(
+        `UPDATE ${targetTable}
+         SET status = ?, error_message = ?${corrSetSql}, updated_at = NOW()
+         WHERE id = ? AND store_id = 2 AND status = ?`,
+        [incomingStatus, errorMessage, ...extraWamidParam, existing.id, currentStatus]
       );
+      if (Number(updRes?.affectedRows || 0) === 0) {
+        return { outcome: 'ignored_stale', meta_message_id: wamid, status: incomingStatus };
+      }
     }
 
-    return { outcome: 'updated', meta_message_id: wamid, store_id: 2, status: incomingStatus };
+    return {
+      outcome: 'updated',
+      meta_message_id: wamid,
+      correlation_id: opaqueCorrelationId || null,
+      store_id: 2,
+      status: incomingStatus,
+      table: targetTable
+    };
   } catch (err) {
     console.warn('[WhatsApp Webhook] Status log update warning:', err.message);
     return { outcome: 'error', meta_message_id: wamid, status: incomingStatus };
@@ -1589,8 +2225,9 @@ async function processWebhookStatusItem(statusItem, accountMeta = {}) {
 
 /**
  * Processes an inbound WhatsApp message notification idempotently for Store ID 2.
+ * Detects customer opt-out keywords (STOP / UNSUBSCRIBE / etc.) and updates consent safely.
  */
-function processInboundMessageItem(messageItem, accountMeta = {}) {
+async function processInboundMessageItem(messageItem, accountMeta = {}) {
   if (!messageItem || typeof messageItem !== 'object') {
     return { outcome: 'ignored' };
   }
@@ -1607,7 +2244,34 @@ function processInboundMessageItem(messageItem, accountMeta = {}) {
     return { outcome: 'duplicate', meta_message_id: wamid, type: msgType };
   }
 
-  return { outcome: 'processed', meta_message_id: wamid, type: msgType };
+  const bodyText = msgType === 'text'
+    ? messageItem.text?.body
+    : (msgType === 'button' ? messageItem.button?.text : null);
+  const optOutMatch = whatsappConsentService.parseInboundOptOutKeyword(bodyText);
+
+  if (optOutMatch.isOptOut && messageItem.from) {
+    const eventTs = parseMetaTimestamp(messageItem.timestamp) || new Date();
+    const optOutRes = await whatsappConsentService.recordOptOut({
+      phone: messageItem.from,
+      source: 'whatsapp_inbound_stop',
+      inboundMessageId: wamid,
+      eventTimestamp: eventTs
+    }).catch((err) => ({ ok: false, error: err.message }));
+
+    if (optOutRes && optOutRes.outcome === 'duplicate') {
+      return { outcome: 'duplicate', meta_message_id: wamid, type: msgType, opt_out: true };
+    }
+
+    return {
+      outcome: 'processed',
+      meta_message_id: wamid,
+      type: msgType,
+      opt_out: true,
+      opt_out_outcome: optOutRes?.outcome || 'error'
+    };
+  }
+
+  return { outcome: 'processed', meta_message_id: wamid, type: msgType, opt_out: false };
 }
 
 /**
@@ -1623,6 +2287,7 @@ async function handleWebhookEvent({ payload }) {
     messages_processed: 0,
     duplicates_skipped: 0,
     ignored_stale: 0,
+    ignored_mismatched: 0,
     ignored_foreign_accounts: 0,
     ignored_non_messages_fields: 0
   };
@@ -1688,14 +2353,19 @@ async function handleWebhookEvent({ payload }) {
           summary.duplicates_skipped++;
         } else if (res.outcome === 'ignored_stale') {
           summary.ignored_stale++;
+        } else if (res.outcome === 'mismatched_message_id' || res.outcome === 'mismatched_correlation') {
+          summary.ignored_mismatched++;
         }
       }
 
       const messages = Array.isArray(value.messages) ? value.messages : [];
       for (const msgItem of messages) {
-        const res = processInboundMessageItem(msgItem, accountMeta);
+        const res = await processInboundMessageItem(msgItem, accountMeta);
         if (res.outcome === 'processed') {
           summary.messages_processed++;
+          if (res.opt_out && res.opt_out_outcome === 'opted_out') {
+            summary.opt_outs_recorded = (summary.opt_outs_recorded || 0) + 1;
+          }
         } else if (res.outcome === 'duplicate') {
           summary.duplicates_skipped++;
         }
@@ -1704,6 +2374,294 @@ async function handleWebhookEvent({ payload }) {
   }
 
   return summary;
+}
+
+/**
+ * Dispatches a controlled internal QA test message strictly using synthetic data
+ * to an allowlisted internal phone number while keeping general customer messaging disabled.
+ */
+async function dispatchInternalQaTestMessage({
+  recipientPhone,
+  eventType = EVENT_TYPES.ORDER_CONFIRMATION,
+  actorUid = null,
+  actorEmail = null,
+  idempotencyKey = null
+} = {}) {
+  const cfg = getConfig(2);
+
+  if (!cfg.testModeEnabled) {
+    return {
+      ok: false,
+      statusCode: 403,
+      code: 'QA_TEST_MODE_DISABLED',
+      message: 'Internal WhatsApp QA test mode is disabled (MARSHANS_WHATSAPP_TEST_MODE must be true).'
+    };
+  }
+
+  if (!cfg.testRecipientAllowlist || cfg.testRecipientAllowlist.length === 0) {
+    return {
+      ok: false,
+      statusCode: 403,
+      code: 'QA_ALLOWLIST_EMPTY',
+      message: 'No internal QA test recipients are configured (MARSHANS_WHATSAPP_TEST_RECIPIENT_ALLOWLIST is empty).'
+    };
+  }
+
+  const normalizedPhone = whatsappConsentService.normalizeWhatsAppPhone(recipientPhone);
+  if (!normalizedPhone) {
+    return {
+      ok: false,
+      statusCode: 400,
+      code: 'INVALID_RECIPIENT_PHONE',
+      message: 'Valid 10-digit Indian recipient phone number is required.'
+    };
+  }
+
+  const isAllowlisted = cfg.testRecipientAllowlist.some((allowed) => timingSafeEqualString(normalizedPhone, allowed));
+  if (!isAllowlisted) {
+    return {
+      ok: false,
+      statusCode: 403,
+      code: 'QA_RECIPIENT_NOT_ALLOWLISTED',
+      message: 'Recipient phone number is not in MARSHANS_WHATSAPP_TEST_RECIPIENT_ALLOWLIST.'
+    };
+  }
+
+  if (!cfg.graphApiVersionValid) {
+    return {
+      ok: false,
+      statusCode: 400,
+      code: 'UNSUPPORTED_GRAPH_API_VERSION',
+      message: 'Configured Meta Graph API version is not within verified supported range.'
+    };
+  }
+
+  if (!cfg.hasCredentials || !cfg.isApproved) {
+    return {
+      ok: false,
+      statusCode: 412,
+      code: cfg.hasCredentials ? 'TEMPLATE_NOT_APPROVED' : 'CREDENTIALS_MISSING',
+      message: 'Store 2 Meta WhatsApp credentials and APPROVED templates are required for QA dispatch.'
+    };
+  }
+
+  const templateName = cfg.templates[eventType];
+  if (!templateName) {
+    return {
+      ok: false,
+      statusCode: 400,
+      code: 'UNSUPPORTED_TEMPLATE_EVENT',
+      message: `Unsupported WhatsApp template event '${eventType}'.`
+    };
+  }
+
+  if (eventType === EVENT_TYPES.CUSTOMER_FEEDBACK && !cfg.isFeedbackEnabled) {
+    return {
+      ok: false,
+      statusCode: 403,
+      code: 'FEEDBACK_TEMPLATE_DISABLED',
+      message: 'Feedback template QA dispatch requires MARSHANS_WHATSAPP_FEEDBACK_ENABLED=true after template category check.'
+    };
+  }
+
+  // Strictly synthetic customer & order info — NEVER read or leak real customer PII
+  let testRef;
+  if (idempotencyKey !== undefined && idempotencyKey !== null) {
+    const rawKey = typeof idempotencyKey === 'string' ? idempotencyKey.trim() : '';
+    if (!rawKey) {
+      return {
+        ok: false,
+        statusCode: 400,
+        code: 'INVALID_IDEMPOTENCY_KEY',
+        message: 'When provided, idempotency_key must be a non-empty string.'
+      };
+    }
+    const safePrefix = rawKey.replace(/[^a-zA-Z0-9_-]/g, '');
+    if (safePrefix === rawKey && rawKey.length <= 64) {
+      testRef = `MRSH-QA-${rawKey}`;
+    } else {
+      const digest = crypto.createHash('sha256').update(rawKey, 'utf8').digest('hex').slice(0, 16);
+      testRef = `MRSH-QA-${(safePrefix || 'KEY').slice(0, 48)}_${digest}`;
+    }
+  } else {
+    testRef = `MRSH-QA-TEST-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+  }
+  const qaClaimToken = crypto.randomBytes(16).toString('hex');
+  const qaCorrelationId = `mrsh:qa:${testRef}:${crypto.randomBytes(4).toString('hex')}`.slice(0, 128);
+
+  const syntheticOrder = {
+    store_id: 2,
+    order_number: testRef,
+    customer_name: 'MARSHANS QA TEST',
+    product_summary: 'Lady Justice Statue (1 Foot QA Sample)',
+    total_price: 249900,
+    payment_method: 'ONLINE',
+    payment_status: 'paid',
+    courier_name: 'QA Test Courier',
+    awb_code: 'QA-AWB-0001001'
+  };
+  const syntheticExtra = {
+    courier: 'QA Test Courier',
+    tracking_no: 'QA-AWB-0001001',
+    expected_delivery: 'QA Sample Date',
+    delivery_date: 'QA Sample Date',
+    tracking_url: `${cfg.storefrontUrl}/track?ref=${encodeURIComponent(testRef)}`
+  };
+
+  const parameters = buildTemplateBodyParameters(eventType, syntheticOrder, true, syntheticExtra, 2);
+  const metaPayload = buildMetaMessagePayload({
+    recipientPhone: normalizedPhone,
+    templateName,
+    languageCode: cfg.languageCode || 'en',
+    parameters,
+    bizOpaqueCallbackData: qaCorrelationId
+  });
+
+  // Atomically claim dedicated `whatsapp_qa_test_logs` row BEFORE calling Meta Cloud API
+  let qaHasTable = false;
+  let qaHasClaimCols = false;
+  try {
+    const [tbl] = await pool.execute(
+      "SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'whatsapp_qa_test_logs' LIMIT 1"
+    );
+    qaHasTable = Array.isArray(tbl) && tbl.some((r) => String(r.TABLE_NAME || '').toLowerCase() === 'whatsapp_qa_test_logs');
+    if (qaHasTable) {
+      qaHasClaimCols = await checkQaClaimColumnsExist();
+      const [claimRes] = qaHasClaimCols
+        ? await pool.execute(
+            `INSERT IGNORE INTO whatsapp_qa_test_logs (
+              store_id, actor_uid, actor_email, test_reference, event_type, recipient_phone,
+              template_name, template_language, graph_api_version, payload, meta_message_id, status,
+              claim_token, correlation_id, lease_expires_at, error_message
+            ) VALUES (2, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'sending', ?, ?, DATE_ADD(NOW(), INTERVAL ? SECOND), NULL)`,
+            [
+              actorUid || null, actorEmail || null, testRef, eventType, normalizedPhone,
+              templateName, cfg.languageCode || 'en', cfg.graphApiVersion,
+              JSON.stringify(metaPayload), qaClaimToken, qaCorrelationId, CLAIM_LEASE_SECONDS
+            ]
+          )
+        : await pool.execute(
+            `INSERT IGNORE INTO whatsapp_qa_test_logs (
+              store_id, actor_uid, actor_email, test_reference, event_type, recipient_phone,
+              template_name, template_language, graph_api_version, payload, meta_message_id, status, error_message
+            ) VALUES (2, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'sending', NULL)`,
+            [
+              actorUid || null, actorEmail || null, testRef, eventType, normalizedPhone,
+              templateName, cfg.languageCode || 'en', cfg.graphApiVersion, JSON.stringify(metaPayload)
+            ]
+          );
+
+      if (Number(claimRes?.affectedRows || 0) === 0) {
+        return {
+          ok: false,
+          statusCode: 409,
+          code: 'QA_DUPLICATE_IN_FLIGHT_OR_SENT',
+          message: `Duplicate QA WhatsApp dispatch blocked for reference '${testRef}'.`,
+          test_reference: testRef
+        };
+      }
+    }
+  } catch (claimErr) {
+    return {
+      ok: false,
+      statusCode: 503,
+      code: 'QA_CLAIM_UNAVAILABLE',
+      message: 'Unable to acquire durable QA claim before Meta API dispatch.',
+      error: claimErr.message
+    };
+  }
+
+  const finalizeQaLog = async ({ status, metaMessageId = null, errorMessage = null }) => {
+    if (!qaHasTable) return;
+    try {
+      if (qaHasClaimCols) {
+        if (status === 'queued') {
+          await pool.execute(
+            `UPDATE whatsapp_qa_test_logs
+             SET
+               status = CASE WHEN status IN ('sending', 'acceptance_uncertain') THEN 'queued' ELSE status END,
+               meta_message_id = COALESCE(meta_message_id, ?),
+               error_message = CASE WHEN status IN ('sending', 'acceptance_uncertain') THEN NULL ELSE error_message END,
+               lease_expires_at = NULL,
+               updated_at = NOW()
+             WHERE test_reference = ? AND claim_token = ?`,
+            [metaMessageId, testRef, qaClaimToken]
+          );
+        } else {
+          await pool.execute(
+            `UPDATE whatsapp_qa_test_logs
+             SET
+               status = CASE WHEN status = 'sending' THEN ? ELSE status END,
+               error_message = CASE WHEN status = 'sending' THEN ? ELSE error_message END,
+               lease_expires_at = NULL,
+               updated_at = NOW()
+             WHERE test_reference = ? AND claim_token = ?`,
+            [status, errorMessage, testRef, qaClaimToken]
+          );
+        }
+      } else {
+        await pool.execute(
+          `UPDATE whatsapp_qa_test_logs
+           SET status = CASE WHEN status IN ('sending', 'acceptance_uncertain') THEN ? ELSE status END,
+               meta_message_id = COALESCE(meta_message_id, ?),
+               error_message = ?,
+               updated_at = NOW()
+           WHERE test_reference = ? AND status IN ('sending', 'acceptance_uncertain')`,
+          [status, metaMessageId, errorMessage, testRef]
+        );
+      }
+    } catch (logErr) {
+      console.warn('[WhatsApp QA Log Warning]', logErr.message);
+    }
+  };
+
+  try {
+    const apiRes = await callMetaCloudApi(metaPayload, cfg);
+    const metaMessageId = typeof apiRes?.body?.messages?.[0]?.id === 'string'
+      ? apiRes.body.messages[0].id.trim()
+      : '';
+    if (!metaMessageId) {
+      const missingIdErr = new Error('Meta Cloud API returned HTTP 2xx without messages[0].id');
+      missingIdErr.isDefiniteRejection = false;
+      missingIdErr.isAmbiguousAcceptance = true;
+      throw missingIdErr;
+    }
+    await finalizeQaLog({ status: 'queued', metaMessageId });
+    return {
+      ok: true,
+      statusCode: 200,
+      data: {
+        status: 'queued',
+        accepted_by_meta: true,
+        delivery_confirmed: false,
+        test_reference: testRef,
+        event_type: eventType,
+        template_name: templateName,
+        template_language: cfg.languageCode || 'en',
+        graph_api_version: cfg.graphApiVersion,
+        meta_message_id: metaMessageId,
+        correlation_id: qaCorrelationId,
+        masked_recipient: `${normalizedPhone.slice(0, 4)}****${normalizedPhone.slice(-2)}`
+      }
+    };
+  } catch (err) {
+    const isDefiniteRejection = Boolean(
+      err && err.isDefiniteRejection === true && err.isAmbiguousAcceptance !== true
+    ) || (Number(err?.statusCode) >= 400 && Number(err?.statusCode) < 500 && err?.isAmbiguousAcceptance !== true);
+    const qaStatus = isDefiniteRejection ? 'failed_definite' : 'acceptance_uncertain';
+    await finalizeQaLog({ status: qaStatus, errorMessage: err.message });
+    return {
+      ok: false,
+      statusCode: isDefiniteRejection ? 400 : 502,
+      code: isDefiniteRejection ? 'QA_META_REJECTED' : 'QA_META_ACCEPTANCE_UNCERTAIN',
+      status: qaStatus,
+      accepted_by_meta: isDefiniteRejection ? false : 'uncertain',
+      retry_allowed: isDefiniteRejection,
+      correlation_id: qaCorrelationId,
+      message: err.message,
+      test_reference: testRef
+    };
+  }
 }
 
 /**
@@ -1720,7 +2678,11 @@ function describeReadiness(storeId = 2) {
     app_secret_configured: Boolean(cfg.appSecret),
     graph_api_version: cfg.graphApiVersion,
     sending_active: cfg.isSendingActive,
-    activation_state: cfg.activationState
+    activation_state: cfg.activationState,
+    ...(parseInt(storeId, 10) === 2 ? {
+      feedback_enabled: Boolean(cfg.isFeedbackEnabled),
+      test_mode_enabled: Boolean(cfg.testModeEnabled)
+    } : {})
   };
 }
 
@@ -1750,5 +2712,7 @@ module.exports = {
   verifyWebhookChallenge,
   verifyWebhookSignature,
   handleWebhookEvent,
-  clearWebhookEventCache
+  clearWebhookEventCache,
+  clearNotificationSchemaCache,
+  dispatchInternalQaTestMessage
 };

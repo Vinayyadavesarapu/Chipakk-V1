@@ -144,7 +144,10 @@ const {
 const {
   getWhatsAppStatusHandler,
   getOrderNotificationHistoryHandler,
-  processDueFeedbackHandler
+  processDueFeedbackHandler,
+  adminWhatsAppOptOutHandler,
+  adminWhatsAppQaTestSendHandler,
+  adminWhatsAppQaLogsHandler
 } = require('../controllers/whatsappController');
 const chipakkMaterialController = require('../controllers/chipakkMaterialController');
 const {
@@ -403,10 +406,13 @@ router.get('/production-inventory/movements', chipakkMaterialController.getStock
 router.get('/production-inventory/low-stock', chipakkMaterialController.getLowStockAlertsHandler);
 router.get('/production-inventory/types', chipakkMaterialController.getMaterialTypesHandler);
 
-// WhatsApp Cloud API Integration Diagnostic & Notifications
+// WhatsApp Cloud API Integration Diagnostic, Opt-Out & Internal QA (Store 2 Actions Pinned)
 router.get('/whatsapp/status', getWhatsAppStatusHandler);
 router.get('/orders/:id/notifications', getOrderNotificationHistoryHandler);
 router.post('/whatsapp/process-due-feedback', processDueFeedbackHandler);
+router.post('/whatsapp/opt-out', requireStore2Admin, adminWhatsAppOptOutHandler);
+router.post('/whatsapp/test-send', requireStore2Admin, adminWhatsAppQaTestSendHandler);
+router.get('/whatsapp/qa-logs', requireStore2Admin, adminWhatsAppQaLogsHandler);
 
 // THE MARSHANS (Store ID 2 ONLY) Mobile Admin Orders & FCM Push Device Routes
 // Strictly pinned server-side to Store 2 via requireStore2Admin (never trusts X-Store-ID alone)

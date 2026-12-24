@@ -10,6 +10,7 @@ const taxProfileService = require('./taxProfileService');
 const taxCore = require('../utils/taxCore');
 const { resolveOrCreateCustomer } = require('./customerService');
 const { normalizeIndianPhoneNumber } = require('../utils/phoneUtils');
+const whatsappConsentService = require('./whatsappConsentService');
 
 /**
  * THE MARSHANS (Store ID 2) — Unified Shiprocket, COD, Guest & Razorpay Magic Checkout Service
@@ -122,6 +123,7 @@ const verifyGuestOrderToken = (token) => {
 const schemaCache = {};
 const clearSchemaCache = () => {
   for (const k of Object.keys(schemaCache)) delete schemaCache[k];
+  whatsappConsentService.clearConsentSchemaCache();
 };
 const tableHasColumns = async (tableName, columnNames, connection = pool) => {
   const key = `${tableName}:${columnNames.join(',')}`;
@@ -758,27 +760,59 @@ const createMagicCheckoutSession = async ({ payload = {}, firebaseUser = null, g
     }
   });
 
+  const magicConsent = whatsappConsentService.parseCheckoutConsent({
+    payload,
+    expectedSource: 'store2_magic_checkout',
+    buyerPhone: firebaseUser?.phoneNumber || firebaseUser?.phone || payload.customer_phone || payload.phone,
+    recipientPhone: payload.shipping_address?.phone
+  });
+
+  const mcsConsentCols = await tableHasColumns('magic_checkout_sessions', [
+    'whatsapp_opt_in', 'whatsapp_feedback_opt_in', 'whatsapp_consent_phone',
+    'whatsapp_consent_at', 'whatsapp_consent_source', 'whatsapp_consent_version'
+  ]);
+
+  const mcsCols = [
+    'session_token', 'store_id', 'firebase_uid', 'customer_id', 'guest_session_id',
+    'order_kind', 'razorpay_order_id', 'currency', 'items_subtotal_paise',
+    'total_weight_grams', 'package_dimensions_cm', 'cod_eligible',
+    'items_snapshot', 'custom_forge_payload', 'expires_at'
+  ];
+  const mcsVals = ['?', '2', '?', '?', '?', '?', '?', "'INR'", '?', '?', '?', '?', '?', '?', 'DATE_ADD(NOW(), INTERVAL 2 HOUR)'];
+  const mcsParams = [
+    sessionToken,
+    firebaseUser?.uid || null,
+    customerId,
+    guestSessionId ? String(guestSessionId).slice(0, 128) : null,
+    snapshot.order_kind,
+    gatewayOrder.gateway_order_id,
+    snapshot.subtotal_paise,
+    snapshot.total_weight_grams,
+    JSON.stringify(snapshot.package_dimensions_cm),
+    snapshot.cod_eligible ? 1 : 0,
+    JSON.stringify(snapshot.items),
+    snapshot.order_kind === 'custom_forge' ? JSON.stringify(payload.custom_forge_items || []) : null
+  ];
+
+  if (mcsConsentCols.whatsapp_opt_in && magicConsent.present) {
+    mcsCols.push(
+      'whatsapp_opt_in', 'whatsapp_feedback_opt_in', 'whatsapp_consent_phone',
+      'whatsapp_consent_at', 'whatsapp_consent_source', 'whatsapp_consent_version'
+    );
+    mcsVals.push('?', '?', '?', '?', '?', '?');
+    mcsParams.push(
+      magicConsent.order_updates_granted ? 1 : 0,
+      magicConsent.feedback_granted ? 1 : 0,
+      magicConsent.bound_phone || null,
+      magicConsent.consent_at || null,
+      magicConsent.consent_source || null,
+      magicConsent.wording_version || null
+    );
+  }
+
   await pool.execute(
-    `INSERT INTO magic_checkout_sessions (
-      session_token, store_id, firebase_uid, customer_id, guest_session_id,
-      order_kind, razorpay_order_id, currency, items_subtotal_paise,
-      total_weight_grams, package_dimensions_cm, cod_eligible,
-      items_snapshot, custom_forge_payload, expires_at
-    ) VALUES (?, 2, ?, ?, ?, ?, ?, 'INR', ?, ?, ?, ?, ?, ?, DATE_ADD(NOW(), INTERVAL 2 HOUR))`,
-    [
-      sessionToken,
-      firebaseUser?.uid || null,
-      customerId,
-      guestSessionId ? String(guestSessionId).slice(0, 128) : null,
-      snapshot.order_kind,
-      gatewayOrder.gateway_order_id,
-      snapshot.subtotal_paise,
-      snapshot.total_weight_grams,
-      JSON.stringify(snapshot.package_dimensions_cm),
-      snapshot.cod_eligible ? 1 : 0,
-      JSON.stringify(snapshot.items),
-      snapshot.order_kind === 'custom_forge' ? JSON.stringify(payload.custom_forge_items || []) : null
-    ]
+    `INSERT INTO magic_checkout_sessions (${mcsCols.join(', ')}) VALUES (${mcsVals.join(', ')})`,
+    mcsParams
   );
 
   const checkoutConfigId = razorpayService.getCheckoutConfigId(STORE_2_ID);
@@ -1502,7 +1536,8 @@ const persistStore2Order = async ({
   gatewaySignature = null,
   checkoutSessionToken = null,
   customerNotes = null,
-  rawEventReference = null
+  rawEventReference = null,
+  consent = null
 }) => {
   const isCod = String(paymentMethod).toUpperCase() === 'COD';
   const isPaid = String(paymentStatus).toLowerCase() === 'paid';
@@ -1585,7 +1620,12 @@ const persistStore2Order = async ({
 
   if (snapshot.order_kind === 'custom_forge') {
     const orderNumber = await customForgeService.generateUniqueOrderNumber(connection);
-    const cfCols = await tableHasColumns('custom_forge_orders', ['cod_fee', 'actual_shipping_cost', 'actual_cod_cost', 'shipping_subsidy', 'checkout_session_id', 'coupon_code', 'discount_total'], connection);
+    const cfCols = await tableHasColumns('custom_forge_orders', [
+      'cod_fee', 'actual_shipping_cost', 'actual_cod_cost', 'shipping_subsidy',
+      'checkout_session_id', 'coupon_code', 'discount_total',
+      'whatsapp_opt_in', 'whatsapp_feedback_opt_in', 'whatsapp_consent_phone',
+      'whatsapp_consent_at', 'whatsapp_consent_source', 'whatsapp_consent_version'
+    ], connection);
 
     const cols = [
       'store_id', 'order_number', 'customer_id', 'customer_email', 'customer_name', 'customer_phone',
@@ -1648,12 +1688,39 @@ const persistStore2Order = async ({
       placeholders.push('?');
       params.push(discountPaise);
     }
+    if (cfCols.whatsapp_opt_in && consent && consent.present) {
+      cols.push(
+        'whatsapp_opt_in', 'whatsapp_feedback_opt_in', 'whatsapp_consent_phone',
+        'whatsapp_consent_at', 'whatsapp_consent_source', 'whatsapp_consent_version'
+      );
+      placeholders.push('?', '?', '?', '?', '?', '?');
+      params.push(
+        consent.order_updates_granted ? 1 : 0,
+        consent.feedback_granted ? 1 : 0,
+        consent.bound_phone || null,
+        consent.consent_at || null,
+        consent.consent_source || null,
+        consent.wording_version || null
+      );
+    }
 
     const [insRes] = await connection.execute(
       `INSERT INTO custom_forge_orders (${cols.join(', ')}) VALUES (${placeholders.join(', ')})`,
       params
     );
     const orderId = insRes.insertId;
+
+    if (consent && consent.present) {
+      await whatsappConsentService.persistOrderConsentEvents({
+        connection,
+        storeId: STORE_2_ID,
+        customerId: customer.customer_id,
+        orderId,
+        isCustomForge: true,
+        magicSessionToken: checkoutSessionToken || null,
+        consent
+      });
+    }
 
     for (const item of snapshot.items) {
       const [itemRes] = await connection.execute(
@@ -1757,7 +1824,10 @@ const persistStore2Order = async ({
   // Retail Store 2 order
   const orderNumber = `MRSH-${Date.now().toString().slice(-6)}${Math.floor(1000 + Math.random() * 9000)}`;
   const ordCols = await tableHasColumns('orders', [
-    'store_id', 'customer_phone', 'shipping_method', 'tax_amount', 'cod_fee', 'actual_shipping_cost', 'actual_cod_cost', 'shipping_subsidy', 'checkout_session_id', 'supplier_legal_name'
+    'store_id', 'customer_phone', 'shipping_method', 'tax_amount', 'cod_fee',
+    'actual_shipping_cost', 'actual_cod_cost', 'shipping_subsidy', 'checkout_session_id', 'supplier_legal_name',
+    'whatsapp_opt_in', 'whatsapp_feedback_opt_in', 'whatsapp_consent_phone',
+    'whatsapp_consent_at', 'whatsapp_consent_source', 'whatsapp_consent_version'
   ], connection);
 
   const cols = ['order_number', 'customer_id', 'customer_email', 'customer_name'];
@@ -1832,12 +1902,39 @@ const persistStore2Order = async ({
     placeholders.push('?');
     params.push(checkoutSessionToken);
   }
+  if (ordCols.whatsapp_opt_in && consent && consent.present) {
+    cols.push(
+      'whatsapp_opt_in', 'whatsapp_feedback_opt_in', 'whatsapp_consent_phone',
+      'whatsapp_consent_at', 'whatsapp_consent_source', 'whatsapp_consent_version'
+    );
+    placeholders.push('?', '?', '?', '?', '?', '?');
+    params.push(
+      consent.order_updates_granted ? 1 : 0,
+      consent.feedback_granted ? 1 : 0,
+      consent.bound_phone || null,
+      consent.consent_at || null,
+      consent.consent_source || null,
+      consent.wording_version || null
+    );
+  }
 
   const [orderRes] = await connection.execute(
     `INSERT INTO orders (${cols.join(', ')}) VALUES (${placeholders.join(', ')})`,
     params
   );
   const orderId = orderRes.insertId;
+
+  if (consent && consent.present) {
+    await whatsappConsentService.persistOrderConsentEvents({
+      connection,
+      storeId: STORE_2_ID,
+      customerId: customer.customer_id,
+      orderId,
+      isCustomForge: false,
+      magicSessionToken: checkoutSessionToken || null,
+      consent
+    });
+  }
 
   const oiCols = await tableHasColumns('order_items', ['marshans_product_id', 'tax_amount'], connection);
   for (let i = 0; i < snapshot.items.length; i++) {
@@ -2071,6 +2168,13 @@ const createStore2DirectOrder = async ({ payload = {}, firebaseUser = null, gues
       appliedCode = cleanCode;
     }
 
+    const directConsent = whatsappConsentService.parseCheckoutConsent({
+      payload,
+      expectedSource: isCod ? 'store2_direct_cod' : 'store2_direct_prepaid',
+      buyerPhone,
+      recipientPhone: cleanPhoneCheck.phone
+    });
+
     created = await persistStore2Order({
       connection,
       snapshot,
@@ -2098,7 +2202,8 @@ const createStore2DirectOrder = async ({ payload = {}, firebaseUser = null, gues
       shippingSubsidyPaise: isCod ? (quote.cod_subsidy_paise || 0) : (quote.prepaid_subsidy_paise || 0),
       paymentMethod: isCod ? 'COD' : 'ONLINE',
       paymentStatus: 'pending',
-      customerNotes: customer_notes
+      customerNotes: customer_notes,
+      consent: directConsent
     });
 
     await connection.commit();
@@ -2579,6 +2684,12 @@ const finalizeMagicCheckoutOrder = async ({
       country: String(rzpShipping.country || 'India').trim()
     };
 
+    const magicConsent = whatsappConsentService.bindMagicCheckoutSessionConsent({
+      sessionRow,
+      finalBuyerPhone: buyerPhone,
+      finalShippingPhone: shipPhone
+    });
+
     finalized = await persistStore2Order({
       connection,
       snapshot,
@@ -2600,7 +2711,8 @@ const finalizeMagicCheckoutOrder = async ({
       gatewayPaymentId: razorpayPaymentId,
       gatewaySignature: razorpaySignature,
       checkoutSessionToken: sessionRow.session_token,
-      rawEventReference: eventId
+      rawEventReference: eventId,
+      consent: magicConsent
     });
 
     const sessCols = await tableHasColumns('magic_checkout_sessions', ['actual_shipping_cost_paise', 'actual_cod_cost_paise', 'shipping_subsidy_paise'], connection);
@@ -3102,6 +3214,81 @@ const trackStore2GuestOrder = async ({ orderNumber, contact = '', guestOrderToke
   };
 };
 
+/**
+ * Guest & Authenticated Store 2 WhatsApp Opt-Out by Verified Authorization ONLY.
+ * Requires either a cryptographically signed, unexpired HMAC guestOrderToken
+ * OR an authenticated Firebase session matching order.customer_id.
+ * Never permits unauthenticated order_number + phone/email alone to trigger phone-wide opt-out.
+ */
+const optOutStore2GuestOrder = async ({ orderNumber, guestOrderToken = null, firebaseUser = null } = {}) => {
+  const cleanOrderNum = String(orderNumber || '').trim().toUpperCase();
+  if (!cleanOrderNum) {
+    throw Object.assign(new Error('Order number is required.'), { statusCode: 400 });
+  }
+
+  const verifiedToken = verifyGuestOrderToken(guestOrderToken);
+  const tokenClaimsMatchNum = Boolean(
+    verifiedToken &&
+    String(verifiedToken.onum || '').toUpperCase() === cleanOrderNum &&
+    Number(verifiedToken.oid) > 0
+  );
+
+  if (!tokenClaimsMatchNum && !(firebaseUser && firebaseUser.uid)) {
+    throw Object.assign(
+      new Error('Verified guest order token or customer authentication is required to opt out.'),
+      { statusCode: 403 }
+    );
+  }
+
+  const isCf = cleanOrderNum.startsWith('CF-');
+  const table = isCf ? 'custom_forge_orders' : 'orders';
+  const [rows] = await pool.execute(
+    `SELECT * FROM ${table} WHERE UPPER(order_number) = ? AND store_id = 2 LIMIT 1`,
+    [cleanOrderNum]
+  );
+  if (!rows || rows.length === 0) {
+    return null;
+  }
+  const order = rows[0];
+
+  const tokenOk = Boolean(tokenClaimsMatchNum && Number(verifiedToken.oid) === Number(order.id));
+  let firebaseOwnerOk = false;
+  if (firebaseUser && firebaseUser.uid) {
+    const [uRows] = await pool.execute('SELECT id FROM users WHERE firebase_uid = ? LIMIT 1', [firebaseUser.uid]);
+    if (uRows && uRows.length > 0 && Number(uRows[0].id) === Number(order.customer_id)) {
+      firebaseOwnerOk = true;
+    }
+  }
+
+  if (!tokenOk && !firebaseOwnerOk) {
+    throw Object.assign(
+      new Error('Verified guest order token or owning customer authentication is required to opt out.'),
+      { statusCode: 403 }
+    );
+  }
+
+  const addr = safeJsonParse(order.shipping_address, {});
+  const targetPhone = order.whatsapp_consent_phone || order.customer_phone || addr?.phone;
+  const optOutRes = await whatsappConsentService.recordOptOut({
+    phone: targetPhone,
+    source: 'customer_guest_optout',
+    customerId: order.customer_id,
+    orderId: order.id,
+    isCustomForge: isCf
+  });
+
+  if (!optOutRes.ok) {
+    throw Object.assign(new Error('Unable to record opt-out preference for this order phone number.'), { statusCode: 400 });
+  }
+
+  return {
+    order_number: order.order_number,
+    opted_out: true,
+    outcome: optOutRes.outcome,
+    masked_phone: optOutRes.phone ? `${optOutRes.phone.slice(0, 4)}****${optOutRes.phone.slice(-2)}` : null
+  };
+};
+
 module.exports = {
   clearSchemaCache,
   getStore2CodPolicy,
@@ -3130,5 +3317,6 @@ module.exports = {
   reconcileShiprocketTrackingForOrder,
   handleShiprocketWebhook,
   getCheckoutConfirmationOrder,
-  trackStore2GuestOrder
+  trackStore2GuestOrder,
+  optOutStore2GuestOrder
 };

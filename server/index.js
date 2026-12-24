@@ -30,6 +30,11 @@ const server = app.listen(PORT, () => {
     const adminPushService = require('./services/adminPushService');
     adminPushService.startRetryWorker();
   } catch (_) {}
+
+  try {
+    const whatsappConsentService = require('./services/whatsappConsentService');
+    whatsappConsentService.startConsentRetentionWorker();
+  } catch (_) {}
 });
 
 // Graceful Shutdown Handling for Production Deployments
@@ -37,6 +42,9 @@ const gracefulShutdown = (signal) => {
   console.log(`\n[Server] Received ${signal}. Shutting down gracefully...`);
   try {
     require('./services/adminPushService').stopRetryWorker();
+  } catch (_) {}
+  try {
+    require('./services/whatsappConsentService').stopConsentRetentionWorker();
   } catch (_) {}
   server.close(() => {
     console.log('[Server] HTTP server closed.');

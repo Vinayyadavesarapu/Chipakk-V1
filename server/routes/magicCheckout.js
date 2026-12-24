@@ -10,6 +10,9 @@ const {
   verifyDirectPaymentHandler,
   getCheckoutConfirmationOrderHandler,
   trackGuestOrderHandler,
+  guestWhatsAppOptOutHandler,
+  getCustomerWhatsAppPrefHandler,
+  updateCustomerWhatsAppPrefHandler,
   magicGetPromotionsHandler,
   magicApplyPromotionHandler,
   magicShippingInfoHandler,
@@ -82,6 +85,9 @@ marshansRouter.post('/checkout/magic-verify', optionalFirebaseAuth, verifyMagicO
 marshansRouter.post('/checkout/order', optionalFirebaseAuth, createDirectOrderHandler);
 marshansRouter.get('/checkout/order/:orderNumber', optionalFirebaseAuth, getCheckoutConfirmationOrderHandler);
 marshansRouter.post('/orders/track', publicQuoteLimiter, optionalFirebaseAuth, trackGuestOrderHandler);
+marshansRouter.post('/whatsapp/opt-out', publicQuoteLimiter, optionalFirebaseAuth, guestWhatsAppOptOutHandler);
+marshansRouter.get('/whatsapp/preferences', optionalFirebaseAuth, getCustomerWhatsAppPrefHandler);
+marshansRouter.put('/whatsapp/preferences', optionalFirebaseAuth, updateCustomerWhatsAppPrefHandler);
 marshansRouter.post('/checkout/payment/create', optionalFirebaseAuth, initiateDirectPaymentHandler);
 marshansRouter.post('/checkout/payment/verify', optionalFirebaseAuth, verifyDirectPaymentHandler);
 

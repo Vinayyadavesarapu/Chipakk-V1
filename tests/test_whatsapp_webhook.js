@@ -66,13 +66,16 @@ let updateCallCount = 0;
 
 const fakePool = createFakePool([
   [/SELECT TABLE_NAME FROM INFORMATION_SCHEMA\.TABLES/i, () => [[{ TABLE_NAME: 'whatsapp_notification_logs' }]]],
-  [/SELECT id, store_id, status, error_message, sent_at FROM whatsapp_notification_logs WHERE meta_message_id = \? AND store_id = 2 LIMIT 1/i, (sql, params) => {
+  [/SELECT id, store_id, status, error_message, sent_at.*FROM whatsapp_notification_logs WHERE meta_message_id = \? AND store_id = 2 LIMIT 1/i, (sql, params) => {
     const row = mockLogs.find((r) => r.meta_message_id === params[0] && r.store_id === 2);
     return [[row].filter(Boolean)];
   }],
-  [/UPDATE whatsapp_notification_logs SET status = \?, error_message = \?, sent_at = COALESCE\(sent_at, \?\), updated_at = NOW\(\) WHERE id = \? AND store_id = 2/i, (sql, params) => {
+  [/UPDATE whatsapp_notification_logs SET status = \?, error_message = \?, sent_at = COALESCE\(sent_at, \?\).*WHERE id = \? AND store_id = 2/i, (sql, params) => {
     updateCallCount++;
-    const [status, errorMessage, sentAt, id] = params;
+    const status = params[0];
+    const errorMessage = params[1];
+    const sentAt = params[2];
+    const id = params[params.length - 2];
     const row = mockLogs.find((r) => r.id === id && r.store_id === 2);
     if (row) {
       row.status = status;
@@ -81,9 +84,11 @@ const fakePool = createFakePool([
     }
     return [{ affectedRows: row ? 1 : 0 }];
   }],
-  [/UPDATE whatsapp_notification_logs SET status = \?, error_message = \?, updated_at = NOW\(\) WHERE id = \? AND store_id = 2/i, (sql, params) => {
+  [/UPDATE whatsapp_notification_logs SET status = \?, error_message = \?.*WHERE id = \? AND store_id = 2/i, (sql, params) => {
     updateCallCount++;
-    const [status, errorMessage, id] = params;
+    const status = params[0];
+    const errorMessage = params[1];
+    const id = params[params.length - 2];
     const row = mockLogs.find((r) => r.id === id && r.store_id === 2);
     if (row) {
       row.status = status;
