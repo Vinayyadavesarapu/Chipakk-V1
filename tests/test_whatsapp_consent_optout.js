@@ -1275,13 +1275,9 @@ async function runTests() {
         whatsapp_consent: { order_updates: true, feedback: true, wording_version: 'mrsh_wa_tx_v1_2026_12' }
       }, { uid: 'uid_cust_1', email: 'cust1@example.com' }, 2);
       const ord2Row = db.state.cfOrders.get(ord2.id);
+      ord2Row.awb_code = 'SRCF403501';
 
-      // Schedule feedback on Order 2
-      await whatsappService.notifyOrderDelivered({ order: ord2Row, orderId: ord2.id, storeId: 2, isCustomForge: true });
-      const schedOrd2 = db.state.notifLogs.find((r) => r.order_id === ord2.id && r.event_type === 'customer_feedback');
-      assert.ok(schedOrd2 && schedOrd2.status === 'scheduled');
-
-      // Delayed duplicate/late STOP from T2 must NOT cancel Order 2's scheduled feedback or block Order 2
+      // Delayed duplicate/late STOP from T2 must NOT block Order 2 shipping update
       const lateStop = await whatsappConsentService.recordOptOut({
         phone,
         source: 'whatsapp_inbound_stop',
@@ -1289,11 +1285,23 @@ async function runTests() {
         eventTimestamp: t2
       });
       assert.strictEqual(lateStop.outcome, 'ignored_stale_replay');
-      assert.strictEqual(schedOrd2.status, 'scheduled');
 
       // Order 2 shipping update still works, while Order 1 remains permanently blocked!
       const ord2Ship = await whatsappService.notifyShippingUpdate({ order: ord2Row, orderId: ord2.id, storeId: 2, isCustomForge: true });
       assert.strictEqual(ord2Ship.status, 'queued');
+
+      // Schedule feedback on Order 2 & verify another delayed STOP from T2 does NOT cancel it
+      await whatsappService.notifyOrderDelivered({ order: ord2Row, orderId: ord2.id, storeId: 2, isCustomForge: true });
+      const schedOrd2 = db.state.notifLogs.find((r) => r.order_id === ord2.id && r.event_type === 'customer_feedback');
+      assert.ok(schedOrd2 && schedOrd2.status === 'scheduled');
+      const lateStop2 = await whatsappConsentService.recordOptOut({
+        phone,
+        source: 'whatsapp_inbound_stop',
+        inboundMessageId: 'wamid.delayed_stop_t2_diff_id_2',
+        eventTimestamp: t2
+      });
+      assert.strictEqual(lateStop2.outcome, 'ignored_stale_replay');
+      assert.strictEqual(schedOrd2.status, 'scheduled');
 
       const ord1Ship = await whatsappService.notifyShippingUpdate({ order: db.state.cfOrders.get(ord1.id), orderId: ord1.id, storeId: 2, isCustomForge: true });
       assert.strictEqual(ord1Ship.status, 'skipped');
@@ -1429,7 +1437,7 @@ async function runTests() {
       };
       try {
         const res = await whatsappService.notifyShippingUpdate({
-          order: ord,
+          order: { ...ord, awb_code: 'SRCF403801' },
           orderId: ord.id,
           storeId: 2,
           isCustomForge: true

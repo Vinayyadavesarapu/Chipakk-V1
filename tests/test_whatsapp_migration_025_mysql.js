@@ -450,12 +450,7 @@ async function run() {
         whatsapp_consent: { order_updates: true, feedback: true, wording_version: 'mrsh_wa_tx_v1_2026_12' }
       }, { uid: 'uid_qa_cust_502', email: 'qa_cust@example.com' }, 2);
 
-      // Schedule feedback on Order 2
-      await whatsappService.notifyOrderDelivered({ order: ord2, orderId: ord2.id, storeId: 2, isCustomForge: true });
-      const [schedCheck1] = await pool.execute("SELECT status FROM whatsapp_notification_logs WHERE order_id = ? AND is_custom_forge = 1 AND event_type = 'customer_feedback'", [ord2.id]);
-      assert.strictEqual(schedCheck1[0].status, 'scheduled');
-
-      // Delayed STOP from T2 must NOT cancel Order 2's scheduled feedback!
+      // Delayed STOP from T2 must NOT affect Order 2 shipping update
       const staleRes = await whatsappConsentService.recordOptOut({
         phone,
         source: 'whatsapp_inbound_stop',
@@ -463,16 +458,34 @@ async function run() {
         eventTimestamp: new Date(t2Sec * 1000)
       });
       assert.strictEqual(staleRes.outcome, 'ignored_stale_replay');
-      const [schedCheck2] = await pool.execute("SELECT status FROM whatsapp_notification_logs WHERE order_id = ? AND is_custom_forge = 1 AND event_type = 'customer_feedback'", [ord2.id]);
-      assert.strictEqual(schedCheck2[0].status, 'scheduled');
 
       // Order 1 stays permanently withdrawn even though Order 2 opted back in!
       const oldOrdBlocked = await whatsappService.notifyShippingUpdate({ order: await customForgeService.getCustomForgeOrderByIdInternal(ord1.id), orderId: ord1.id, storeId: 2, isCustomForge: true });
       assert.strictEqual(oldOrdBlocked.reason, 'CUSTOMER_OPTED_OUT');
 
-      // Order 2 still works until verified HMAC guest opt-out is invoked
-      const newOrdOk = await whatsappService.notifyShippingUpdate({ order: ord2, orderId: ord2.id, storeId: 2, isCustomForge: true });
+      // Order 2 still works with genuine AWB before delivery & feedback scheduling
+      const newOrdOk = await whatsappService.notifyShippingUpdate({
+        order: { ...ord2, awb_code: 'SRCF900201' },
+        orderId: ord2.id,
+        storeId: 2,
+        isCustomForge: true
+      });
       assert.strictEqual(newOrdOk.status, 'queued');
+
+      // Schedule feedback on Order 2 & verify another delayed STOP from T2 does NOT cancel it
+      await whatsappService.notifyOrderDelivered({ order: ord2, orderId: ord2.id, storeId: 2, isCustomForge: true });
+      const [schedCheck1] = await pool.execute("SELECT status FROM whatsapp_notification_logs WHERE order_id = ? AND is_custom_forge = 1 AND event_type = 'customer_feedback'", [ord2.id]);
+      assert.strictEqual(schedCheck1[0].status, 'scheduled');
+
+      const staleRes2 = await whatsappConsentService.recordOptOut({
+        phone,
+        source: 'whatsapp_inbound_stop',
+        inboundMessageId: 'wamid.realdb_delayed_t2_2',
+        eventTimestamp: new Date(t2Sec * 1000)
+      });
+      assert.strictEqual(staleRes2.outcome, 'ignored_stale_replay');
+      const [schedCheck2] = await pool.execute("SELECT status FROM whatsapp_notification_logs WHERE order_id = ? AND is_custom_forge = 1 AND event_type = 'customer_feedback'", [ord2.id]);
+      assert.strictEqual(schedCheck2[0].status, 'scheduled');
 
       let blockedNoTok = false;
       try {

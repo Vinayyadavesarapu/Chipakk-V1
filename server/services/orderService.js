@@ -837,21 +837,35 @@ const updateOrderShipping = async (id, shippingData = {}, storeId = null) => {
 
   const updatedOrder = await getOrderById(numId, storeId);
 
-  // Trigger WhatsApp shipping update for Store 1 & Store 2 if courier/tracking is provided
+  // Trigger WhatsApp lifecycle notifications for Store 1 & Store 2 when courier/tracking is provided
   const shipStoreId = updatedOrder ? parseInt(updatedOrder.store_id, 10) : null;
   if (updatedOrder && (shipStoreId === 1 || shipStoreId === 2) && (safeCourier || safeTrackingNo)) {
     try {
       const whatsappNotificationService = require('./whatsappNotificationService');
-      whatsappNotificationService.notifyShippingUpdate({
-        order: updatedOrder,
-        orderId: numId,
-        storeId: shipStoreId,
-        isCustomForge: false,
-        trackingInfo: {
-          courier: safeCourier,
-          tracking_no: safeTrackingNo
-        }
-      }).catch((waErr) => console.warn(`[WhatsApp Shipping Update Error] Order ${numId}:`, waErr.message));
+      const fulfillmentStage = String(updatedOrder.fulfillment_status || '').trim().toUpperCase();
+      if (shipStoreId === 2 && fulfillmentStage === 'OUT_FOR_DELIVERY') {
+        whatsappNotificationService.notifyOutForDelivery({
+          order: updatedOrder,
+          orderId: numId,
+          storeId: 2,
+          isCustomForge: false,
+          trackingInfo: {
+            courier: safeCourier || updatedOrder.courier_name || updatedOrder.courier,
+            tracking_no: safeTrackingNo || updatedOrder.awb_code || updatedOrder.tracking_no
+          }
+        }).catch((waErr) => console.warn(`[WhatsApp OutForDelivery Shipping Update Error] Order ${numId}:`, waErr.message));
+      } else {
+        whatsappNotificationService.notifyShippingUpdate({
+          order: updatedOrder,
+          orderId: numId,
+          storeId: shipStoreId,
+          isCustomForge: false,
+          trackingInfo: {
+            courier: safeCourier,
+            tracking_no: safeTrackingNo
+          }
+        }).catch((waErr) => console.warn(`[WhatsApp Shipping Update Error] Order ${numId}:`, waErr.message));
+      }
     } catch (err) {
       console.warn(`[WhatsApp Shipping Update Init Error] Order ${numId}:`, err.message);
     }

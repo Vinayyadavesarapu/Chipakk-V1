@@ -1228,9 +1228,68 @@ const syncOrderToShiprocket = async ({ orderId, isCustomForge = false, forceDisp
         [orderId, ord.fulfillment_status || 'PROCESSING', 'Shiprocket', `Shiprocket shipment created (SR #${srResult.shiprocket_order_id}) — awaiting AWB & pickup booking`]
       );
     }
+
+    if (srResult.awb_code) {
+      dispatchStore2TrackingLifecycleAfterAwb({
+        orderId,
+        isCustomForge,
+        courierName: srResult.courier_name || ord.courier_name || ord.courier || null,
+        awbCode: srResult.awb_code
+      }).catch(() => {});
+    }
   }
 
   return srResult;
+};
+
+/**
+ * Triggers Store 2 WhatsApp shipping/out-for-delivery notification after valid AWB assignment
+ * when an order is already at a shipped/out-for-delivery stage (retrying skipped TRACKING_NOT_AVAILABLE rows).
+ */
+const dispatchStore2TrackingLifecycleAfterAwb = async ({ orderId, isCustomForge = false, courierName = null, awbCode = null } = {}) => {
+  const cleanAwb = String(awbCode || '').trim();
+  if (!cleanAwb) return;
+  try {
+    let hydratedOrder = null;
+    if (isCustomForge) {
+      hydratedOrder = await customForgeService.getCustomForgeOrderByIdInternal(orderId).catch(() => null);
+    } else {
+      const orderService = require('./orderService');
+      hydratedOrder = await orderService.getOrderById(orderId, STORE_2_ID).catch(() => null);
+    }
+    if (!hydratedOrder || parseInt(hydratedOrder.store_id, 10) !== STORE_2_ID) return;
+
+    const stage = String(
+      isCustomForge ? (hydratedOrder.production_status || '') : (hydratedOrder.fulfillment_status || '')
+    ).trim().toUpperCase();
+    const srStatus = String(hydratedOrder.shiprocket_status || '').trim().toUpperCase();
+    const whatsappNotificationService = require('./whatsappNotificationService');
+    const trackingInfo = {
+      courier: courierName || hydratedOrder.courier_name || hydratedOrder.courier || 'Shiprocket Partner Courier',
+      tracking_no: cleanAwb,
+      tracking_url: `https://shiprocket.co/tracking/${encodeURIComponent(cleanAwb)}`
+    };
+
+    if (stage === 'OUT_FOR_DELIVERY' || srStatus === 'OUT_FOR_DELIVERY') {
+      await whatsappNotificationService.notifyOutForDelivery({
+        order: hydratedOrder,
+        orderId,
+        storeId: STORE_2_ID,
+        isCustomForge,
+        trackingInfo
+      });
+    } else if (stage === 'SHIPPED' || srStatus === 'IN_TRANSIT') {
+      await whatsappNotificationService.notifyShippingUpdate({
+        order: hydratedOrder,
+        orderId,
+        storeId: STORE_2_ID,
+        isCustomForge,
+        trackingInfo
+      });
+    }
+  } catch (err) {
+    console.warn('[WhatsApp Post-AWB Dispatch Non-blocking Error]', err.message);
+  }
 };
 
 /**
@@ -1307,6 +1366,15 @@ const assignShiprocketAwbForOrder = async ({ orderId, isCustomForge = false, cou
        WHERE id = ? AND store_id = 2`,
       [awbCode, awbCode, courierName, courierName, ord.id]
     ).catch(() => {});
+  }
+
+  if (awbCode) {
+    dispatchStore2TrackingLifecycleAfterAwb({
+      orderId: ord.id,
+      isCustomForge: isCf,
+      courierName,
+      awbCode
+    }).catch(() => {});
   }
 
   return {
@@ -2841,8 +2909,9 @@ const handleShiprocketWebhook = async (payload = {}, headerToken = '') => {
   let orderRow = null;
 
   const findIn = async (table) => {
+    const statusSelectCol = table === 'custom_forge_orders' ? 'production_status' : 'fulfillment_status';
     const [rows] = await pool.execute(
-      `SELECT id, order_number, store_id, customer_email, customer_name, customer_phone, shipping_address
+      `SELECT id, order_number, store_id, customer_email, customer_name, customer_phone, shipping_address, ${statusSelectCol} AS current_fulfillment_status
        FROM ${table}
        WHERE store_id = 2 AND (order_number = ? OR awb_code = ? OR shiprocket_order_id = ?)
        LIMIT 1`,
@@ -2870,6 +2939,24 @@ const handleShiprocketWebhook = async (payload = {}, headerToken = '') => {
   const norm = shiprocketService.normalizeShiprocketTrackingStatus(currentStatus);
   const mappedStatus = targetTable === 'custom_forge_orders' ? norm.cfStatus : norm.fulfillmentStatus;
   const opsCols = await tableHasColumns(targetTable, ['shiprocket_status']);
+  const priorStageUpper = String(orderRow.current_fulfillment_status || orderRow.fulfillment_status || orderRow.production_status || '').trim().toUpperCase();
+  let priorSrUpper = '';
+  if (opsCols.shiprocket_status) {
+    const [srRows] = await pool.execute(
+      `SELECT shiprocket_status FROM ${targetTable} WHERE id = ? LIMIT 1`,
+      [orderRow.id]
+    ).catch(() => [[]]);
+    priorSrUpper = String(srRows?.[0]?.shiprocket_status || '').trim().toUpperCase();
+  }
+  const isStaleWebhookDowngrade =
+    (norm.shippingState === 'in_transit' && (
+      ['OUT_FOR_DELIVERY', 'DELIVERED', 'CANCELLED', 'CANCELED', 'RETURNED', 'REFUNDED', 'RTO_DELIVERED', 'RTO_INITIATED'].includes(priorStageUpper) ||
+      ['OUT_FOR_DELIVERY', 'DELIVERED', 'CANCELLED', 'CANCELED', 'RTO_DELIVERED', 'RTO_INITIATED'].includes(priorSrUpper)
+    )) ||
+    (norm.shippingState === 'out_for_delivery' && (
+      ['DELIVERED', 'CANCELLED', 'CANCELED', 'RETURNED', 'REFUNDED', 'RTO_DELIVERED'].includes(priorStageUpper) ||
+      ['DELIVERED', 'CANCELLED', 'CANCELED', 'RTO_DELIVERED'].includes(priorSrUpper)
+    ));
 
   const statusCol = targetTable === 'custom_forge_orders' ? 'production_status' : 'fulfillment_status';
   await pool.execute(
@@ -2878,16 +2965,16 @@ const handleShiprocketWebhook = async (payload = {}, headerToken = '') => {
          tracking_no = COALESCE(NULLIF(?, ''), tracking_no),
          courier_name = COALESCE(NULLIF(?, ''), courier_name),
          courier = COALESCE(NULLIF(?, ''), courier)
-         ${opsCols.shiprocket_status && norm.shippingState ? ', shiprocket_status = ?' : ''}
-         ${mappedStatus ? `, ${statusCol} = ?` : ''}
+         ${opsCols.shiprocket_status && norm.shippingState && !isStaleWebhookDowngrade ? ', shiprocket_status = ?' : ''}
+         ${mappedStatus && !isStaleWebhookDowngrade ? `, ${statusCol} = ?` : ''}
      WHERE id = ? AND store_id = 2`,
     [
       awbCode,
       awbCode,
       courierName,
       courierName,
-      ...(opsCols.shiprocket_status && norm.shippingState ? [norm.shippingState.toUpperCase()] : []),
-      ...(mappedStatus ? [mappedStatus] : []),
+      ...(opsCols.shiprocket_status && norm.shippingState && !isStaleWebhookDowngrade ? [norm.shippingState.toUpperCase()] : []),
+      ...(mappedStatus && !isStaleWebhookDowngrade ? [mappedStatus] : []),
       orderRow.id
     ]
   );
@@ -2919,6 +3006,10 @@ const handleShiprocketWebhook = async (payload = {}, headerToken = '') => {
         hydratedOrder = await orderService.getOrderById(orderRow.id, STORE_2_ID).catch(() => null);
       }
       const targetOrder = hydratedOrder || orderRow;
+      if (isStaleWebhookDowngrade && !targetOrder.fulfillment_status && !targetOrder.production_status && priorStageUpper) {
+        if (isCf) targetOrder.production_status = priorStageUpper.toLowerCase();
+        else targetOrder.fulfillment_status = priorStageUpper;
+      }
       const trackUrl = awbCode ? `https://shiprocket.co/tracking/${encodeURIComponent(awbCode)}` : undefined;
       if (norm.shippingState === 'out_for_delivery') {
         await whatsappNotificationService.notifyOutForDelivery({

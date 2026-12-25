@@ -465,7 +465,11 @@ async function runTestSuite() {
         const res = await whatsappService.notifyOutForDelivery({
           order: ord,
           orderId: 402,
-          storeId: 2
+          storeId: 2,
+          extraData: {
+            courier: 'Delhivery Air',
+            tracking_no: 'DLV40200'
+          }
         });
         assert.strictEqual(res.success, true);
         assert.strictEqual(res.status, 'gated');

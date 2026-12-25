@@ -90,6 +90,74 @@ const NON_RESENDABLE_STATUSES = new Set([
 ]);
 const CLAIMABLE_RETRY_STATUSES = new Set(['scheduled', 'gated', 'skipped', 'failed_definite', 'rejected']);
 
+// Placeholder strings and order-number prefixes that must NEVER be treated as shipment AWBs
+const TRACKING_PLACEHOLDER_VALUES = new Set([
+  'null', 'undefined', 'none', 'na', 'n/a', 'pending', 'tbd', 'unknown', 'nil', 'shipped', 'delivered', 'tracking'
+]);
+const TRACKING_ORDER_ID_PATTERN = /^(?:CF-MRSH-|MRSH-\d{4}|CF-\d{4}|CHP-\d{4}|ORD-\d{4})/i;
+
+// Later or terminal fulfillment stages for stale Store 2 shipping / out-for-delivery guards
+// Unexported process-local set marking ONLY synthetic QA objects created inside dispatchInternalQaTestMessage.
+// Never forgeable via JSON payloads or customer/admin HTTP requests.
+const internalQaSyntheticOrders = new WeakSet();
+
+// Trusted courier & Shiprocket tracking domains (subdomains supported)
+const TRUSTED_TRACKING_DOMAINS = new Set([
+  'shiprocket.co',
+  'shiprocket.in',
+  'delhivery.com',
+  'bluedart.com',
+  'dtdc.in',
+  'dtdc.com',
+  'xpressbees.com',
+  'ekartlogistics.com',
+  'shadowfax.in',
+  'ecomexpress.in',
+  'indiapost.gov.in',
+  'fedex.com',
+  'dhl.com',
+  'trackon.in',
+  'gati.com',
+  'safexpress.com',
+  'aramex.com',
+  'shreemaruticourier.com',
+  'tirupaticourier.net',
+  'tpcindia.com',
+  'professionalcourier.in',
+  'shipway.com',
+  'shipway.in',
+  'clickpost.in',
+  'pickrr.com',
+  'shyplite.com',
+  'aftership.com',
+  '17track.net'
+]);
+
+const LATER_OR_TERMINAL_FULFILLMENT_FOR_SHIPPING = new Set([
+  'OUT_FOR_DELIVERY',
+  'OUT FOR DELIVERY',
+  'DELIVERED',
+  'CANCELLED',
+  'CANCELED',
+  'RETURNED',
+  'REFUNDED',
+  'RTO_DELIVERED',
+  'RTO DELIVERED',
+  'RTO INITIATED',
+  'RTO_INITIATED'
+]);
+const LATER_OR_TERMINAL_FULFILLMENT_FOR_OFD = new Set([
+  'DELIVERED',
+  'CANCELLED',
+  'CANCELED',
+  'RETURNED',
+  'REFUNDED',
+  'RTO_DELIVERED',
+  'RTO DELIVERED',
+  'RTO INITIATED',
+  'RTO_INITIATED'
+]);
+
 /**
  * Validates and resolves the Meta Graph API version, safely falling back to v21.0.
  */
@@ -931,19 +999,10 @@ function buildTemplateBodyParameters(eventType, order, isCustomForge = false, ex
   }
 
   // Store 2 (THE MARSHANS): Match exact Meta Cloud API approved template bodies
-  const rawAwb = String(extraData.tracking_no || order?.awb_code || order?.tracking_no || '').trim();
   const courier = sanitizeTemplateParam(
     extraData.courier || order?.courier_name || order?.courier || 'Shiprocket Partner Courier',
     'Shiprocket Partner Courier',
     100
-  );
-  const trackingNo = sanitizeTemplateParam(rawAwb || orderNumber, orderNumber, 80);
-  const trackingUrl = sanitizeTemplateParam(
-    extraData.tracking_url ||
-      order?.track_url ||
-      (rawAwb ? `https://shiprocket.co/tracking/${encodeURIComponent(rawAwb)}` : orderUrl),
-    orderUrl,
-    240
   );
 
   switch (eventType) {
@@ -962,6 +1021,19 @@ function buildTemplateBodyParameters(eventType, order, isCustomForge = false, ex
     }
 
     case EVENT_TYPES.SHIPPING_UPDATE: {
+      let trackingNo;
+      let trackingUrl;
+      if (internalQaSyntheticOrders.has(order)) {
+        trackingNo = sanitizeTemplateParam(extraData.tracking_no || order?.awb_code, 'QA-AWB-0001001', 80);
+        trackingUrl = sanitizeTemplateParam(extraData.tracking_url, `${cfg.storefrontUrl}/track`, 240);
+      } else {
+        const tracking = resolveStore2ValidatedTracking({ order, extraData });
+        if (!tracking.valid) {
+          throw new Error(`TRACKING_NOT_AVAILABLE: ${tracking.message}`);
+        }
+        trackingNo = sanitizeTemplateParam(tracking.trackingNo, tracking.trackingNo, 80);
+        trackingUrl = sanitizeTemplateParam(tracking.trackingUrl, tracking.trackingUrl, 240);
+      }
       return [
         { type: 'text', text: customerName },
         { type: 'text', text: orderNumber },
@@ -972,6 +1044,19 @@ function buildTemplateBodyParameters(eventType, order, isCustomForge = false, ex
     }
 
     case EVENT_TYPES.OUT_FOR_DELIVERY: {
+      let trackingNo;
+      let trackingUrl;
+      if (internalQaSyntheticOrders.has(order)) {
+        trackingNo = sanitizeTemplateParam(extraData.tracking_no || order?.awb_code, 'QA-AWB-0001001', 80);
+        trackingUrl = sanitizeTemplateParam(extraData.tracking_url, `${cfg.storefrontUrl}/track`, 240);
+      } else {
+        const tracking = resolveStore2ValidatedTracking({ order, extraData });
+        if (!tracking.valid) {
+          throw new Error(`TRACKING_NOT_AVAILABLE: ${tracking.message}`);
+        }
+        trackingNo = sanitizeTemplateParam(tracking.trackingNo, tracking.trackingNo, 80);
+        trackingUrl = sanitizeTemplateParam(tracking.trackingUrl, tracking.trackingUrl, 240);
+      }
       const expectedDelivery = sanitizeTemplateParam(
         extraData.expected_delivery ||
           order?.pickup_scheduled_date ||
@@ -1057,6 +1142,300 @@ function buildMetaMessagePayload({
     payload.biz_opaque_callback_data = bizOpaqueCallbackData.trim().slice(0, 512);
   }
   return payload;
+}
+
+/**
+ * Validates that a Store 2 tracking identifier is a genuine shipment AWB/tracking code
+ * and never a placeholder or substituted order/shipment ID.
+ */
+function isValidStore2TrackingIdentifier(rawCandidate, order = {}) {
+  if (rawCandidate === undefined || rawCandidate === null) {
+    return { valid: false, reason: 'MISSING_AWB', message: 'Shipment tracking identifier (AWB) is missing.' };
+  }
+  const clean = String(rawCandidate).trim();
+  if (!clean) {
+    return { valid: false, reason: 'EMPTY_AWB', message: 'Shipment tracking identifier (AWB) is empty.' };
+  }
+  if (clean.length < 4 || clean.length > 64 || !/^[A-Za-z0-9][A-Za-z0-9._-]{3,63}$/.test(clean)) {
+    return { valid: false, reason: 'INVALID_AWB_FORMAT', message: 'Shipment tracking identifier (AWB) format is invalid.' };
+  }
+  if (TRACKING_PLACEHOLDER_VALUES.has(clean.toLowerCase()) || !/\d/.test(clean) || /^0+$/.test(clean)) {
+    return { valid: false, reason: 'INVALID_AWB_PLACEHOLDER', message: 'Shipment tracking identifier (AWB) cannot be a placeholder value.' };
+  }
+
+  const cleanOrderNumber = String(order?.order_number || '').trim();
+  const cleanOrderId = order?.id !== undefined && order?.id !== null ? String(order.id).trim() : '';
+  const cleanSrOrderId = order?.shiprocket_order_id !== undefined && order?.shiprocket_order_id !== null ? String(order.shiprocket_order_id).trim() : '';
+  const cleanSrShipmentId = order?.shiprocket_shipment_id !== undefined && order?.shiprocket_shipment_id !== null ? String(order.shiprocket_shipment_id).trim() : '';
+
+  const normalizedAwbAlnum = clean.replace(/[^A-Za-z0-9]/g, '').toLowerCase();
+  if (cleanOrderNumber) {
+    const normalizedOrderAlnum = cleanOrderNumber.replace(/[^A-Za-z0-9]/g, '').toLowerCase();
+    if (
+      clean.toLowerCase() === cleanOrderNumber.toLowerCase() ||
+      (normalizedOrderAlnum && normalizedAwbAlnum === normalizedOrderAlnum)
+    ) {
+      return { valid: false, reason: 'ORDER_ID_SUBSTITUTED_AS_AWB', message: 'Order number cannot be substituted for a shipment AWB.' };
+    }
+  }
+  if (TRACKING_ORDER_ID_PATTERN.test(clean)) {
+    return { valid: false, reason: 'ORDER_ID_SUBSTITUTED_AS_AWB', message: 'Order ID pattern cannot be used as a shipment AWB.' };
+  }
+  if (cleanOrderId && (clean === cleanOrderId || clean.replace(/^0+/, '') === cleanOrderId)) {
+    return { valid: false, reason: 'ORDER_ID_SUBSTITUTED_AS_AWB', message: 'Internal order ID cannot be substituted for a shipment AWB.' };
+  }
+  if (cleanSrOrderId && clean === cleanSrOrderId) {
+    return { valid: false, reason: 'SHIPROCKET_ORDER_ID_SUBSTITUTED_AS_AWB', message: 'Shiprocket order ID cannot be substituted for a shipment AWB.' };
+  }
+  if (cleanSrShipmentId && clean === cleanSrShipmentId) {
+    return { valid: false, reason: 'SHIPROCKET_SHIPMENT_ID_SUBSTITUTED_AS_AWB', message: 'Shiprocket shipment ID cannot be substituted for a shipment AWB.' };
+  }
+
+  return { valid: true, trackingNo: clean };
+}
+
+/**
+ * Validates that a Store 2 tracking URL is an HTTPS external tracking link
+ * (never an account-orders/storefront URL, relative path, or order-ID URL).
+ */
+function validateStore2TrackingUrl(rawUrl, { cleanOrderNumber = '', cleanAwb = '' } = {}) {
+  if (rawUrl === undefined || rawUrl === null || typeof rawUrl !== 'string') {
+    return { valid: false, reason: 'MISSING_TRACKING_URL', message: 'Valid shipment tracking URL is missing.' };
+  }
+  const cleanUrl = rawUrl.trim();
+  if (!cleanUrl || cleanUrl.length > 240 || /\s/.test(cleanUrl)) {
+    return { valid: false, reason: 'INVALID_TRACKING_URL', message: 'Shipment tracking URL is empty or malformed.' };
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(cleanUrl);
+  } catch (_) {
+    return { valid: false, reason: 'INVALID_TRACKING_URL', message: 'Shipment tracking URL is not a valid absolute URL.' };
+  }
+
+  if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
+    return { valid: false, reason: 'INSECURE_OR_INVALID_TRACKING_URL', message: 'Shipment tracking URL must use HTTPS without credentials.' };
+  }
+
+  const host = String(parsed.hostname || '').trim().toLowerCase();
+  if (!host || !host.includes('.') || host === 'localhost' || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(host) || host.includes(':')) {
+    return { valid: false, reason: 'INVALID_TRACKING_HOST', message: 'Shipment tracking URL host is invalid.' };
+  }
+
+  const blockedHosts = new Set(['themarshans.shop', 'chipakk.shop', 'api.chipakk.shop']);
+  for (const sid of [1, 2]) {
+    try {
+      const sfUrl = new URL(resolveStoreMeta(sid).storefrontUrl);
+      if (sfUrl.hostname) blockedHosts.add(sfUrl.hostname.toLowerCase().replace(/^www\./, ''));
+    } catch (_) {}
+  }
+  for (const blocked of blockedHosts) {
+    if (host === blocked || host.endsWith(`.${blocked}`)) {
+      return { valid: false, reason: 'STOREFRONT_URL_NOT_ALLOWED_AS_TRACKING', message: 'Storefront/account URL cannot be used as a shipment tracking link.' };
+    }
+  }
+
+  let isTrustedCourierDomain = false;
+  for (const domain of TRUSTED_TRACKING_DOMAINS) {
+    if (host === domain || host.endsWith(`.${domain}`)) {
+      isTrustedCourierDomain = true;
+      break;
+    }
+  }
+  if (!isTrustedCourierDomain) {
+    return { valid: false, reason: 'UNTRUSTED_TRACKING_DOMAIN', message: 'Shipment tracking URL must belong to a trusted courier or Shiprocket domain.' };
+  }
+
+  const pathname = parsed.pathname || '/';
+  const pathLower = pathname.toLowerCase();
+  if (/^\/(?:account|orders?|order-confirmation|checkout|cart|login)(?:\/|$)/i.test(pathLower)) {
+    return { valid: false, reason: 'ACCOUNT_OR_ORDER_PATH_NOT_ALLOWED', message: 'Account or storefront path cannot be used as a shipment tracking link.' };
+  }
+  if (pathLower === '/' && !parsed.search) {
+    return { valid: false, reason: 'INVALID_TRACKING_URL_PATH', message: 'Tracking URL must include a shipment tracking path or query.' };
+  }
+
+  let decodedLocation = `${pathname}${parsed.search}`;
+  try {
+    decodedLocation = decodeURIComponent(decodedLocation);
+  } catch (_) {}
+
+  if (host === 'shiprocket.co' || host.endsWith('.shiprocket.co') || host === 'shiprocket.in' || host.endsWith('.shiprocket.in')) {
+    const srMatch = pathname.match(/^\/tracking\/([^/?#]+)\/?$/i);
+    if (!srMatch || srMatch[1].trim().length < 4 || TRACKING_PLACEHOLDER_VALUES.has(srMatch[1].trim().toLowerCase())) {
+      return { valid: false, reason: 'INVALID_SHIPROCKET_TRACKING_URL', message: 'Shiprocket tracking URL must include a valid AWB segment.' };
+    }
+    let srSegment = srMatch[1].trim();
+    try {
+      srSegment = decodeURIComponent(srSegment).trim();
+    } catch (_) {}
+    if (cleanAwb && srSegment.toLowerCase() !== cleanAwb.toLowerCase()) {
+      return { valid: false, reason: 'TRACKING_URL_AWB_MISMATCH', message: 'Shiprocket tracking URL does not match the actual shipment AWB.' };
+    }
+  } else if (cleanAwb && !decodedLocation.toLowerCase().includes(cleanAwb.toLowerCase())) {
+    return { valid: false, reason: 'TRACKING_URL_AWB_MISMATCH', message: 'Tracking URL does not match the actual shipment AWB.' };
+  }
+
+  if (cleanOrderNumber && decodedLocation.toLowerCase().includes(cleanOrderNumber.toLowerCase())) {
+    return { valid: false, reason: 'ORDER_ID_IN_TRACKING_URL', message: 'Tracking URL cannot embed an order ID instead of a shipment tracking code.' };
+  }
+  if (/(?:^|[^a-z0-9])(CF-MRSH-|MRSH-\d{4}|CHP-\d{4})/i.test(decodedLocation)) {
+    return { valid: false, reason: 'ORDER_ID_IN_TRACKING_URL', message: 'Tracking URL cannot reference an order number.' };
+  }
+
+  return { valid: true, trackingUrl: cleanUrl };
+}
+
+/**
+ * Resolves and strictly validates Store 2 tracking identifier + URL from trusted shipment data.
+ * Never falls back to order_number or account-orders links.
+ */
+function resolveStore2ValidatedTracking({ order = null, extraData = {} } = {}) {
+  const safeOrder = order && typeof order === 'object' ? order : {};
+  const safeExtra = extraData && typeof extraData === 'object' ? extraData : {};
+  const cleanOrderNumber = String(safeOrder.order_number || '').trim();
+
+  let rawCandidate;
+  const extraAwbCandidates = [safeExtra.tracking_no, safeExtra.awb_code, safeExtra.awb];
+  for (const val of extraAwbCandidates) {
+    if (val !== undefined && val !== null && String(val).trim() !== '') {
+      rawCandidate = val;
+      break;
+    }
+  }
+  if (rawCandidate === undefined) {
+    const orderAwbCandidates = [safeOrder.awb_code, safeOrder.tracking_no];
+    for (const val of orderAwbCandidates) {
+      if (val !== undefined && val !== null && String(val).trim() !== '') {
+        rawCandidate = val;
+        break;
+      }
+    }
+  }
+
+  const awbCheck = isValidStore2TrackingIdentifier(rawCandidate, safeOrder);
+  if (!awbCheck.valid) {
+    return awbCheck;
+  }
+
+  const hasExplicitExtraTrackingUrl = Object.prototype.hasOwnProperty.call(safeExtra, 'tracking_url') && safeExtra.tracking_url !== undefined;
+  const hasExplicitExtraTrackUrl = Object.prototype.hasOwnProperty.call(safeExtra, 'track_url') && safeExtra.track_url !== undefined;
+  const hasExplicitOrderTrackingUrl = Object.prototype.hasOwnProperty.call(safeOrder, 'tracking_url') && safeOrder.tracking_url !== undefined;
+  const hasExplicitOrderTrackUrl = Object.prototype.hasOwnProperty.call(safeOrder, 'track_url') && safeOrder.track_url !== undefined;
+
+  let candidateUrl = null;
+  if (hasExplicitExtraTrackingUrl) {
+    candidateUrl = safeExtra.tracking_url;
+  } else if (hasExplicitExtraTrackUrl) {
+    candidateUrl = safeExtra.track_url;
+  } else if (hasExplicitOrderTrackingUrl) {
+    candidateUrl = safeOrder.tracking_url;
+  } else if (hasExplicitOrderTrackUrl) {
+    candidateUrl = safeOrder.track_url;
+  } else {
+    candidateUrl = `https://shiprocket.co/tracking/${encodeURIComponent(awbCheck.trackingNo)}`;
+  }
+
+  const urlCheck = validateStore2TrackingUrl(candidateUrl, {
+    cleanOrderNumber,
+    cleanAwb: awbCheck.trackingNo
+  });
+  if (!urlCheck.valid) {
+    return urlCheck;
+  }
+
+  return {
+    valid: true,
+    trackingNo: awbCheck.trackingNo,
+    trackingUrl: urlCheck.trackingUrl
+  };
+}
+
+/**
+ * Prevents stale Store 2 shipping / out-for-delivery WhatsApp notifications when an order
+ * has already progressed to a later fulfillment stage (or terminal state).
+ */
+async function checkStore2FulfillmentStageFreshness({
+  eventType,
+  order,
+  orderId,
+  isCustomForge = false
+}) {
+  if (eventType !== EVENT_TYPES.SHIPPING_UPDATE && eventType !== EVENT_TYPES.OUT_FOR_DELIVERY) {
+    return { fresh: true };
+  }
+
+  const disallowedSet = eventType === EVENT_TYPES.SHIPPING_UPDATE
+    ? LATER_OR_TERMINAL_FULFILLMENT_FOR_SHIPPING
+    : LATER_OR_TERMINAL_FULFILLMENT_FOR_OFD;
+
+  const inspectStageFields = (row) => {
+    if (!row || typeof row !== 'object') return null;
+    for (const raw of [row.fulfillment_status, row.production_status, row.shiprocket_status]) {
+      if (raw === undefined || raw === null) continue;
+      const norm = String(raw).trim().toUpperCase();
+      if (norm && disallowedSet.has(norm)) {
+        return {
+          fresh: false,
+          reason: 'FULFILLMENT_STAGE_STALE',
+          stage: norm,
+          message: `Order has already progressed to stage '${norm}'; ${eventType} notification suppressed.`
+        };
+      }
+    }
+    return null;
+  };
+
+  const memStale = inspectStageFields(order);
+  if (memStale) return memStale;
+
+  const numId = parseInt(orderId || order?.id, 10);
+  if (!isNaN(numId) && numId > 0) {
+    const table = isCustomForge ? 'custom_forge_orders' : 'orders';
+    const statusCol = isCustomForge ? 'production_status' : 'fulfillment_status';
+    let dbRow = null;
+    try {
+      const [rows] = await pool.execute(
+        `SELECT ${statusCol}, shiprocket_status FROM ${table} WHERE id = ? AND store_id = 2 LIMIT 1`,
+        [numId]
+      );
+      if (Array.isArray(rows) && rows[0]) dbRow = rows[0];
+    } catch (_) {
+      const [rows] = await pool.execute(
+        `SELECT ${statusCol} FROM ${table} WHERE id = ? AND store_id = 2 LIMIT 1`,
+        [numId]
+      ).catch(() => [[]]);
+      if (Array.isArray(rows) && rows[0]) dbRow = rows[0];
+    }
+    if (dbRow) {
+      const dbStale = inspectStageFields(dbRow);
+      if (dbStale) return dbStale;
+    }
+
+    const laterEvents = eventType === EVENT_TYPES.SHIPPING_UPDATE
+      ? [EVENT_TYPES.OUT_FOR_DELIVERY, EVENT_TYPES.ORDER_DELIVERED]
+      : [EVENT_TYPES.ORDER_DELIVERED];
+
+    for (const laterEvent of laterEvents) {
+      const existingLater = await hasEventBeenRecorded(2, laterEvent, numId, isCustomForge);
+      const laterStatus = existingLater ? String(existingLater.status || '').trim().toLowerCase() : '';
+      if (existingLater && (
+        laterStatus === 'sending' ||
+        NON_RESENDABLE_STATUSES.has(laterStatus) ||
+        Boolean(existingLater.meta_message_id)
+      )) {
+        return {
+          fresh: false,
+          reason: 'FULFILLMENT_STAGE_STALE',
+          stage: laterEvent.toUpperCase(),
+          message: `Later notification '${laterEvent}' (${laterStatus}) already recorded; ${eventType} notification suppressed.`
+        };
+      }
+    }
+  }
+
+  return { fresh: true };
 }
 
 /**
@@ -1330,6 +1709,72 @@ async function dispatchNotification({
           reason: 'FEEDBACK_TEMPLATE_DISABLED',
           message: 'Post-delivery WhatsApp feedback messages are disabled pending template categorization verification.'
         };
+      }
+
+      // 5.5 Store 2 Shipping & Out-for-Delivery Fulfillment Freshness + Strict Tracking Validation
+      // Must fail closed BEFORE acquiring the send claim so later AWB assignment can still dispatch.
+      if (sId === 2 && (eventType === EVENT_TYPES.SHIPPING_UPDATE || eventType === EVENT_TYPES.OUT_FOR_DELIVERY)) {
+        const freshness = await checkStore2FulfillmentStageFreshness({
+          eventType,
+          order,
+          orderId: numOrderId,
+          isCustomForge
+        });
+        if (!freshness.fresh) {
+          console.warn(`[WhatsApp Service] Suppressed stale ${eventType} for order ${orderNumber} (store 2): ${freshness.message}`);
+          await logNotificationRecord({
+            storeId: sId,
+            orderId: numOrderId,
+            orderNumber,
+            isCustomForge,
+            eventType,
+            recipientPhone,
+            customerName: resolveCustomerName(order),
+            templateName,
+            templateLanguage: cfg.languageCode,
+            templateStatus: cfg.approvalStatus,
+            payload: null,
+            metaMessageId: null,
+            status: 'skipped',
+            errorMessage: `FULFILLMENT_STAGE_STALE: ${freshness.stage || eventType}`
+          });
+          return {
+            success: true,
+            status: 'skipped',
+            reason: 'FULFILLMENT_STAGE_STALE',
+            stage: freshness.stage || null,
+            message: freshness.message
+          };
+        }
+
+        const trackingCheck = resolveStore2ValidatedTracking({ order, extraData });
+        if (!trackingCheck.valid) {
+          console.warn(`[WhatsApp Service] Skipped ${eventType} for order ${orderNumber} (store 2): TRACKING_NOT_AVAILABLE (${trackingCheck.reason})`);
+          await logNotificationRecord({
+            storeId: sId,
+            orderId: numOrderId,
+            orderNumber,
+            isCustomForge,
+            eventType,
+            recipientPhone,
+            customerName: resolveCustomerName(order),
+            templateName,
+            templateLanguage: cfg.languageCode,
+            templateStatus: cfg.approvalStatus,
+            payload: null,
+            metaMessageId: null,
+            status: 'skipped',
+            errorMessage: `TRACKING_NOT_AVAILABLE: ${trackingCheck.reason}`
+          });
+          return {
+            success: true,
+            status: 'skipped',
+            reason: 'TRACKING_NOT_AVAILABLE',
+            tracking_reason: trackingCheck.reason,
+            retry_allowed: true,
+            message: trackingCheck.message
+          };
+        }
       }
 
       const customerName = resolveCustomerName(order);
@@ -2508,7 +2953,13 @@ async function dispatchInternalQaTestMessage({
     tracking_url: `${cfg.storefrontUrl}/track?ref=${encodeURIComponent(testRef)}`
   };
 
-  const parameters = buildTemplateBodyParameters(eventType, syntheticOrder, true, syntheticExtra, 2);
+  let parameters;
+  internalQaSyntheticOrders.add(syntheticOrder);
+  try {
+    parameters = buildTemplateBodyParameters(eventType, syntheticOrder, true, syntheticExtra, 2);
+  } finally {
+    internalQaSyntheticOrders.delete(syntheticOrder);
+  }
   const metaPayload = buildMetaMessagePayload({
     recipientPhone: normalizedPhone,
     templateName,
@@ -2699,6 +3150,8 @@ module.exports = {
   setMetaApiTransportForTest,
   resolveWhatsAppRecipientPhone,
   resolveOrderProductSummary,
+  resolveStore2ValidatedTracking,
+  checkStore2FulfillmentStageFreshness,
   buildTemplateBodyParameters,
   buildMetaMessagePayload,
   dispatchNotification,
