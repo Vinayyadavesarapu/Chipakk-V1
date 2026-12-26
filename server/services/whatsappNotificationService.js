@@ -174,6 +174,16 @@ const LATER_OR_TERMINAL_FULFILLMENT_FOR_OFD = new Set([
   'RTO_INITIATED'
 ]);
 
+// Validated strict UTC ISO-8601 activation cutoff regex & optional per-event cutoff env overrides
+const STRICT_UTC_ISO_REGEX = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?Z$/;
+const ACTIVATION_CUTOFF_EVENT_ENV_VARS = {
+  [EVENT_TYPES.ORDER_CONFIRMATION]: 'MARSHANS_WHATSAPP_ORDER_CONFIRMATION_CUTOFF_AT',
+  [EVENT_TYPES.SHIPPING_UPDATE]: 'MARSHANS_WHATSAPP_SHIPPING_UPDATE_CUTOFF_AT',
+  [EVENT_TYPES.OUT_FOR_DELIVERY]: 'MARSHANS_WHATSAPP_OUT_FOR_DELIVERY_CUTOFF_AT',
+  [EVENT_TYPES.ORDER_DELIVERED]: 'MARSHANS_WHATSAPP_ORDER_DELIVERED_CUTOFF_AT',
+  [EVENT_TYPES.CUSTOMER_FEEDBACK]: 'MARSHANS_WHATSAPP_FEEDBACK_CUTOFF_AT'
+};
+
 /**
  * Validates and resolves the Meta Graph API version, safely falling back to v21.0.
  */
@@ -190,6 +200,96 @@ function resolveGraphApiVersion(rawVersion) {
   }
   console.warn(`[WhatsApp Config] Unsupported Graph API version '${rawVersion}'. Falling back to ${DEFAULT_GRAPH_API_VERSION}.`);
   return DEFAULT_GRAPH_API_VERSION;
+}
+
+/**
+ * Strictly parses a UTC ISO-8601 timestamp (e.g., 2026-12-26T05:30:00Z).
+ * Rejects timezone-less timestamps, non-UTC offsets, and invalid calendar dates.
+ */
+function parseStrictUtcCutoffTimestamp(rawValue) {
+  if (rawValue === undefined || rawValue === null) {
+    return { configured: false, valid: false, raw: null, iso: null, epochMs: null, errorReason: 'ACTIVATION_CUTOFF_MISSING' };
+  }
+  const trimmed = String(rawValue).trim();
+  if (!trimmed) {
+    return { configured: false, valid: false, raw: null, iso: null, epochMs: null, errorReason: 'ACTIVATION_CUTOFF_MISSING' };
+  }
+
+  const m = STRICT_UTC_ISO_REGEX.exec(trimmed);
+  if (!m) {
+    return { configured: true, valid: false, raw: trimmed, iso: null, epochMs: null, errorReason: 'ACTIVATION_CUTOFF_INVALID' };
+  }
+
+  const year = parseInt(m[1], 10);
+  const month = parseInt(m[2], 10);
+  const day = parseInt(m[3], 10);
+  const hour = parseInt(m[4], 10);
+  const minute = parseInt(m[5], 10);
+  const second = parseInt(m[6], 10);
+  const d = new Date(trimmed);
+  if (
+    Number.isNaN(d.getTime()) ||
+    d.getUTCFullYear() !== year ||
+    d.getUTCMonth() + 1 !== month ||
+    d.getUTCDate() !== day ||
+    d.getUTCHours() !== hour ||
+    d.getUTCMinutes() !== minute ||
+    d.getUTCSeconds() !== second
+  ) {
+    return { configured: true, valid: false, raw: trimmed, iso: null, epochMs: null, errorReason: 'ACTIVATION_CUTOFF_INVALID' };
+  }
+
+  return {
+    configured: true,
+    valid: true,
+    raw: trimmed,
+    iso: d.toISOString(),
+    epochMs: d.getTime(),
+    errorReason: null
+  };
+}
+
+/**
+ * Resolves the effective strict UTC activation cutoff for a Store 2 event.
+ * Supports global MARSHANS_WHATSAPP_ACTIVATION_CUTOFF_AT plus stricter optional per-event overrides.
+ */
+function resolveEffectiveEventCutoff(globalCutoff, eventType) {
+  const evEnvVar = ACTIVATION_CUTOFF_EVENT_ENV_VARS[eventType];
+  const evCutoff = evEnvVar
+    ? parseStrictUtcCutoffTimestamp(process.env[evEnvVar])
+    : { configured: false, valid: false, iso: null, epochMs: null, errorReason: 'ACTIVATION_CUTOFF_MISSING' };
+
+  if ((globalCutoff.configured && !globalCutoff.valid) || (evCutoff.configured && !evCutoff.valid)) {
+    return {
+      configured: true,
+      valid: false,
+      iso: null,
+      epochMs: null,
+      errorReason: 'ACTIVATION_CUTOFF_INVALID'
+    };
+  }
+
+  if (!globalCutoff.valid && !evCutoff.valid) {
+    return {
+      configured: false,
+      valid: false,
+      iso: null,
+      epochMs: null,
+      errorReason: 'ACTIVATION_CUTOFF_MISSING'
+    };
+  }
+
+  const effectiveMs = Math.max(
+    globalCutoff.valid ? globalCutoff.epochMs : -Infinity,
+    evCutoff.valid ? evCutoff.epochMs : -Infinity
+  );
+  return {
+    configured: true,
+    valid: true,
+    iso: new Date(effectiveMs).toISOString(),
+    epochMs: effectiveMs,
+    errorReason: null
+  };
 }
 
 /**
@@ -341,8 +441,10 @@ function getConfig(storeId = 2) {
     [EVENT_TYPES.CUSTOMER_FEEDBACK]: (process.env.MARSHANS_WHATSAPP_TEMPLATE_CUSTOMER_FEEDBACK || 'marshans_customer_feedback').trim()
   };
 
+  const globalCutoff = parseStrictUtcCutoffTimestamp(process.env.MARSHANS_WHATSAPP_ACTIVATION_CUTOFF_AT);
+  const globalCutoffInvalid = globalCutoff.configured && !globalCutoff.valid;
   const hasCredentials = Boolean(phoneNumberId && accessToken);
-  const baseSendingActive = isEnabled && isApproved && hasCredentials && graphApiVersionValid;
+  const baseSendingActive = isEnabled && isApproved && hasCredentials && graphApiVersionValid && !globalCutoffInvalid;
 
   let baseActivationState = 'ACTIVE';
   if (!isEnabled) {
@@ -353,27 +455,54 @@ function getConfig(storeId = 2) {
     baseActivationState = 'PENDING_APPROVAL';
   } else if (!graphApiVersionValid) {
     baseActivationState = 'UNSUPPORTED_GRAPH_API_VERSION';
+  } else if (globalCutoffInvalid) {
+    baseActivationState = 'ACTIVATION_CUTOFF_INVALID';
   }
 
   const eventActivation = {};
+  const eventCutoffs = {};
   for (const ev of Object.values(EVENT_TYPES)) {
     const evEnabled = Boolean(eventFlags[ev]);
-    const evSendingActive = baseSendingActive && evEnabled;
-    const evActivationState = baseActivationState !== 'ACTIVE'
-      ? baseActivationState
-      : (evEnabled ? 'ACTIVE' : 'EVENT_DISABLED');
+    const evCutoff = resolveEffectiveEventCutoff(globalCutoff, ev);
+    eventCutoffs[ev] = evCutoff;
+    const evSendingActive = baseSendingActive && evEnabled && evCutoff.valid;
+    let evActivationState = baseActivationState;
+    if (baseActivationState === 'ACTIVE') {
+      if (!evEnabled) {
+        evActivationState = 'EVENT_DISABLED';
+      } else if (!evCutoff.valid) {
+        evActivationState = evCutoff.errorReason || 'ACTIVATION_CUTOFF_MISSING';
+      } else {
+        evActivationState = 'ACTIVE';
+      }
+    }
     eventActivation[ev] = {
       enabled: evEnabled,
       sending_active: evSendingActive,
-      activation_state: evActivationState
+      activation_state: evActivationState,
+      activation_cutoff_configured: evCutoff.configured,
+      activation_cutoff_valid: evCutoff.valid,
+      activation_cutoff_at: evCutoff.iso
     };
   }
 
   const anyEventSendingActive = Object.values(eventActivation).some((entry) => entry.sending_active);
   const isSendingActive = baseSendingActive && anyEventSendingActive;
-  const activationState = baseActivationState !== 'ACTIVE'
-    ? baseActivationState
-    : (anyEventSendingActive ? 'ACTIVE' : 'NO_EVENTS_ENABLED');
+  let activationState = baseActivationState;
+  if (baseActivationState === 'ACTIVE' && !anyEventSendingActive) {
+    const enabledStates = Object.values(eventActivation)
+      .filter((entry) => entry.enabled)
+      .map((entry) => entry.activation_state);
+    if (enabledStates.includes('ACTIVATION_CUTOFF_INVALID')) {
+      activationState = 'ACTIVATION_CUTOFF_INVALID';
+    } else if (enabledStates.includes('ACTIVATION_CUTOFF_MISSING')) {
+      activationState = 'ACTIVATION_CUTOFF_MISSING';
+    } else {
+      activationState = 'NO_EVENTS_ENABLED';
+    }
+  } else if (baseActivationState === 'ACTIVE') {
+    activationState = 'ACTIVE';
+  }
 
   return {
     storeId: 2,
@@ -382,6 +511,10 @@ function getConfig(storeId = 2) {
     isFeedbackEnabled,
     eventFlags,
     eventActivation,
+    eventCutoffs,
+    activationCutoffConfigured: globalCutoff.configured,
+    activationCutoffValid: globalCutoff.valid,
+    activationCutoffAt: globalCutoff.iso,
     baseSendingActive,
     baseActivationState,
     testModeEnabled,
@@ -706,6 +839,8 @@ async function acquireNotificationSendClaim({
            AND status IN ('scheduled', 'gated', 'skipped', 'failed_definite', 'rejected')
            AND COALESCE(error_message, '') NOT LIKE 'EVENT_DISABLED:%'
            AND COALESCE(error_message, '') NOT LIKE 'DISABLED:%'
+           AND COALESCE(error_message, '') NOT LIKE 'HISTORICAL_BEFORE_ACTIVATION_CUTOFF:%'
+           AND COALESCE(error_message, '') NOT LIKE 'ACTIVATION_CUTOFF_%'
            AND COALESCE(error_message, '') NOT LIKE 'WhatsApp notifications are inactive%'
            AND meta_message_id IS NULL`,
         [
@@ -732,6 +867,8 @@ async function acquireNotificationSendClaim({
            AND status IN ('scheduled', 'gated', 'skipped', 'failed_definite', 'rejected')
            AND COALESCE(error_message, '') NOT LIKE 'EVENT_DISABLED:%'
            AND COALESCE(error_message, '') NOT LIKE 'DISABLED:%'
+           AND COALESCE(error_message, '') NOT LIKE 'HISTORICAL_BEFORE_ACTIVATION_CUTOFF:%'
+           AND COALESCE(error_message, '') NOT LIKE 'ACTIVATION_CUTOFF_%'
            AND COALESCE(error_message, '') NOT LIKE 'WhatsApp notifications are inactive%'
            AND meta_message_id IS NULL`,
         [
@@ -1469,31 +1606,37 @@ async function checkStore2FulfillmentStageFreshness({
 
   const numId = parseInt(orderId || order?.id, 10);
   let resolvedCreatedAt = order?.created_at || null;
+  let resolvedCreatedAtEpochSec = null;
   if (!isNaN(numId) && numId > 0) {
     const table = isCustomForge ? 'custom_forge_orders' : 'orders';
     const statusCol = isCustomForge ? 'production_status' : 'fulfillment_status';
     let dbRow = null;
     try {
       const [rows] = await pool.execute(
-        `SELECT ${statusCol}, shiprocket_status, created_at FROM ${table} WHERE id = ? AND store_id = 2 LIMIT 1`,
+        `SELECT ${statusCol}, shiprocket_status, created_at, UNIX_TIMESTAMP(created_at) AS created_at_epoch_sec FROM ${table} WHERE id = ? AND store_id = 2 LIMIT 1`,
         [numId]
       );
       if (Array.isArray(rows) && rows[0]) dbRow = rows[0];
     } catch (_) {
       const [rows] = await pool.execute(
-        `SELECT ${statusCol}, created_at FROM ${table} WHERE id = ? AND store_id = 2 LIMIT 1`,
+        `SELECT ${statusCol}, created_at, UNIX_TIMESTAMP(created_at) AS created_at_epoch_sec FROM ${table} WHERE id = ? AND store_id = 2 LIMIT 1`,
         [numId]
       ).catch(() => [[]]);
       if (Array.isArray(rows) && rows[0]) dbRow = rows[0];
     }
     if (dbRow) {
+      if (dbRow.created_at_epoch_sec !== undefined && dbRow.created_at_epoch_sec !== null && Number.isFinite(Number(dbRow.created_at_epoch_sec)) && Number(dbRow.created_at_epoch_sec) > 0) {
+        resolvedCreatedAtEpochSec = Number(dbRow.created_at_epoch_sec);
+      }
       if (!resolvedCreatedAt && dbRow.created_at) resolvedCreatedAt = dbRow.created_at;
       const dbStale = inspectStageFields(dbRow);
       if (dbStale) return dbStale;
     }
 
-    if (eventType === EVENT_TYPES.ORDER_CONFIRMATION && resolvedCreatedAt) {
-      const createdAtMs = new Date(resolvedCreatedAt).getTime();
+    if (eventType === EVENT_TYPES.ORDER_CONFIRMATION && (resolvedCreatedAtEpochSec !== null || resolvedCreatedAt)) {
+      const createdAtMs = resolvedCreatedAtEpochSec !== null
+        ? resolvedCreatedAtEpochSec * 1000
+        : new Date(resolvedCreatedAt).getTime();
       const maxAgeHours = Math.max(1, parseInt(process.env.MARSHANS_WHATSAPP_CONFIRMATION_MAX_AGE_HOURS || '24', 10) || 24);
       if (!isNaN(createdAtMs) && (Date.now() - createdAtMs) > maxAgeHours * 3600 * 1000) {
         return {
@@ -1533,6 +1676,107 @@ async function checkStore2FulfillmentStageFreshness({
   }
 
   return { fresh: true };
+}
+
+/**
+ * Parses a reliable timestamp value into UTC epoch milliseconds; returns null if absent or invalid.
+ */
+function parseOrderTimestampMs(rawTimestamp) {
+  if (rawTimestamp === undefined || rawTimestamp === null || rawTimestamp === '' || typeof rawTimestamp === 'boolean') {
+    return null;
+  }
+  if (rawTimestamp instanceof Date) {
+    const ms = rawTimestamp.getTime();
+    return Number.isFinite(ms) ? ms : null;
+  }
+  if (typeof rawTimestamp === 'number') {
+    return Number.isFinite(rawTimestamp) && rawTimestamp > 0 ? rawTimestamp : null;
+  }
+  const str = String(rawTimestamp).trim();
+  if (!str) return null;
+  const ms = new Date(str).getTime();
+  return Number.isFinite(ms) ? ms : null;
+}
+
+/**
+ * Enforces the strict Store 2 UTC activation cutoff across all automated transactional and feedback events.
+ * Resolves authoritative order created_at (DB preferred when available, failing closed if missing/invalid).
+ */
+async function checkStore2ActivationCutoff({
+  eventType,
+  order,
+  orderId,
+  isCustomForge = false,
+  cfg = getConfig(2)
+}) {
+  const evCutoff = cfg.eventCutoffs?.[eventType];
+  if (!evCutoff || !evCutoff.valid) {
+    const reason = evCutoff?.errorReason || 'ACTIVATION_CUTOFF_MISSING';
+    return {
+      allowed: false,
+      reason,
+      cutoffAtIso: null,
+      orderCreatedAtIso: null,
+      message: reason === 'ACTIVATION_CUTOFF_INVALID'
+        ? `${reason}: Store 2 WhatsApp activation cutoff timestamp is malformed; strict UTC ISO-8601 (YYYY-MM-DDTHH:MM:SSZ) is required.`
+        : `${reason}: MARSHANS_WHATSAPP_ACTIVATION_CUTOFF_AT is not configured; automated dispatch failed closed.`
+    };
+  }
+
+  let resolvedCreatedAt = null;
+  let resolvedEpochMs = null;
+  const numId = parseInt(orderId || order?.id, 10);
+  if (!isNaN(numId) && numId > 0) {
+    const table = isCustomForge ? 'custom_forge_orders' : 'orders';
+    try {
+      const [rows] = await pool.execute(
+        `SELECT created_at, UNIX_TIMESTAMP(created_at) AS created_at_epoch_sec FROM ${table} WHERE id = ? AND store_id = 2 LIMIT 1`,
+        [numId]
+      );
+      if (Array.isArray(rows) && rows[0]) {
+        const epochSec = Number(rows[0].created_at_epoch_sec);
+        if (rows[0].created_at_epoch_sec !== undefined && rows[0].created_at_epoch_sec !== null && Number.isFinite(epochSec) && epochSec > 0) {
+          resolvedEpochMs = epochSec * 1000;
+        }
+        if (rows[0].created_at !== undefined && rows[0].created_at !== null) {
+          resolvedCreatedAt = rows[0].created_at;
+        }
+      }
+    } catch (_) {
+      // Fallback to in-memory created_at only if valid; still fails closed below when missing.
+    }
+  }
+  if (resolvedEpochMs === null && (resolvedCreatedAt === null || resolvedCreatedAt === undefined)) {
+    resolvedCreatedAt = order?.created_at ?? null;
+  }
+
+  const createdAtMs = resolvedEpochMs !== null ? resolvedEpochMs : parseOrderTimestampMs(resolvedCreatedAt);
+  if (createdAtMs === null) {
+    return {
+      allowed: false,
+      reason: 'ORDER_CREATED_AT_UNAVAILABLE',
+      cutoffAtIso: evCutoff.iso,
+      orderCreatedAtIso: null,
+      message: `ORDER_CREATED_AT_UNAVAILABLE: Order ${order?.order_number || numId || ''} lacks a verifiable creation timestamp for cutoff ${evCutoff.iso}.`
+    };
+  }
+
+  const orderCreatedAtIso = new Date(createdAtMs).toISOString();
+  if (createdAtMs < evCutoff.epochMs) {
+    return {
+      allowed: false,
+      reason: 'HISTORICAL_BEFORE_ACTIVATION_CUTOFF',
+      cutoffAtIso: evCutoff.iso,
+      orderCreatedAtIso,
+      message: `HISTORICAL_BEFORE_ACTIVATION_CUTOFF: Order created at ${orderCreatedAtIso} prior to Store 2 WhatsApp cutoff ${evCutoff.iso}.`
+    };
+  }
+
+  return {
+    allowed: true,
+    cutoffAtIso: evCutoff.iso,
+    orderCreatedAtIso
+  };
 }
 
 /**
@@ -1718,6 +1962,14 @@ async function dispatchNotification({
             status: 'skipped',
             reason: 'HISTORICAL_EVENT_DISABLED',
             message: `Notification for ${eventType} on order ${orderNumber} was skipped while event activation was disabled and will not replay automatically.`
+          };
+        }
+        if (existingStatus === 'skipped' && existingErrUpper.startsWith('HISTORICAL_BEFORE_ACTIVATION_CUTOFF:')) {
+          return {
+            success: true,
+            status: 'skipped',
+            reason: 'HISTORICAL_BEFORE_ACTIVATION_CUTOFF',
+            message: `Notification for ${eventType} on order ${orderNumber} was blocked by the Store 2 activation cutoff and will not replay automatically.`
           };
         }
         const alreadyHandled =
@@ -1927,6 +2179,9 @@ async function dispatchNotification({
         } else if (effectiveActivationState === 'EVENT_DISABLED') {
           reasonCode = 'EVENT_DISABLED';
           reasonMsg = `EVENT_DISABLED: WhatsApp event '${eventType}' is disabled for store ${sId}.`;
+        } else if (effectiveActivationState === 'ACTIVATION_CUTOFF_MISSING' || effectiveActivationState === 'ACTIVATION_CUTOFF_INVALID') {
+          reasonCode = effectiveActivationState;
+          reasonMsg = `${effectiveActivationState}: Store 2 WhatsApp requires a valid strict UTC activation cutoff before automated dispatch.`;
         } else if (effectiveActivationState === 'DISABLED') {
           reasonCode = 'DISABLED';
           reasonMsg = `DISABLED: WhatsApp notifications are inactive (state: ${effectiveActivationState}).`;
@@ -1960,6 +2215,44 @@ async function dispatchNotification({
           reason: reasonCode,
           message: reasonMsg
         };
+      }
+
+      // 6.2 Store 2 Strict UTC Activation Cutoff Enforcement (all 5 automated events, Retail + Custom Forge)
+      if (sId === 2) {
+        const cutoffCheck = await checkStore2ActivationCutoff({
+          eventType,
+          order,
+          orderId: numOrderId,
+          isCustomForge,
+          cfg
+        });
+        if (!cutoffCheck.allowed) {
+          console.warn(`[WhatsApp Service] Blocked ${eventType} for order ${orderNumber} (store 2): ${cutoffCheck.message}`);
+          await logNotificationRecord({
+            storeId: sId,
+            orderId: numOrderId,
+            orderNumber,
+            isCustomForge,
+            eventType,
+            recipientPhone,
+            customerName,
+            templateName,
+            templateLanguage: cfg.languageCode,
+            templateStatus: cfg.approvalStatus,
+            payload: null,
+            metaMessageId: null,
+            status: 'skipped',
+            errorMessage: cutoffCheck.message
+          });
+          return {
+            success: true,
+            status: 'skipped',
+            reason: cutoffCheck.reason,
+            activation_cutoff_at: cutoffCheck.cutoffAtIso,
+            order_created_at: cutoffCheck.orderCreatedAtIso,
+            message: cutoffCheck.message
+          };
+        }
       }
 
       // 6.5 Acquire atomic DB pre-send claim BEFORE Meta Cloud API call across all workers
@@ -2002,8 +2295,8 @@ async function dispatchNotification({
           };
         }
         return {
-          success: claimStatus === 'sending',
-          status: claimStatus === 'sending' ? 'skipped' : 'error',
+          success: claimStatus === 'sending' || claimStatus === 'skipped',
+          status: claimStatus === 'sending' || claimStatus === 'skipped' ? 'skipped' : 'error',
           reason: claim.reason || 'IN_FLIGHT_DB_CLAIMED',
           message: `Notification claim held or blocked (${claim.reason || claimStatus}).`
         };
@@ -2466,6 +2759,9 @@ async function getWhatsAppStatus() {
         test_allowlist_configured: cfg.testRecipientAllowlist.length > 0,
         test_allowlist_count: cfg.testRecipientAllowlist.length,
         activation_state: cfg.activationState,
+        activation_cutoff_configured: cfg.activationCutoffConfigured,
+        activation_cutoff_valid: cfg.activationCutoffValid,
+        activation_cutoff_at: cfg.activationCutoffAt,
         event_flags: cfg.eventFlags,
         events: cfg.eventActivation,
         graph_api_version: cfg.graphApiVersion,
@@ -2475,6 +2771,9 @@ async function getWhatsAppStatus() {
       }
     },
     activation_state: cfg.activationState,
+    activation_cutoff_configured: cfg.activationCutoffConfigured,
+    activation_cutoff_valid: cfg.activationCutoffValid,
+    activation_cutoff_at: cfg.activationCutoffAt,
     is_active: cfg.isSendingActive,
     template_approval_status: cfg.approvalStatus,
     is_enabled: cfg.isEnabled,
@@ -3279,6 +3578,9 @@ function describeReadiness(storeId = 2) {
     ...(parseInt(storeId, 10) === 2 ? {
       feedback_enabled: Boolean(cfg.isFeedbackEnabled),
       test_mode_enabled: Boolean(cfg.testModeEnabled),
+      activation_cutoff_configured: Boolean(cfg.activationCutoffConfigured),
+      activation_cutoff_valid: Boolean(cfg.activationCutoffValid),
+      activation_cutoff_at: cfg.activationCutoffAt || null,
       events: cfg.eventActivation
     } : {})
   };
@@ -3294,6 +3596,8 @@ module.exports = {
   getConfig,
   isSendingActive,
   describeReadiness,
+  parseStrictUtcCutoffTimestamp,
+  checkStore2ActivationCutoff,
   setMetaApiTransportForTest,
   resolveWhatsAppRecipientPhone,
   resolveOrderProductSummary,

@@ -110,6 +110,14 @@ function createHarness() {
       const row = state.cfOrders.get(Number(params[0]));
       return [row ? [{ production_status: row.production_status, shiprocket_status: row.shiprocket_status, created_at: row.created_at }] : []];
     }
+    if (q.startsWith('SELECT created_at') && q.includes('FROM orders WHERE id = ? AND store_id = 2')) {
+      const row = state.orders.get(Number(params[0]));
+      return [row ? [{ created_at: row.created_at }] : []];
+    }
+    if (q.startsWith('SELECT created_at') && q.includes('FROM custom_forge_orders WHERE id = ? AND store_id = 2')) {
+      const row = state.cfOrders.get(Number(params[0]));
+      return [row ? [{ created_at: row.created_at }] : []];
+    }
 
     if (q.includes('whatsapp_opt_in') && q.includes('FROM custom_forge_orders')) {
       const row = state.cfOrders.get(Number(params[0]));
@@ -303,6 +311,12 @@ test('THE MARSHANS — Independent Per-Event WhatsApp Activation Controls', asyn
     delete process.env.MARSHANS_WHATSAPP_OUT_FOR_DELIVERY_ENABLED;
     delete process.env.MARSHANS_WHATSAPP_ORDER_DELIVERED_ENABLED;
     delete process.env.MARSHANS_WHATSAPP_FEEDBACK_ENABLED;
+    delete process.env.MARSHANS_WHATSAPP_ACTIVATION_CUTOFF_AT;
+    delete process.env.MARSHANS_WHATSAPP_ORDER_CONFIRMATION_CUTOFF_AT;
+    delete process.env.MARSHANS_WHATSAPP_SHIPPING_UPDATE_CUTOFF_AT;
+    delete process.env.MARSHANS_WHATSAPP_OUT_FOR_DELIVERY_CUTOFF_AT;
+    delete process.env.MARSHANS_WHATSAPP_ORDER_DELIVERED_CUTOFF_AT;
+    delete process.env.MARSHANS_WHATSAPP_FEEDBACK_CUTOFF_AT;
     delete process.env.MARSHANS_WHATSAPP_TEST_MODE;
     delete process.env.MARSHANS_WHATSAPP_TEST_RECIPIENT_ALLOWLIST;
     delete process.env.CHIPAKK_WHATSAPP_ENABLED;
@@ -375,6 +389,7 @@ test('THE MARSHANS — Independent Per-Event WhatsApp Activation Controls', asyn
       for (let mask = 0; mask < 16; mask++) {
         resetEnvForTest();
         process.env.MARSHANS_WHATSAPP_ENABLED = masterVal;
+        process.env.MARSHANS_WHATSAPP_ACTIVATION_CUTOFF_AT = '2020-01-01T00:00:00Z';
         flagVars.forEach(([envName], idx) => {
           process.env[envName] = (mask & (1 << idx)) ? 'true' : 'false';
         });
@@ -429,6 +444,7 @@ test('THE MARSHANS — Independent Per-Event WhatsApp Activation Controls', asyn
   await t.test('3. Order Confirmation only mode preserves Prepaid verification, COD confirmation, and blocks other events', async () => {
     resetEnvForTest();
     process.env.MARSHANS_WHATSAPP_ENABLED = 'true';
+    process.env.MARSHANS_WHATSAPP_ACTIVATION_CUTOFF_AT = '2020-01-01T00:00:00Z';
     process.env.MARSHANS_WHATSAPP_ORDER_CONFIRMATION_ENABLED = 'true';
     process.env.MARSHANS_WHATSAPP_SHIPPING_UPDATE_ENABLED = 'false';
     process.env.MARSHANS_WHATSAPP_OUT_FOR_DELIVERY_ENABLED = 'false';
@@ -464,6 +480,7 @@ test('THE MARSHANS — Independent Per-Event WhatsApp Activation Controls', asyn
   await t.test('4. Preserves consent opt-out, duplicate prevention, webhook correlation & tracking safety', async () => {
     resetEnvForTest();
     process.env.MARSHANS_WHATSAPP_ENABLED = 'true';
+    process.env.MARSHANS_WHATSAPP_ACTIVATION_CUTOFF_AT = '2020-01-01T00:00:00Z';
     process.env.MARSHANS_WHATSAPP_ORDER_CONFIRMATION_ENABLED = 'true';
     process.env.MARSHANS_WHATSAPP_SHIPPING_UPDATE_ENABLED = 'true';
 
@@ -528,6 +545,7 @@ test('THE MARSHANS — Independent Per-Event WhatsApp Activation Controls', asyn
 
     // 5a. Post-025 order arrives while ORDER_CONFIRMATION_ENABLED=false -> logged as skipped/EVENT_DISABLED
     process.env.MARSHANS_WHATSAPP_ENABLED = 'true';
+    process.env.MARSHANS_WHATSAPP_ACTIVATION_CUTOFF_AT = '2020-01-01T00:00:00Z';
     process.env.MARSHANS_WHATSAPP_ORDER_CONFIRMATION_ENABLED = 'false';
     const preActivationOrd = harness.seedOrder({ id: 8001, fulfillment_status: 'PROCESSING' });
     const skippedRes = await whatsappService.notifyOrderConfirmation({ order: preActivationOrd, orderId: 8001, storeId: 2 });
@@ -608,6 +626,7 @@ test('THE MARSHANS — Independent Per-Event WhatsApp Activation Controls', asyn
     process.env.MARSHANS_WHATSAPP_TEST_MODE = 'false';
     delete process.env.MARSHANS_WHATSAPP_TEST_RECIPIENT_ALLOWLIST;
     process.env.MARSHANS_WHATSAPP_ENABLED = 'true';
+    process.env.MARSHANS_WHATSAPP_ACTIVATION_CUTOFF_AT = '2020-01-01T00:00:00Z';
     process.env.MARSHANS_WHATSAPP_ORDER_CONFIRMATION_ENABLED = 'true';
 
     const chipakkRes = await whatsappService.notifyOrderConfirmation({
@@ -666,5 +685,140 @@ test('THE MARSHANS — Independent Per-Event WhatsApp Activation Controls', asyn
     } finally {
       await new Promise((resolve) => server.close(resolve));
     }
+  });
+
+  await t.test('7. Strict UTC activation cutoff fails closed and blocks recent historical orders across all events', async () => {
+    resetEnvForTest();
+    const before = sentPayloads.length;
+
+    // 7a. Enabled Store 2 without MARSHANS_WHATSAPP_ACTIVATION_CUTOFF_AT fails closed (ACTIVATION_CUTOFF_MISSING)
+    process.env.MARSHANS_WHATSAPP_ENABLED = 'true';
+    process.env.MARSHANS_WHATSAPP_ORDER_CONFIRMATION_ENABLED = 'true';
+    const missingCfg = whatsappService.getConfig(2);
+    assert.equal(missingCfg.isSendingActive, false);
+    assert.equal(missingCfg.activationState, 'ACTIVATION_CUTOFF_MISSING');
+    assert.equal(missingCfg.activationCutoffConfigured, false);
+    assert.equal(missingCfg.activationCutoffValid, false);
+    assert.equal(missingCfg.eventActivation.order_confirmation.sending_active, false);
+    assert.equal(missingCfg.eventActivation.order_confirmation.activation_state, 'ACTIVATION_CUTOFF_MISSING');
+    assert.equal(whatsappService.isSendingActive(2, whatsappService.EVENT_TYPES.ORDER_CONFIRMATION), false);
+
+    const recentOrdMissingCutoff = harness.seedOrder({
+      id: 9101,
+      fulfillment_status: 'PROCESSING',
+      created_at: new Date('2026-12-26T04:05:00Z')
+    });
+    const rMissing = await whatsappService.notifyOrderConfirmation({ order: recentOrdMissingCutoff, orderId: 9101, storeId: 2 });
+    assert.equal(rMissing.status, 'skipped');
+    assert.equal(rMissing.reason, 'ACTIVATION_CUTOFF_MISSING');
+    assert.equal(sentPayloads.length, before);
+
+    // 7b. Non-UTC / timezone-less / calendar-invalid cutoff values fail closed (ACTIVATION_CUTOFF_INVALID)
+    for (const badCutoff of [
+      '2026-12-26 04:00:00',
+      '2026-12-26T04:00:00',
+      '2026-12-26T09:30:00+05:30',
+      '2026-12-26',
+      '2026-02-30T00:00:00Z',
+      'not-a-timestamp'
+    ]) {
+      process.env.MARSHANS_WHATSAPP_ACTIVATION_CUTOFF_AT = badCutoff;
+      const badCfg = whatsappService.getConfig(2);
+      assert.equal(badCfg.isSendingActive, false, `Expected false for bad cutoff '${badCutoff}'`);
+      assert.equal(badCfg.activationState, 'ACTIVATION_CUTOFF_INVALID');
+      assert.equal(badCfg.activationCutoffValid, false);
+      const rInvalid = await whatsappService.notifyOrderConfirmation({ order: recentOrdMissingCutoff, orderId: 9101, storeId: 2 });
+      assert.equal(rInvalid.status, 'skipped');
+      assert.equal(rInvalid.reason, 'ACTIVATION_CUTOFF_INVALID');
+    }
+    assert.equal(sentPayloads.length, before);
+
+    // 7c. Fixed UTC cutoff blocks recent pre-cutoff orders (1 min and 2h old, zero prior logs, valid consent) across ALL 5 Store 2 events + Custom Forge
+    process.env.MARSHANS_WHATSAPP_ACTIVATION_CUTOFF_AT = '2026-12-26T04:00:00Z';
+    process.env.MARSHANS_WHATSAPP_SHIPPING_UPDATE_ENABLED = 'true';
+    process.env.MARSHANS_WHATSAPP_OUT_FOR_DELIVERY_ENABLED = 'true';
+    process.env.MARSHANS_WHATSAPP_ORDER_DELIVERED_ENABLED = 'true';
+    process.env.MARSHANS_WHATSAPP_FEEDBACK_ENABLED = 'true';
+
+    const validCfg = whatsappService.getConfig(2);
+    assert.equal(validCfg.isSendingActive, true);
+    assert.equal(validCfg.activationCutoffConfigured, true);
+    assert.equal(validCfg.activationCutoffValid, true);
+    assert.equal(validCfg.activationCutoffAt, '2026-12-26T04:00:00.000Z');
+
+    const recentRetailPre = harness.seedOrder({
+      id: 9102,
+      order_number: 'MRSH-EV-9102',
+      fulfillment_status: 'PROCESSING',
+      awb_code: 'SR910200',
+      whatsapp_feedback_opt_in: 1,
+      created_at: new Date('2026-12-26T03:59:00Z')
+    });
+    assert.equal((await whatsappService.notifyOrderConfirmation({ order: recentRetailPre, orderId: 9102, storeId: 2 })).reason, 'HISTORICAL_BEFORE_ACTIVATION_CUTOFF');
+    recentRetailPre.fulfillment_status = 'SHIPPED';
+    assert.equal((await whatsappService.notifyShippingUpdate({ order: recentRetailPre, orderId: 9102, storeId: 2 })).reason, 'HISTORICAL_BEFORE_ACTIVATION_CUTOFF');
+    recentRetailPre.fulfillment_status = 'OUT_FOR_DELIVERY';
+    assert.equal((await whatsappService.notifyOutForDelivery({ order: recentRetailPre, orderId: 9102, storeId: 2 })).reason, 'HISTORICAL_BEFORE_ACTIVATION_CUTOFF');
+    recentRetailPre.fulfillment_status = 'DELIVERED';
+    assert.equal((await whatsappService.notifyOrderDelivered({ order: recentRetailPre, orderId: 9102, storeId: 2 })).reason, 'HISTORICAL_BEFORE_ACTIVATION_CUTOFF');
+    assert.equal((await whatsappService.notifyCustomerFeedback({ order: recentRetailPre, orderId: 9102, storeId: 2 })).reason, 'HISTORICAL_BEFORE_ACTIVATION_CUTOFF');
+
+    const recentCfPre = harness.seedOrder({
+      id: 9103,
+      order_number: 'CF-MRSH-2026-9103',
+      production_status: 'order_placed',
+      awb_code: 'SR910300',
+      whatsapp_feedback_opt_in: 1,
+      created_at: new Date('2026-12-26T02:00:00Z')
+    }, true);
+    assert.equal((await whatsappService.notifyOrderConfirmation({ order: recentCfPre, orderId: 9103, storeId: 2, isCustomForge: true })).reason, 'HISTORICAL_BEFORE_ACTIVATION_CUTOFF');
+    recentCfPre.production_status = 'shipped';
+    assert.equal((await whatsappService.notifyShippingUpdate({ order: recentCfPre, orderId: 9103, storeId: 2, isCustomForge: true })).reason, 'HISTORICAL_BEFORE_ACTIVATION_CUTOFF');
+    recentCfPre.production_status = 'delivered';
+    assert.equal((await whatsappService.notifyOrderDelivered({ order: recentCfPre, orderId: 9103, storeId: 2, isCustomForge: true })).reason, 'HISTORICAL_BEFORE_ACTIVATION_CUTOFF');
+
+    const repeatPre = await whatsappService.notifyOrderConfirmation({ order: recentCfPre, orderId: 9103, storeId: 2, isCustomForge: true });
+    assert.equal(repeatPre.status, 'skipped');
+    assert.equal(repeatPre.reason, 'HISTORICAL_BEFORE_ACTIVATION_CUTOFF');
+
+    // 7d. Missing/unverifiable order created_at fails closed (ORDER_CREATED_AT_UNAVAILABLE)
+    const missingTsOrd = harness.seedOrder({
+      id: 9104,
+      fulfillment_status: 'PROCESSING',
+      created_at: null
+    });
+    const rNoTs = await whatsappService.notifyOrderConfirmation({ order: missingTsOrd, orderId: 9104, storeId: 2 });
+    assert.equal(rNoTs.status, 'skipped');
+    assert.equal(rNoTs.reason, 'ORDER_CREATED_AT_UNAVAILABLE');
+    assert.equal(sentPayloads.length, before);
+
+    // 7e. Per-event cutoff override can tighten (never weaken) global cutoff
+    process.env.MARSHANS_WHATSAPP_SHIPPING_UPDATE_CUTOFF_AT = '2026-12-25T00:00:00Z';
+    assert.equal(whatsappService.getConfig(2).eventActivation.shipping_update.activation_cutoff_at, '2026-12-26T04:00:00.000Z');
+    process.env.MARSHANS_WHATSAPP_SHIPPING_UPDATE_CUTOFF_AT = '2026-12-26T05:00:00Z';
+    assert.equal(whatsappService.getConfig(2).eventActivation.shipping_update.activation_cutoff_at, '2026-12-26T05:00:00.000Z');
+
+    const exactBoundaryOrd = harness.seedOrder({
+      id: 9105,
+      fulfillment_status: 'PROCESSING',
+      awb_code: 'SR910500',
+      created_at: new Date('2026-12-26T04:00:00Z')
+    });
+    const rPostConf = await whatsappService.notifyOrderConfirmation({ order: exactBoundaryOrd, orderId: 9105, storeId: 2 });
+    assert.equal(rPostConf.status, 'queued');
+    exactBoundaryOrd.fulfillment_status = 'SHIPPED';
+    const rPreShipOverride = await whatsappService.notifyShippingUpdate({ order: exactBoundaryOrd, orderId: 9105, storeId: 2 });
+    assert.equal(rPreShipOverride.status, 'skipped');
+    assert.equal(rPreShipOverride.reason, 'HISTORICAL_BEFORE_ACTIVATION_CUTOFF');
+    assert.equal(sentPayloads.length, before + 1);
+
+    // 7f. Health readiness exposes cutoff metadata without leaking secrets & keeps Store 1 isolated
+    const health2 = whatsappService.describeReadiness(2);
+    assert.equal(health2.activation_cutoff_configured, true);
+    assert.equal(health2.activation_cutoff_valid, true);
+    assert.equal(health2.activation_cutoff_at, '2026-12-26T04:00:00.000Z');
+    assert.equal(health2.events.shipping_update.activation_cutoff_at, '2026-12-26T05:00:00.000Z');
+    const health1 = whatsappService.describeReadiness(1);
+    assert.equal(health1.activation_cutoff_at, undefined);
   });
 });

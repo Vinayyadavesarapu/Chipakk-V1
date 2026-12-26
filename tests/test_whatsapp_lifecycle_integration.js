@@ -64,6 +64,7 @@ async function runTestSuite() {
       process.env.MARSHANS_WHATSAPP_SHIPPING_UPDATE_ENABLED = 'true';
       process.env.MARSHANS_WHATSAPP_OUT_FOR_DELIVERY_ENABLED = 'true';
       process.env.MARSHANS_WHATSAPP_ORDER_DELIVERED_ENABLED = 'true';
+      process.env.MARSHANS_WHATSAPP_ACTIVATION_CUTOFF_AT = '2020-01-01T00:00:00Z';
       process.env.MARSHANS_WHATSAPP_TEMPLATE_APPROVAL_STATUS = 'APPROVED';
       process.env.MARSHANS_WHATSAPP_PHONE_NUMBER_ID = 'test_phone_id';
       process.env.MARSHANS_WHATSAPP_ACCESS_TOKEN = 'test_access_token';
@@ -170,6 +171,7 @@ async function runTestSuite() {
     check('2.5 Template status APPROVED with valid credentials enables ACTIVE sending', () => {
       process.env.MARSHANS_WHATSAPP_ENABLED = 'true';
       process.env.MARSHANS_WHATSAPP_ORDER_CONFIRMATION_ENABLED = 'true';
+      process.env.MARSHANS_WHATSAPP_ACTIVATION_CUTOFF_AT = '2020-01-01T00:00:00Z';
       process.env.MARSHANS_WHATSAPP_TEMPLATE_APPROVAL_STATUS = 'APPROVED';
       process.env.MARSHANS_WHATSAPP_PHONE_NUMBER_ID = '123456';
       process.env.MARSHANS_WHATSAPP_ACCESS_TOKEN = 'token_abc';
@@ -409,6 +411,7 @@ async function runTestSuite() {
         whatsapp_consent_at: consentAtNow,
         whatsapp_consent_source: 'store2_direct_prepaid',
         whatsapp_consent_version: 'mrsh_wa_tx_v1_2026_12',
+        created_at: consentAtNow,
         ...base
       };
       consentedMockOrders.set(Number(full.id), full);
@@ -559,6 +562,7 @@ async function runTestSuite() {
       process.env.MARSHANS_WHATSAPP_SHIPPING_UPDATE_ENABLED = 'true';
       process.env.MARSHANS_WHATSAPP_OUT_FOR_DELIVERY_ENABLED = 'true';
       process.env.MARSHANS_WHATSAPP_ORDER_DELIVERED_ENABLED = 'true';
+      process.env.MARSHANS_WHATSAPP_ACTIVATION_CUTOFF_AT = '2020-01-01T00:00:00Z';
       process.env.MARSHANS_WHATSAPP_TEMPLATE_APPROVAL_STATUS = 'APPROVED';
       process.env.MARSHANS_WHATSAPP_PHONE_NUMBER_ID = 'mock_phone_id';
       process.env.MARSHANS_WHATSAPP_ACCESS_TOKEN = 'mock_access_token';
@@ -741,6 +745,7 @@ async function runTestSuite() {
       process.env.MARSHANS_WHATSAPP_SHIPPING_UPDATE_ENABLED = 'true';
       process.env.MARSHANS_WHATSAPP_OUT_FOR_DELIVERY_ENABLED = 'true';
       process.env.MARSHANS_WHATSAPP_ORDER_DELIVERED_ENABLED = 'true';
+      process.env.MARSHANS_WHATSAPP_ACTIVATION_CUTOFF_AT = '2020-01-01T00:00:00Z';
       process.env.MARSHANS_WHATSAPP_TEMPLATE_APPROVAL_STATUS = 'APPROVED';
       process.env.MARSHANS_WHATSAPP_PHONE_NUMBER_ID = 'mock_phone_id';
       process.env.MARSHANS_WHATSAPP_ACCESS_TOKEN = 'mock_access_token';
@@ -855,7 +860,8 @@ async function runTestSuite() {
             customer_name: 'Rahul', customer_email: 'rahul@gmail.com', customer_phone: '9876543210',
             shipping_address: JSON.stringify({ name: 'Rahul', phone: '9876543210', city: 'Hyderabad', state: 'Telangana', pincode: '500001' }),
             subtotal: 129900, discount_total: 0, shipping_charge: 8000, cod_fee: 0, total_price: 137900,
-            payment_method: 'ONLINE', payment_status: 'pending', fulfillment_status: 'pending_payment'
+            payment_method: 'ONLINE', payment_status: 'pending', fulfillment_status: 'pending_payment',
+            created_at: consentAtNow
           }]];
         }
         if (q.includes('FROM orders o') && q.includes('WHERE o.id = ?')) {
@@ -864,7 +870,8 @@ async function runTestSuite() {
             customer_name: 'Rahul', customer_email: 'rahul@gmail.com', customer_phone: '9876543210',
             shipping_address: JSON.stringify({ name: 'Rahul', phone: '9876543210', city: 'Hyderabad', state: 'Telangana', pincode: '500001' }),
             subtotal: 129900, discount_total: 0, shipping_charge: 8000, cod_fee: 0, total_price: 137900,
-            payment_method: 'RAZORPAY', payment_status: 'paid', fulfillment_status: 'processing'
+            payment_method: 'RAZORPAY', payment_status: 'paid', fulfillment_status: 'processing',
+            created_at: consentAtNow
           }]];
         }
         if (q.includes('FROM order_items oi')) {
@@ -876,7 +883,8 @@ async function runTestSuite() {
             customer_name: 'Rahul', customer_email: 'rahul@gmail.com', customer_phone: '9876543210',
             shipping_address: JSON.stringify({ name: 'Rahul', phone: '9876543210', city: 'Hyderabad', state: 'Telangana', pincode: '500001' }),
             subtotal: 399900, shipping_charge: 8000, cod_fee: 4000, discount_total: 0, total_price: 411900,
-            payment_method: 'COD', payment_status: 'pending', production_status: 'order_placed'
+            payment_method: 'COD', payment_status: 'pending', production_status: 'order_placed',
+            created_at: consentAtNow
           }]];
         }
         if (q.includes('FROM custom_forge_order_items')) {
@@ -990,6 +998,7 @@ async function runTestSuite() {
       process.env.MARSHANS_WHATSAPP_TEMPLATE_APPROVAL_STATUS = 'APPROVED';
       process.env.MARSHANS_WHATSAPP_PHONE_NUMBER_ID = 'secret_phone_123';
       process.env.MARSHANS_WHATSAPP_ACCESS_TOKEN = 'secret_token_999';
+      process.env.MARSHANS_WHATSAPP_ACTIVATION_CUTOFF_AT = '2020-01-01T00:00:00Z';
       process.env.MARSHANS_WHATSAPP_GRAPH_API_VERSION = 'v27.0';
       const summary = whatsappService.describeReadiness(2);
       assert.strictEqual(summary.sending_active, true);

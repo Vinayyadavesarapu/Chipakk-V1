@@ -134,11 +134,11 @@ function createMockDbHarness() {
     // Order freshness query inside whatsappNotificationService
     if (q.startsWith('SELECT fulfillment_status') && q.includes('FROM orders WHERE id = ? AND store_id = 2')) {
       const row = state.orders.get(Number(params[0]));
-      return [row ? [{ fulfillment_status: row.fulfillment_status, shiprocket_status: row.shiprocket_status }] : []];
+      return [row ? [{ fulfillment_status: row.fulfillment_status, shiprocket_status: row.shiprocket_status, created_at: row.created_at }] : []];
     }
     if (q.startsWith('SELECT production_status') && q.includes('FROM custom_forge_orders WHERE id = ? AND store_id = 2')) {
       const row = state.cfOrders.get(Number(params[0]));
-      return [row ? [{ production_status: row.production_status, shiprocket_status: row.shiprocket_status }] : []];
+      return [row ? [{ production_status: row.production_status, shiprocket_status: row.shiprocket_status, created_at: row.created_at }] : []];
     }
 
     // Consent order lookups
@@ -516,6 +516,7 @@ test('Store 2 WhatsApp Tracking Safety & Lifecycle Regression Suite', async (t) 
     process.env.MARSHANS_WHATSAPP_SHIPPING_UPDATE_ENABLED = 'true';
     process.env.MARSHANS_WHATSAPP_OUT_FOR_DELIVERY_ENABLED = 'true';
     process.env.MARSHANS_WHATSAPP_ORDER_DELIVERED_ENABLED = 'true';
+    process.env.MARSHANS_WHATSAPP_ACTIVATION_CUTOFF_AT = '2020-01-01T00:00:00Z';
     process.env.MARSHANS_WHATSAPP_TEMPLATE_APPROVAL_STATUS = 'APPROVED';
     process.env.MARSHANS_WHATSAPP_PHONE_NUMBER_ID = '1406196542585589';
     process.env.MARSHANS_WHATSAPP_ACCESS_TOKEN = 'test_token_only';

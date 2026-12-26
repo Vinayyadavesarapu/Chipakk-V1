@@ -225,7 +225,7 @@ function createStatefulConsentDbMock() {
     if (q.startsWith('INSERT INTO custom_forge_orders')) {
       const colMatch = q.match(/INSERT INTO custom_forge_orders \(([^)]+)\)/);
       const colList = colMatch[1].split(',').map((s) => s.trim());
-      const row = { id: state.nextCfId++, store_id: 2, production_status: 'order_placed', payment_status: 'pending' };
+      const row = { id: state.nextCfId++, store_id: 2, production_status: 'order_placed', payment_status: 'pending', created_at: new Date() };
       let pIdx = 0;
       for (const col of colList) {
         if (col === 'store_id') row.store_id = 2;
@@ -290,6 +290,7 @@ function createStatefulConsentDbMock() {
         customer_phone: colList.includes('store_id') && q.includes('VALUES (?, ?, ?, ?, 2,') ? params[4] : params[5],
         payment_status: 'pending',
         fulfillment_status: 'processing',
+        created_at: new Date(),
         whatsapp_opt_in: null,
         whatsapp_feedback_opt_in: null,
         whatsapp_consent_phone: null,
@@ -795,6 +796,7 @@ async function runTests() {
     process.env.MARSHANS_WHATSAPP_SHIPPING_UPDATE_ENABLED = 'true';
     process.env.MARSHANS_WHATSAPP_OUT_FOR_DELIVERY_ENABLED = 'true';
     process.env.MARSHANS_WHATSAPP_ORDER_DELIVERED_ENABLED = 'true';
+    process.env.MARSHANS_WHATSAPP_ACTIVATION_CUTOFF_AT = '2020-01-01T00:00:00Z';
     process.env.MARSHANS_WHATSAPP_TEMPLATE_APPROVAL_STATUS = 'APPROVED';
     process.env.MARSHANS_WHATSAPP_PHONE_NUMBER_ID = '1406196542585589';
     process.env.MARSHANS_WHATSAPP_WABA_ID = '2546993972470762';
