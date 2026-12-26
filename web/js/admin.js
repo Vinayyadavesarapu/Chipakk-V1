@@ -208,6 +208,9 @@ let editingShippingId = null;
 let editingHeroSlideId = null;
 let editingBannerId = null;
 let activeOrderViewing = null;
+let activeOrderDetailRequestSeq = 0;
+let activeCfDetailRequestSeq = 0;
+let activeStoreSwitchSeq = 0;
 let tempProdImages = [];
 let tempProdOptions = [];
 let tempProdVariants = [];
@@ -2307,6 +2310,9 @@ function updateStoreSwitcherUI(storeId, options = {}) {
 
 async function switchActiveStore(targetStoreId) {
     const numericId = parseInt(targetStoreId, 10) === 2 ? 2 : 1;
+    activeStoreSwitchSeq += 1;
+    activeOrderDetailRequestSeq += 1;
+    activeCfDetailRequestSeq += 1;
     apiClient.setActiveStoreId(numericId);
     updateStoreSwitcherUI(numericId, { switchTab: true });
 
@@ -2329,9 +2335,15 @@ async function switchActiveStore(targetStoreId) {
     editingBannerId = null;
     const orderDetailModal = document.getElementById('order-detail-modal');
     if (orderDetailModal) orderDetailModal.style.display = 'none';
+    const ordSrPanel = document.getElementById('ord-shiprocket-ops-panel');
+    if (ordSrPanel) ordSrPanel.style.display = 'none';
+    const ordSrTitle = document.getElementById('ord-sr-panel-title');
+    if (ordSrTitle) ordSrTitle.textContent = '🚀 SHIPROCKET DISPATCH & LOGISTICS';
     activeOrderViewing = null;
     const cfOrderModal = document.getElementById('custom-forge-order-modal');
     if (cfOrderModal) cfOrderModal.style.display = 'none';
+    const cfSrTitle = document.getElementById('cf-sr-panel-title');
+    if (cfSrTitle) cfSrTitle.textContent = '🚀 SHIPROCKET DISPATCH & LOGISTICS';
     activeCfOrderViewing = null;
     const custDetailModal = document.getElementById('customer-detail-modal');
     if (custDetailModal) custDetailModal.style.display = 'none';
@@ -2355,6 +2367,7 @@ async function switchActiveStore(targetStoreId) {
     if (prodDrop) prodDrop.value = '';
 
     // Clear in-memory data to prevent stale UI flash
+    orders = [];
     products = [];
     categories = [];
     customForgeOrders = [];
@@ -2365,6 +2378,7 @@ async function switchActiveStore(targetStoreId) {
     storeSections = [];
     delete siteSettings.announcement_active;
     delete siteSettings.announcement_text;
+    if (typeof renderOrdersTable === 'function') renderOrdersTable();
     renderProductsTable();
     renderCustomForgeTable();
     populateCategoryDropdowns();
@@ -4179,12 +4193,31 @@ function renderOrdersTable() {
     });
 }
 
+function resolveOrderStoreId(order, fallbackStoreId) {
+    const hasExplicitStoreId = order && order.store_id !== undefined && order.store_id !== null && order.store_id !== '';
+    const raw = hasExplicitStoreId ? parseInt(order.store_id, 10) : parseInt(fallbackStoreId, 10);
+    return raw === 2 ? 2 : 1;
+}
+
+function formatShiprocketPanelTitle(storeId) {
+    const resolvedStoreId = parseInt(storeId, 10) === 2 ? 2 : 1;
+    const storeName = resolvedStoreId === 2 ? 'THE MARSHANS' : 'CHIPAKK';
+    return `🚀 SHIPROCKET DISPATCH & LOGISTICS (STORE ${resolvedStoreId} · ${storeName})`;
+}
+
 async function openOrderDetailModal(orderId) {
+    const requestStoreId = parseInt(apiClient.getActiveStoreId ? apiClient.getActiveStoreId() : 1, 10) || 1;
+    const reqSeq = ++activeOrderDetailRequestSeq;
+    const reqSwitchSeq = activeStoreSwitchSeq;
     let o = orders.find(ord => ord.order_id === orderId || String(ord.id) === String(orderId));
     if (String(orderId).startsWith('CF-') || (o && (o.is_custom_forge || String(o.order_id).startsWith('CF-')))) {
         return openCustomForgeDetailModal(orderId);
     }
-    activeOrderViewing = o || { id: orderId, order_id: orderId, items: [] };
+    if (o && o.store_id !== undefined && o.store_id !== null && resolveOrderStoreId(o, requestStoreId) !== requestStoreId) {
+        showToast('Order belongs to another store', 'error');
+        return;
+    }
+    activeOrderViewing = o || { id: orderId, order_id: orderId, store_id: requestStoreId, items: [] };
 
     const modal = document.getElementById('order-detail-modal');
     if (!modal) return;
@@ -4199,8 +4232,23 @@ async function openOrderDetailModal(orderId) {
     try {
         const fetchId = o ? o.id : orderId;
         const res = await apiClient.get(`/admin/orders/${fetchId}`);
+        const currentStoreId = parseInt(apiClient.getActiveStoreId ? apiClient.getActiveStoreId() : 1, 10) || 1;
+        if (
+            reqSeq !== activeOrderDetailRequestSeq
+            || reqSwitchSeq !== activeStoreSwitchSeq
+            || currentStoreId !== requestStoreId
+            || !activeOrderViewing
+        ) {
+            return;
+        }
         const freshOrder = res?.data || res;
         if (freshOrder && (freshOrder.id || freshOrder.order_number)) {
+            if (freshOrder.store_id !== undefined && freshOrder.store_id !== null && resolveOrderStoreId(freshOrder, currentStoreId) !== currentStoreId) {
+                modal.style.display = 'none';
+                activeOrderViewing = null;
+                showToast('Order belongs to another store', 'error');
+                return;
+            }
             const normalized = normalizeOrder(freshOrder);
             if (Array.isArray(freshOrder.items)) {
                 normalized.items = freshOrder.items.map(it => {
@@ -4225,8 +4273,8 @@ async function openOrderDetailModal(orderId) {
                         title: it.product_name,
                         variant: variantStr,
                         qty: it.quantity,
-                        unit_price: (apiClient.getActiveStoreId ? apiClient.getActiveStoreId() : 1) === 2 ? Math.round((parseInt(it.unit_price, 10) || 0) / 100) : (parseInt(it.unit_price, 10) || 0),
-                        total_price: (apiClient.getActiveStoreId ? apiClient.getActiveStoreId() : 1) === 2 ? Math.round((parseInt(it.total_price, 10) || 0) / 100) : (parseInt(it.total_price, 10) || 0),
+                        unit_price: currentStoreId === 2 ? Math.round((parseInt(it.unit_price, 10) || 0) / 100) : (parseInt(it.unit_price, 10) || 0),
+                        total_price: currentStoreId === 2 ? Math.round((parseInt(it.total_price, 10) || 0) / 100) : (parseInt(it.total_price, 10) || 0),
                         production_status: BACKEND_TO_UI_PROD_STATUS[it.production_status] || it.production_status || 'Ready to Print',
                         img: itemImg,
                         custom_designs: it.custom_designs || []
@@ -4303,8 +4351,15 @@ function bindShiprocketAndRefundControls({ prefix, order, isCustomForge, activeS
     const panel = document.getElementById(`${prefix}-shiprocket-ops-panel`);
     if (!panel) return;
 
+    const resolvedStoreId = resolveOrderStoreId(order, activeStoreId ?? (isCustomForge ? 2 : 1));
+
     // Show unified Ready to Ship + Logistics panel for BOTH Store 1 (CHIPAKK) & Store 2 (THE MARSHANS)
     panel.style.display = 'block';
+
+    const panelTitle = document.getElementById(`${prefix}-sr-panel-title`);
+    if (panelTitle) {
+        panelTitle.textContent = formatShiprocketPanelTitle(resolvedStoreId);
+    }
 
     const statusBadge = document.getElementById(`${prefix}-sr-status-badge`);
     const metaGrid = document.getElementById(`${prefix}-sr-meta-grid`);
@@ -4550,7 +4605,14 @@ function bindShiprocketAndRefundControls({ prefix, order, isCustomForge, activeS
 }
 
 function renderOrderDetailModalContent(o) {
-    const activeStoreId = apiClient.getActiveStoreId ? apiClient.getActiveStoreId() : 1;
+    const activeStoreId = parseInt(apiClient.getActiveStoreId ? apiClient.getActiveStoreId() : 1, 10) || 1;
+    const resolvedStoreId = resolveOrderStoreId(o, activeStoreId);
+    if (o && o.store_id !== undefined && o.store_id !== null && resolvedStoreId !== activeStoreId) {
+        const modal = document.getElementById('order-detail-modal');
+        if (modal) modal.style.display = 'none';
+        activeOrderViewing = null;
+        return;
+    }
     document.getElementById('ord-detail-title').textContent = `[ORDER DETAILS: ${o.order_id}]`;
     document.getElementById('ord-detail-date').textContent = `Placed on: ${new Date(o.created_at).toLocaleString()}`;
 
@@ -4709,7 +4771,7 @@ function renderOrderDetailModalContent(o) {
     const resolvedAwb = o.awb_code || o.tracking_no;
     if (resolvedAwb) {
         extTrackBtn.style.display = 'inline-block';
-        extTrackBtn.href = parseInt(activeStoreId, 10) === 2
+        extTrackBtn.href = resolvedStoreId === 2
             ? `https://shiprocket.co/tracking/${encodeURIComponent(String(resolvedAwb).trim())}`
             : `https://www.google.com/search?q=${encodeURIComponent((o.courier || '') + ' tracking ' + resolvedAwb)}`;
     } else {
@@ -4720,7 +4782,7 @@ function renderOrderDetailModalContent(o) {
         prefix: 'ord',
         order: o,
         isCustomForge: false,
-        activeStoreId,
+        activeStoreId: resolvedStoreId,
         onRefresh: async () => {
             await Promise.allSettled([refreshOrdersFromAPI(), openOrderDetailModal(o.order_id || o.id)]);
         }
@@ -6254,6 +6316,13 @@ function renderCustomForgeTable() {
 
 async function openCustomForgeDetailModal(orderId) {
     try {
+        const requestStoreId = parseInt(apiClient.getActiveStoreId ? apiClient.getActiveStoreId() : 2, 10) || 2;
+        const reqSeq = ++activeCfDetailRequestSeq;
+        const reqSwitchSeq = activeStoreSwitchSeq;
+        if (requestStoreId !== 2) {
+            showToast('Custom Forge belongs to Store 2 (THE MARSHANS)', 'error');
+            return;
+        }
         let order = null;
         if (isLocalDevPreviewActive && isLocalDevHost()) {
             const match = (customForgeOrders || []).find(
@@ -6294,6 +6363,15 @@ async function openCustomForgeDetailModal(orderId) {
         }
         if (!order) {
             showToast("Custom Forge order not found", "error");
+            return;
+        }
+        const currentStoreId = parseInt(apiClient.getActiveStoreId ? apiClient.getActiveStoreId() : 2, 10) || 2;
+        if (reqSeq !== activeCfDetailRequestSeq || reqSwitchSeq !== activeStoreSwitchSeq || currentStoreId !== requestStoreId) {
+            return;
+        }
+        const resolvedCfStoreId = resolveOrderStoreId(order, 2);
+        if (resolvedCfStoreId !== 2) {
+            showToast('Order does not belong to Store 2 (THE MARSHANS)', 'error');
             return;
         }
 
@@ -6495,7 +6573,7 @@ async function openCustomForgeDetailModal(orderId) {
             prefix: 'cf',
             order,
             isCustomForge: true,
-            activeStoreId: 2,
+            activeStoreId: resolvedCfStoreId,
             onRefresh: async () => {
                 await Promise.allSettled([refreshCustomForgeOrdersFromAPI(), openCustomForgeDetailModal(order.id)]);
             }

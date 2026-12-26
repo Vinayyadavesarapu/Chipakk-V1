@@ -3133,10 +3133,10 @@
                         SHIPMENT</a>
                 </div>
 
-                <!-- Store 2 (THE MARSHANS) Shiprocket Operations Console -->
+                <!-- Shared Shiprocket Operations Console (label resolved dynamically from order store) -->
                 <div id="ord-shiprocket-ops-panel" style="display: none; margin-top: 16px; padding: 12px; background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 4px;">
                     <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 10px;">
-                        <strong style="font-size: 0.82rem; color: #0f172a;">🚀 SHIPROCKET DISPATCH &amp; LOGISTICS (STORE 2)</strong>
+                        <strong id="ord-sr-panel-title" style="font-size: 0.82rem; color: #0f172a;">🚀 SHIPROCKET DISPATCH &amp; LOGISTICS</strong>
                         <span id="ord-sr-status-badge" class="status-badge" style="background: #e2e8f0; color: #0f172a;">NOT SYNCED</span>
                     </div>
                     <div id="ord-sr-meta-grid" style="display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 8px; font-size: 0.78rem; margin-bottom: 10px;"></div>
@@ -3483,7 +3483,7 @@
             <!-- Custom Forge Shiprocket Operations Console (Only enabled at ready_to_ship) -->
             <div id="cf-shiprocket-ops-panel" class="retro-panel" style="background: #f8fafc; margin-bottom: 15px; border-top: 3px solid #0284c7;">
                 <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 10px;">
-                    <strong style="font-size: 0.84rem; color: #0f172a;">🚀 SHIPROCKET DISPATCH &amp; LOGISTICS</strong>
+                    <strong id="cf-sr-panel-title" style="font-size: 0.84rem; color: #0f172a;">🚀 SHIPROCKET DISPATCH &amp; LOGISTICS</strong>
                     <span id="cf-sr-status-badge" class="status-badge" style="background: #e2e8f0; color: #0f172a;">NOT SYNCED</span>
                 </div>
                 <div id="cf-sr-meta-grid" style="display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 8px; font-size: 0.78rem; margin-bottom: 10px;"></div>
@@ -3520,7 +3520,7 @@
     </div>
 
     <script type="module" src="js/firebase-config.js?v=3.5.0"></script>
-    <script type="module" src="js/admin.js?v=3.5.6"></script>
+    <script type="module" src="js/admin.js?v=3.5.7"></script>
     <script type="module" src="js/migration.js?v=3.5.0"></script>
 </body>
 
