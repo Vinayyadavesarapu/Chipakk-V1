@@ -248,6 +248,19 @@
             </p>
           </div>
 
+          <!-- Secure Guest Order Tracking Lookup (Store 1: CHIPAKK) -->
+          <div id="guestTrackCard" style="margin-top: 22px; padding-top: 18px; border-top: 2px dashed #cbd5e1;">
+            <h2 style="font-family: var(--font-display); font-size: 16px; text-transform: uppercase; margin: 0 0 6px;">Track Order Without Signing In</h2>
+            <p style="font-size: 12px; color: #555; margin: 0 0 12px;">Enter your CHIPAKK order number with your verified order tracking token (automatically saved in your checkout browser session), or sign in above.</p>
+            <form id="guestTrackForm" style="display: grid; gap: 10px;" novalidate>
+              <input type="text" id="guestTrackOrderNum" placeholder="Order # (e.g. CHP-2026-...)" required style="padding: 10px 12px; border: 2px solid var(--black); border-radius: var(--radius-sm); font-size: 13px;" />
+              <input type="password" id="guestTrackToken" placeholder="Verified Tracking Token" autocomplete="off" style="padding: 10px 12px; border: 2px solid var(--black); border-radius: var(--radius-sm); font-size: 13px;" />
+              <div id="guestTrackError" style="display: none; color: #b91c1c; font-size: 12px; font-weight: 700;"></div>
+              <button type="submit" class="btn btn-primary" id="guestTrackSubmitBtn" style="padding: 11px; font-size: 13px;">Track Order →</button>
+            </form>
+            <div id="guestTrackResult" style="display: none; margin-top: 14px; background: #f8fafc; border: 2px solid var(--black); border-radius: var(--radius-sm); padding: 12px; font-size: 12px;"></div>
+          </div>
+
         </div>
       </div>
 
@@ -402,6 +415,7 @@
         <div style="font-size: 12px; color: #666;">Waybill / Tracking No:</div>
         <strong id="trackModalTrackingNo" style="font-family: monospace; font-size: 14px;">Awaiting Dispatch</strong>
         <div id="trackModalLiveLink" style="margin-top: 8px; display: none;"></div>
+        <div id="trackModalParcels" style="margin-top: 8px; display: none;"></div>
         <div id="trackModalActivities" style="margin-top: 10px; border-top: 1px dashed #ccc; padding-top: 8px; font-size: 12px; display: none;"></div>
       </div>
 

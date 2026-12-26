@@ -29,6 +29,9 @@ const STORE_2_ID = 2;
 const DEFAULT_COD_MAX_AMOUNT_PAISE = 1000000; // ₹10,000 COD safety limit unless overridden in env
 const APPROVED_CUSTOMER_SHIPPING_CAP_PAISE = 8000; // ₹80 approved prepaid & base COD shipping
 const APPROVED_CUSTOMER_COD_CAP_PAISE = 4000;      // ₹40 approved COD fee
+const inFlightDispatchLocks = new Set();
+const MAX_SHIPROCKET_WH_CACHE = 2000;
+const processedShiprocketWebhooks = new Map();
 
 const getStore2CustomerTariff = () => {
   const rawShip = parseInt(process.env.MARSHANS_CUSTOMER_SHIPPING_FEE_PAISE || String(APPROVED_CUSTOMER_SHIPPING_CAP_PAISE), 10);
@@ -123,6 +126,8 @@ const verifyGuestOrderToken = (token) => {
 const schemaCache = {};
 const clearSchemaCache = () => {
   for (const k of Object.keys(schemaCache)) delete schemaCache[k];
+  inFlightDispatchLocks.clear();
+  processedShiprocketWebhooks.clear();
   whatsappConsentService.clearConsentSchemaCache();
 };
 const tableHasColumns = async (tableName, columnNames, connection = pool) => {
@@ -658,6 +663,9 @@ const resolveStore2DeliveryQuote = async ({
     const codAvailable = Boolean(shiprocketQuote.cod_available);
     const customerCodFeePaise = codAvailable ? tariff.codFeePaise : 0;
     const actualShippingCostPaise = Math.max(0, parseInt(shiprocketQuote.shipping_fee_paise, 10) || 0);
+    const actualCodShippingCostPaise = codAvailable
+      ? Math.max(0, parseInt(shiprocketQuote.cod_shipping_fee_paise ?? shiprocketQuote.shipping_fee_paise, 10) || 0)
+      : 0;
     const actualCodCostPaise = codAvailable ? Math.max(0, parseInt(shiprocketQuote.cod_fee_paise, 10) || 0) : 0;
 
     return {
@@ -670,6 +678,7 @@ const resolveStore2DeliveryQuote = async ({
       cod_unavailable_reason: codAvailable ? null : (policyDenyReason || 'pincode_not_cod'),
       cod_max_amount_rupees: Math.round(codPolicy.maxAmountPaise / 100),
       actual_shipping_cost_paise: actualShippingCostPaise,
+      actual_cod_shipping_cost_paise: actualCodShippingCostPaise,
       actual_cod_cost_paise: actualCodCostPaise,
       prepaid_subsidy_paise: computeShippingSubsidy({
         actualShippingCostPaise,
@@ -680,7 +689,7 @@ const resolveStore2DeliveryQuote = async ({
       }),
       cod_subsidy_paise: codAvailable
         ? computeShippingSubsidy({
-            actualShippingCostPaise,
+            actualShippingCostPaise: actualCodShippingCostPaise,
             actualCodCostPaise,
             customerShippingChargePaise: customerShippingPaise,
             customerCodFeePaise: customerCodFeePaise,
@@ -690,6 +699,9 @@ const resolveStore2DeliveryQuote = async ({
       courier_id: shiprocketQuote.courier_id || null,
       courier_name: shiprocketQuote.courier_name || null,
       etd: shiprocketQuote.etd || null,
+      cod_courier_id: codAvailable ? (shiprocketQuote.cod_courier_id || null) : null,
+      cod_courier_name: codAvailable ? (shiprocketQuote.cod_courier_name || null) : null,
+      cod_etd: codAvailable ? (shiprocketQuote.cod_etd || null) : null,
       rate_source: 'shiprocket'
     };
   }
@@ -1016,7 +1028,7 @@ const getMagicShippingInfo = async ({ order_id, razorpay_order_id, addresses = [
             [
               shipFeePaise,
               codFeePaise,
-              quote.actual_shipping_cost_paise || 0,
+              codFlag ? (quote.actual_cod_shipping_cost_paise || quote.actual_shipping_cost_paise || 0) : (quote.actual_shipping_cost_paise || 0),
               quote.actual_cod_cost_paise || 0,
               codFlag ? (quote.cod_subsidy_paise || 0) : (quote.prepaid_subsidy_paise || 0),
               session.id
@@ -1053,193 +1065,423 @@ const getMagicShippingInfo = async ({ order_id, razorpay_order_id, addresses = [
  * Custom Forge made-to-order sculptures are synced only when `forceDispatch` is true OR when
  * explicit `MARSHANS_SHIPROCKET_AUTO_CREATE_CF=true` (avoiding premature courier pickup before 3D printing).
  */
-const syncOrderToShiprocket = async ({ orderId, isCustomForge = false, forceDispatch = false } = {}) => {
-  const cfg = shiprocketService.getShiprocketConfig();
+/**
+ * Validates Store 2 Retail or Custom Forge order eligibility AND persistent Ready-to-Ship approval
+ * before any Shiprocket shipment creation.
+ * Blocks cancelled, refunded, failed, unpaid non-COD, pre-Ready-to-Ship, unverified measurements, and malformed addresses.
+ */
+const validateOrderForShiprocketDispatch = (ord, isCustomForge = false) => {
+  const fulfillmentService = require('./fulfillmentService');
+  return fulfillmentService.validateOrderReadinessStrict(ord, {
+    storeId: STORE_2_ID,
+    isCustomForge,
+    requireReadyToShipApproval: true
+  });
+};
+
+/**
+ * Queries Shiprocket by channel_order_id (order_number) to reconcile uncertain shipments without creating duplicates.
+ */
+const reconcileRemoteShiprocketOrder = async ({ ord, table, isCustomForge = false } = {}) => {
+  if (!ord?.order_number) return { found: false, ambiguous: false };
+  const lookup = await shiprocketService.lookupOrdersBySearch(ord.order_number, STORE_2_ID);
+  if (!lookup.ok) {
+    return { found: false, ambiguous: Boolean(lookup.ambiguous), error: lookup.error };
+  }
+
+  const targetNum = String(ord.order_number).trim().toUpperCase();
+  const remoteMatch = (lookup.orders || []).find(
+    (r) => String(r?.channel_order_id || r?.order_id || '').trim().toUpperCase() === targetNum
+  );
+  if (!remoteMatch) {
+    return { found: false, ambiguous: false };
+  }
+
+  const remoteSrOrderId = remoteMatch.id || remoteMatch.order_id || null;
+  const firstShipment = Array.isArray(remoteMatch.shipments) ? remoteMatch.shipments[0] : (remoteMatch.shipment || {});
+  const remoteShipmentId = firstShipment?.id || remoteMatch.shipment_id || null;
+  const remoteAwb = firstShipment?.awb || remoteMatch.awb_code || null;
+  const remoteCourier = firstShipment?.courier || remoteMatch.courier_name || null;
+  const nextStatus = remoteAwb ? 'AWB_ASSIGNED' : 'NEW';
+
+  const opsCols = await tableHasColumns(table, ['shiprocket_order_id', 'shiprocket_shipment_id', 'awb_code', 'courier_name', 'shiprocket_status']);
+  if (opsCols.shiprocket_order_id && remoteSrOrderId) {
+    await pool.execute(
+      `UPDATE ${table}
+       SET shiprocket_order_id = ?,
+           shiprocket_shipment_id = COALESCE(?, shiprocket_shipment_id),
+           awb_code = COALESCE(?, awb_code),
+           courier_name = COALESCE(?, courier_name)
+           ${opsCols.shiprocket_status ? ', shiprocket_status = ?' : ''}
+       WHERE id = ? AND store_id = 2`,
+      [remoteSrOrderId, remoteShipmentId, remoteAwb, remoteCourier, ...(opsCols.shiprocket_status ? [nextStatus] : []), ord.id]
+    ).catch(() => {});
+  }
+
+  return {
+    found: true,
+    synced: true,
+    reconciled: true,
+    already_synced: true,
+    created: false,
+    shiprocket_order_id: remoteSrOrderId,
+    shiprocket_shipment_id: remoteShipmentId,
+    awb_code: remoteAwb,
+    courier_name: remoteCourier
+  };
+};
+
+/**
+ * Sync eligible Store 2 order to Shiprocket idempotently with durable claim locking and external reconciliation.
+ * Never triggers prematurely on order placement or payment verification unless `forceDispatch` is true
+ * (or explicit legacy opt-in flags are set).
+ */
+const syncOrderToShiprocket = async ({
+  orderId,
+  isCustomForge = false,
+  forceDispatch = false,
+  pickupLocation = null,
+  reconcileRemote = false
+} = {}) => {
+  const cfg = shiprocketService.getShiprocketConfig(STORE_2_ID);
   if (!cfg.configured) {
     return { synced: false, configured: false, reason: 'Shiprocket credentials not configured' };
   }
 
-  const table = isCustomForge ? 'custom_forge_orders' : 'orders';
-  const srCols = await tableHasColumns(table, ['shiprocket_order_id', 'shiprocket_shipment_id', 'awb_code', 'courier_name', 'cod_fee']);
-  const [rows] = await pool.execute(`SELECT * FROM ${table} WHERE id = ? AND store_id = 2 LIMIT 1`, [orderId]);
-  if (!rows || rows.length === 0) {
-    return { synced: false, reason: 'Order not found' };
-  }
-  const ord = rows[0];
-
-  if (srCols.shiprocket_order_id && ord.shiprocket_order_id) {
-    return {
-      synced: true,
-      already_synced: true,
-      shiprocket_order_id: ord.shiprocket_order_id,
-      shiprocket_shipment_id: ord.shiprocket_shipment_id || null,
-      awb_code: ord.awb_code || null
-    };
-  }
-
-  const isCod = String(ord.payment_method || '').toUpperCase() === 'COD';
-  const isPaid = String(ord.payment_status || '').toLowerCase() === 'paid';
-  if (!isPaid && !isCod) {
-    return { synced: false, reason: 'Unpaid non-COD orders are never dispatched to Shiprocket' };
-  }
-
-  const cfReadyStatuses = ['ready_to_ship', 'shipped', 'delivered'];
-  const cfProdStatus = String(ord.production_status || '').toLowerCase();
-  if (isCustomForge && !cfReadyStatuses.includes(cfProdStatus)) {
+  // Premature auto-dispatch at order placement / payment verification is permanently disabled.
+  // An order may only dispatch after persistent Ready to Ship approval is recorded by authorized staff.
+  if (!forceDispatch) {
     return {
       synced: false,
       deferred: true,
-      reason: `Custom Forge order cannot be dispatched before production & QC readiness (current status: ${cfProdStatus || 'order_placed'})`
+      code: 'AWAITING_READY_TO_SHIP_APPROVAL',
+      reason: 'Order awaiting authorized Ready to Ship approval before Shiprocket shipment creation.'
     };
   }
-  const autoCf = String(process.env.MARSHANS_SHIPROCKET_AUTO_CREATE_CF || 'false').toLowerCase() === 'true';
-  if (isCustomForge && !forceDispatch && !autoCf) {
-    return { synced: false, deferred: true, reason: 'Custom Forge AWB deferred until production completion' };
+
+  const lockKey = `${STORE_2_ID}:${isCustomForge ? 1 : 0}:${String(orderId)}`;
+  if (inFlightDispatchLocks.has(lockKey)) {
+    return { synced: false, in_flight: true, reason: 'SHIPMENT_DISPATCH_IN_PROGRESS' };
   }
+  inFlightDispatchLocks.add(lockKey);
 
-  const addr = safeJsonParse(ord.shipping_address, {});
-  let orderItems = [];
-  let totalWeightGrams = 500;
-  let packageDims = isCustomForge
-    ? { length: 22, breadth: 20, height: 22 }
-    : { length: 18, breadth: 15, height: 15 };
+  const table = isCustomForge ? 'custom_forge_orders' : 'orders';
+  let claimedDbDispatch = false;
+  let srCols = {};
+  let opsCols = {};
 
-  if (isCustomForge) {
-    const [cfItems] = await pool.execute(
-      `SELECT variant_sku_snapshot, product_name_snapshot, size_label_snapshot, quantity, unit_price
-       FROM custom_forge_order_items WHERE order_id = ?`,
-      [orderId]
-    );
-    let computedCfWeight = 0;
-    orderItems = (cfItems || []).map((it) => {
-      const skuUpper = String(it.variant_sku_snapshot || 'CF-ITEM').toUpperCase();
-      const qty = parseInt(it.quantity, 10) || 1;
-      const unitW = skuUpper.includes('6IN') ? 400
-        : skuUpper.includes('1.5FT') ? 1500
-          : skuUpper.includes('2FT') ? 2000 : 1000;
-      computedCfWeight += unitW * qty;
+  try {
+    srCols = await tableHasColumns(table, ['shiprocket_order_id', 'shiprocket_shipment_id', 'awb_code', 'courier_name', 'cod_fee', 'refund_id', 'refund_status']);
+    opsCols = await tableHasColumns(table, ['shiprocket_status']);
+
+    const [rows] = await pool.execute(`SELECT * FROM ${table} WHERE id = ? AND store_id = 2 LIMIT 1`, [orderId]);
+    if (!rows || rows.length === 0) {
+      return { synced: false, reason: 'Order not found' };
+    }
+    const ord = rows[0];
+
+    if (srCols.shiprocket_order_id && ord.shiprocket_order_id) {
       return {
-        name: `${it.product_name_snapshot} (${it.size_label_snapshot})`.slice(0, 120),
-        sku: String(it.variant_sku_snapshot || 'CF-ITEM').slice(0, 50),
-        units: qty,
-        selling_price: Math.round((parseInt(it.unit_price, 10) || 0) / 100)
+        synced: true,
+        already_synced: true,
+        shiprocket_order_id: ord.shiprocket_order_id,
+        shiprocket_shipment_id: ord.shiprocket_shipment_id || null,
+        awb_code: ord.awb_code || null,
+        courier_name: ord.courier_name || ord.courier || null
       };
-    });
-    if (computedCfWeight > 0) totalWeightGrams = computedCfWeight;
-  } else {
-    const [retItems] = await pool.execute(
-      'SELECT product_name, sku, quantity, unit_price FROM order_items WHERE order_id = ?',
-      [orderId]
-    );
-    let computedRetWeight = 0;
-    orderItems = (retItems || []).map((it) => {
-      const qty = parseInt(it.quantity, 10) || 1;
-      computedRetWeight += 500 * qty;
-      return {
-        name: String(it.product_name || '3D Print Item').slice(0, 120),
-        sku: String(it.sku || 'MRSH-ITEM').slice(0, 50),
-        units: qty,
-        selling_price: Math.round((parseInt(it.unit_price, 10) || 0) / 100)
-      };
-    });
-    if (computedRetWeight > 0) totalWeightGrams = computedRetWeight;
-  }
+    }
 
-  if (ord.checkout_session_id) {
-    const [sess] = await pool.execute(
-      'SELECT total_weight_grams, package_dimensions_cm FROM magic_checkout_sessions WHERE session_token = ? LIMIT 1',
-      [ord.checkout_session_id]
-    ).catch(() => [[]]);
-    if (sess && sess[0]) {
-      if (sess[0].total_weight_grams) totalWeightGrams = sess[0].total_weight_grams;
-      const sessDims = safeJsonParse(sess[0].package_dimensions_cm, null);
-      if (sessDims && sessDims.length && sessDims.breadth && sessDims.height) {
-        packageDims = sessDims;
+    const eligibility = validateOrderForShiprocketDispatch(ord, isCustomForge);
+    if (!eligibility.eligible) {
+      return {
+        synced: false,
+        deferred: Boolean(eligibility.deferred),
+        code: eligibility.code,
+        reason: eligibility.reason
+      };
+    }
+
+    const priorSrStatus = String(ord.shiprocket_status || '').trim().toUpperCase();
+    if (priorSrStatus === 'DISPATCHING' && !reconcileRemote) {
+      return { synced: false, in_flight: true, reason: 'SHIPMENT_DISPATCH_IN_PROGRESS' };
+    }
+
+    // Ambiguous previous createAdhocOrder outcome -> ALWAYS reconcile externally before retrying
+    if (priorSrStatus === 'SYNC_UNCERTAIN' || reconcileRemote) {
+      const reconciled = await reconcileRemoteShiprocketOrder({ ord, table, isCustomForge });
+      if (reconciled.found) {
+        return reconciled;
+      }
+      if (reconciled.ambiguous || reconciled.error) {
+        return {
+          synced: false,
+          uncertain: true,
+          code: 'SYNC_UNCERTAIN_RECONCILE_FAILED',
+          reason: reconciled.error || 'Shiprocket reconciliation failed while checking remote order; blind retry blocked.'
+        };
+      }
+      if (priorSrStatus === 'SYNC_UNCERTAIN' && !reconcileRemote) {
+        return {
+          synced: false,
+          uncertain: true,
+          code: 'SYNC_UNCERTAIN_EXISTS',
+          reason: 'Previous Shiprocket dispatch had an uncertain response and was confirmed absent remotely; pass reconcileRemote=true to retry safely.'
+        };
       }
     }
-  }
 
-  const buyerParts = String(ord.customer_name || addr.name || 'Customer').trim().split(/\s+/);
-  const shipParts = String(addr.name || ord.customer_name || 'Customer').trim().split(/\s+/);
-  const resolvedAddr1 = addr.address_line1 || addr.addressLine1 || addr.address || '';
-  const resolvedAddr2 = addr.address_line2 || addr.addressLine2 || '';
+    // Verify pickup location before claiming/creating remote order
+    const targetPickupLoc = pickupLocation || cfg.pickupLocation;
+    const pickupCheck = await shiprocketService.verifyPickupLocation({ storeId: STORE_2_ID, pickupLocation: targetPickupLoc });
+    const strictPickup = String(process.env.MARSHANS_SHIPROCKET_REQUIRE_VERIFIED_PICKUP || 'false').toLowerCase() === 'true';
+    if (pickupCheck.status === 'missing' || pickupCheck.status === 'unverified' || (strictPickup && !pickupCheck.verified)) {
+      return {
+        synced: false,
+        code: pickupCheck.reason || 'PICKUP_LOCATION_INVALID',
+        reason: pickupCheck.status === 'unverified'
+          ? `Pickup location '${pickupCheck.pickupLocation}' is unverified/inactive in Shiprocket.`
+          : (pickupCheck.status === 'missing'
+              ? `Pickup location '${pickupCheck.pickupLocation}' was not found in Shiprocket pickup addresses.`
+              : (pickupCheck.error || 'Pickup location could not be verified in Shiprocket.'))
+      };
+    }
 
-  const srResult = await shiprocketService.createAdhocOrder({
-    order_number: ord.order_number,
-    billing_customer_name: buyerParts[0] || 'Customer',
-    billing_last_name: buyerParts.slice(1).join(' '),
-    billing_address: resolvedAddr1,
-    billing_address_2: resolvedAddr2,
-    billing_city: addr.city || '',
-    billing_pincode: addr.pincode || '',
-    billing_state: addr.state || '',
-    billing_country: addr.country || 'India',
-    billing_email: ord.customer_email || addr.email || '',
-    billing_phone: ord.customer_phone || addr.phone || '',
-    shipping_is_billing: false,
-    shipping_customer_name: shipParts[0] || 'Customer',
-    shipping_last_name: shipParts.slice(1).join(' '),
-    shipping_address: resolvedAddr1,
-    shipping_address_2: resolvedAddr2,
-    shipping_city: addr.city || '',
-    shipping_pincode: addr.pincode || '',
-    shipping_state: addr.state || '',
-    shipping_country: addr.country || 'India',
-    shipping_phone: addr.phone || ord.customer_phone || '',
-    order_items: orderItems,
-    payment_method: isCod ? 'COD' : 'Prepaid',
-    sub_total_rupees: Math.round((parseInt(ord.subtotal, 10) || 0) / 100),
-    shipping_charges_rupees: Math.round((parseInt(ord.shipping_charge, 10) || 0) / 100),
-    cod_fee_rupees: isCod ? Math.round((parseInt(ord.cod_fee, 10) || 0) / 100) : 0,
-    total_discount_rupees: Math.round((parseInt(ord.discount_total, 10) || 0) / 100),
-    length_cm: Math.max(10, Number(packageDims.length) || 20),
-    breadth_cm: Math.max(10, Number(packageDims.breadth) || 20),
-    height_cm: Math.max(5, Number(packageDims.height) || 20),
-    weight_kg: Math.max(0.5, Number((totalWeightGrams / 1000).toFixed(2)))
-  });
+    // Acquire atomic multi-worker DB claim before external write
+    if (opsCols.shiprocket_status) {
+      const [claimRes] = await pool.execute(
+        `UPDATE ${table}
+         SET shiprocket_status = 'DISPATCHING'
+         WHERE id = ? AND store_id = 2
+           ${srCols.shiprocket_order_id ? 'AND shiprocket_order_id IS NULL' : ''}
+           AND (
+             COALESCE(shiprocket_status, '') NOT IN ('DISPATCHING', 'SYNC_UNCERTAIN', 'CANCELLED', 'RTO_DELIVERED')
+             ${reconcileRemote ? "OR shiprocket_status = 'SYNC_UNCERTAIN'" : ''}
+           )`,
+        [orderId]
+      );
+      if (Number(claimRes?.affectedRows || 0) === 0) {
+        const [reRows] = await pool.execute(`SELECT shiprocket_order_id, shiprocket_shipment_id, awb_code, shiprocket_status FROM ${table} WHERE id = ? LIMIT 1`, [orderId]);
+        const latest = reRows?.[0] || {};
+        if (latest.shiprocket_order_id) {
+          return {
+            synced: true,
+            already_synced: true,
+            shiprocket_order_id: latest.shiprocket_order_id,
+            shiprocket_shipment_id: latest.shiprocket_shipment_id || null,
+            awb_code: latest.awb_code || null
+          };
+        }
+        return {
+          synced: false,
+          in_flight: String(latest.shiprocket_status || '').toUpperCase() === 'DISPATCHING',
+          uncertain: String(latest.shiprocket_status || '').toUpperCase() === 'SYNC_UNCERTAIN',
+          reason: `Concurrent dispatch claim already active or uncertain (status: ${latest.shiprocket_status || 'unknown'}).`
+        };
+      }
+      claimedDbDispatch = true;
+    }
 
-  if (srResult.created && srCols.shiprocket_order_id) {
-    const opsCols = await tableHasColumns(table, ['shiprocket_status']);
-    await pool.execute(
-      `UPDATE ${table}
-       SET shiprocket_order_id = ?,
-           shiprocket_shipment_id = ?,
-           awb_code = COALESCE(?, awb_code),
-           courier_name = COALESCE(?, courier_name)
-           ${opsCols.shiprocket_status ? ", shiprocket_status = COALESCE(shiprocket_status, 'NEW')" : ''}
-       WHERE id = ?`,
-      [
-        srResult.shiprocket_order_id,
-        srResult.shiprocket_shipment_id,
-        srResult.awb_code || null,
-        srResult.courier_name || null,
-        orderId
-      ]
-    ).catch(() => {});
+    const { isCod, addr } = eligibility;
+    let orderItems = [];
+    let totalWeightGrams = 500;
+    let packageDims = isCustomForge
+      ? { length: 22, breadth: 20, height: 22 }
+      : { length: 18, breadth: 15, height: 15 };
 
     if (isCustomForge) {
-      await pool.execute(
-        'INSERT INTO custom_forge_order_status_history (order_id, new_status, note, changed_by, created_at) VALUES (?, ?, ?, ?, NOW())',
-        [orderId, ord.production_status || 'ready_to_ship', `Shiprocket shipment created (SR #${srResult.shiprocket_order_id}) — awaiting AWB & pickup booking`, 'Shiprocket']
-      );
+      const [cfItems] = await pool.execute(
+        `SELECT ci.variant_id, ci.variant_sku_snapshot, ci.product_name_snapshot, ci.size_label_snapshot, ci.quantity, ci.unit_price,
+                v.weight_grams AS db_weight_grams, v.dimensions_mm AS db_dimensions_mm
+         FROM custom_forge_order_items ci
+         LEFT JOIN custom_forge_product_variants v ON v.id = ci.variant_id
+         WHERE ci.order_id = ?`,
+        [orderId]
+      ).catch(async () => pool.execute(
+        'SELECT variant_sku_snapshot, product_name_snapshot, size_label_snapshot, quantity, unit_price FROM custom_forge_order_items WHERE order_id = ?',
+        [orderId]
+      ));
+      let computedCfWeight = 0;
+      orderItems = (cfItems || []).map((it) => {
+        const skuUpper = String(it.variant_sku_snapshot || 'CF-ITEM').toUpperCase();
+        const qty = parseInt(it.quantity, 10) || 1;
+        const dbW = parseInt(it.db_weight_grams, 10);
+        const unitW = (!isNaN(dbW) && dbW > 0)
+          ? dbW
+          : (skuUpper.includes('6IN') ? 400 : (skuUpper.includes('1.5FT') ? 1500 : (skuUpper.includes('2FT') ? 2000 : 1000)));
+        computedCfWeight += unitW * qty;
+        const dbDims = safeJsonParse(it.db_dimensions_mm, null);
+        if (dbDims && Number(dbDims.length || dbDims.x) > 0 && Number(dbDims.breadth || dbDims.y) > 0 && Number(dbDims.height || dbDims.z) > 0) {
+          packageDims = {
+            length: Math.max(packageDims.length, Math.ceil(Number(dbDims.length || dbDims.x) / 10)),
+            breadth: Math.max(packageDims.breadth, Math.ceil(Number(dbDims.breadth || dbDims.y) / 10)),
+            height: Math.max(packageDims.height, Math.ceil(Number(dbDims.height || dbDims.z) / 10))
+          };
+        }
+        return {
+          name: `${it.product_name_snapshot} (${it.size_label_snapshot})`.slice(0, 120),
+          sku: String(it.variant_sku_snapshot || 'CF-ITEM').slice(0, 50),
+          units: qty,
+          selling_price: Math.round((parseInt(it.unit_price, 10) || 0) / 100)
+        };
+      });
+      if (computedCfWeight > 0) totalWeightGrams = computedCfWeight;
     } else {
+      const [retItems] = await pool.execute(
+        `SELECT oi.product_name, oi.sku, oi.quantity, oi.unit_price,
+                COALESCE(mp.weight_grams, p.weight_grams) AS db_weight_grams,
+                COALESCE(mp.dimensions_mm, p.dimensions_mm) AS db_dimensions_mm
+         FROM order_items oi
+         LEFT JOIN marshans_products mp ON mp.id = oi.marshans_product_id
+         LEFT JOIN products p ON p.id = oi.product_id
+         WHERE oi.order_id = ?`,
+        [orderId]
+      ).catch(async () => pool.execute(
+        'SELECT product_name, sku, quantity, unit_price FROM order_items WHERE order_id = ?',
+        [orderId]
+      ));
+      let computedRetWeight = 0;
+      orderItems = (retItems || []).map((it) => {
+        const qty = parseInt(it.quantity, 10) || 1;
+        const dbW = Math.round(Number(it.db_weight_grams) || 0);
+        const unitW = dbW > 0 ? dbW : 500;
+        computedRetWeight += unitW * qty;
+        const dbDims = safeJsonParse(it.db_dimensions_mm, null);
+        if (dbDims && Number(dbDims.length || dbDims.x) > 0 && Number(dbDims.breadth || dbDims.y) > 0 && Number(dbDims.height || dbDims.z) > 0) {
+          packageDims = {
+            length: Math.max(packageDims.length, Math.ceil(Number(dbDims.length || dbDims.x) / 10)),
+            breadth: Math.max(packageDims.breadth, Math.ceil(Number(dbDims.breadth || dbDims.y) / 10)),
+            height: Math.max(packageDims.height, Math.ceil(Number(dbDims.height || dbDims.z) / 10))
+          };
+        }
+        return {
+          name: String(it.product_name || '3D Print Item').slice(0, 120),
+          sku: String(it.sku || 'MRSH-ITEM').slice(0, 50),
+          units: qty,
+          selling_price: Math.round((parseInt(it.unit_price, 10) || 0) / 100)
+        };
+      });
+      if (computedRetWeight > 0) totalWeightGrams = computedRetWeight;
+    }
+
+    if (ord.checkout_session_id) {
+      const [sess] = await pool.execute(
+        'SELECT total_weight_grams, package_dimensions_cm FROM magic_checkout_sessions WHERE session_token = ? LIMIT 1',
+        [ord.checkout_session_id]
+      ).catch(() => [[]]);
+      if (sess && sess[0]) {
+        if (sess[0].total_weight_grams) totalWeightGrams = sess[0].total_weight_grams;
+        const sessDims = safeJsonParse(sess[0].package_dimensions_cm, null);
+        if (sessDims && sessDims.length && sessDims.breadth && sessDims.height) {
+          packageDims = sessDims;
+        }
+      }
+    }
+
+    const buyerParts = String(ord.customer_name || addr.name || 'Customer').trim().split(/\s+/);
+    const shipParts = String(addr.name || ord.customer_name || 'Customer').trim().split(/\s+/);
+    const resolvedAddr1 = addr.address_line1 || addr.addressLine1 || addr.address || '';
+    const resolvedAddr2 = addr.address_line2 || addr.addressLine2 || '';
+
+    const srResult = await shiprocketService.createAdhocOrder({
+      order_number: ord.order_number,
+      pickup_location: pickupCheck.pickupLocation || targetPickupLoc,
+      billing_customer_name: buyerParts[0] || 'Customer',
+      billing_last_name: buyerParts.slice(1).join(' '),
+      billing_address: resolvedAddr1,
+      billing_address_2: resolvedAddr2,
+      billing_city: addr.city || '',
+      billing_pincode: addr.pincode || '',
+      billing_state: addr.state || '',
+      billing_country: addr.country || 'India',
+      billing_email: ord.customer_email || addr.email || '',
+      billing_phone: ord.customer_phone || addr.phone || '',
+      shipping_is_billing: false,
+      shipping_customer_name: shipParts[0] || 'Customer',
+      shipping_last_name: shipParts.slice(1).join(' '),
+      shipping_address: resolvedAddr1,
+      shipping_address_2: resolvedAddr2,
+      shipping_city: addr.city || '',
+      shipping_pincode: addr.pincode || '',
+      shipping_state: addr.state || '',
+      shipping_country: addr.country || 'India',
+      shipping_phone: addr.phone || ord.customer_phone || '',
+      order_items: orderItems,
+      payment_method: isCod ? 'COD' : 'Prepaid',
+      sub_total_rupees: Math.round((parseInt(ord.subtotal, 10) || 0) / 100),
+      shipping_charges_rupees: Math.round((parseInt(ord.shipping_charge, 10) || 0) / 100),
+      cod_fee_rupees: isCod ? Math.round((parseInt(ord.cod_fee, 10) || 0) / 100) : 0,
+      total_discount_rupees: Math.round((parseInt(ord.discount_total, 10) || 0) / 100),
+      length_cm: Math.max(10, Number(packageDims.length) || 20),
+      breadth_cm: Math.max(10, Number(packageDims.breadth) || 20),
+      height_cm: Math.max(5, Number(packageDims.height) || 20),
+      weight_kg: Math.max(0.5, Number((totalWeightGrams / 1000).toFixed(2)))
+    }, { storeId: STORE_2_ID });
+
+    if (srResult.created) {
+      if (srCols.shiprocket_order_id) {
+        await pool.execute(
+          `UPDATE ${table}
+           SET shiprocket_order_id = ?,
+               shiprocket_shipment_id = ?,
+               awb_code = COALESCE(?, awb_code),
+               courier_name = COALESCE(?, courier_name)
+               ${opsCols.shiprocket_status ? ", shiprocket_status = COALESCE(?, 'NEW')" : ''}
+           WHERE id = ?`,
+          [
+            srResult.shiprocket_order_id,
+            srResult.shiprocket_shipment_id,
+            srResult.awb_code || null,
+            srResult.courier_name || null,
+            ...(opsCols.shiprocket_status ? [srResult.awb_code ? 'AWB_ASSIGNED' : 'NEW'] : []),
+            orderId
+          ]
+        ).catch(() => {});
+      }
+
+      if (isCustomForge) {
+        await pool.execute(
+          'INSERT INTO custom_forge_order_status_history (order_id, new_status, note, changed_by, created_at) VALUES (?, ?, ?, ?, NOW())',
+          [orderId, ord.production_status || 'ready_to_ship', `Shiprocket shipment created (SR #${srResult.shiprocket_order_id}) — awaiting AWB & pickup booking`, 'Shiprocket']
+        );
+      } else {
+        await pool.execute(
+          'INSERT INTO order_status_history (order_id, status, changed_by, note, created_at) VALUES (?, ?, ?, ?, NOW())',
+          [orderId, ord.fulfillment_status || 'PROCESSING', 'Shiprocket', `Shiprocket shipment created (SR #${srResult.shiprocket_order_id}) — awaiting AWB & pickup booking`]
+        );
+      }
+
+      if (srResult.awb_code) {
+        dispatchStore2TrackingLifecycleAfterAwb({
+          orderId,
+          isCustomForge,
+          courierName: srResult.courier_name || ord.courier_name || ord.courier || null,
+          awbCode: srResult.awb_code
+        }).catch(() => {});
+      }
+      return srResult;
+    }
+
+    // Ambiguous timeout/5xx/malformed response: lock state as SYNC_UNCERTAIN to prevent blind duplicate create!
+    if (claimedDbDispatch && opsCols.shiprocket_status) {
+      const nextErrStatus = srResult.ambiguous ? 'SYNC_UNCERTAIN' : 'DISPATCH_FAILED';
       await pool.execute(
-        'INSERT INTO order_status_history (order_id, status, changed_by, note, created_at) VALUES (?, ?, ?, ?, NOW())',
-        [orderId, ord.fulfillment_status || 'PROCESSING', 'Shiprocket', `Shiprocket shipment created (SR #${srResult.shiprocket_order_id}) — awaiting AWB & pickup booking`]
-      );
+        `UPDATE ${table} SET shiprocket_status = ? WHERE id = ? AND store_id = 2 AND shiprocket_order_id IS NULL`,
+        [nextErrStatus, orderId]
+      ).catch(() => {});
     }
 
-    if (srResult.awb_code) {
-      dispatchStore2TrackingLifecycleAfterAwb({
-        orderId,
-        isCustomForge,
-        courierName: srResult.courier_name || ord.courier_name || ord.courier || null,
-        awbCode: srResult.awb_code
-      }).catch(() => {});
+    return srResult;
+  } catch (err) {
+    if (claimedDbDispatch && opsCols.shiprocket_status) {
+      await pool.execute(
+        `UPDATE ${table} SET shiprocket_status = 'SYNC_UNCERTAIN' WHERE id = ? AND store_id = 2 AND shiprocket_order_id IS NULL`,
+        [orderId]
+      ).catch(() => {});
     }
+    throw err;
+  } finally {
+    inFlightDispatchLocks.delete(lockKey);
   }
-
-  return srResult;
 };
 
 /**
@@ -1293,44 +1535,51 @@ const dispatchStore2TrackingLifecycleAfterAwb = async ({ orderId, isCustomForge 
 };
 
 /**
- * Resolve Store 2 Retail or Custom Forge order record for Admin Shiprocket operations.
+ * Resolve Store 1 or Store 2 Retail / Custom Forge order record for Admin Shiprocket operations.
  */
-const loadStore2OrderForShiprocketOp = async (orderId, isCustomForge = false) => {
+const loadStore2OrderForShiprocketOp = async (orderId, isCustomForge = false, storeId = 2) => {
+  const sId = parseInt(storeId, 10) === 1 ? 1 : 2;
   const cleanId = String(orderId || '').trim();
   const numId = parseInt(cleanId, 10);
-  const preferCf = Boolean(isCustomForge) || cleanId.startsWith('CF-');
+  const preferCf = sId === 2 && (Boolean(isCustomForge) || cleanId.startsWith('CF-'));
 
   if (preferCf) {
     const [cfRows] = await pool.execute(
       'SELECT * FROM custom_forge_orders WHERE (id = ? OR order_number = ?) AND store_id = 2 LIMIT 1',
       [!isNaN(numId) ? numId : 0, cleanId]
     );
-    if (cfRows && cfRows[0]) return { ord: cfRows[0], table: 'custom_forge_orders', isCustomForge: true };
+    if (cfRows && cfRows[0]) return { ord: cfRows[0], table: 'custom_forge_orders', isCustomForge: true, storeId: 2 };
   }
 
   const [rows] = await pool.execute(
-    'SELECT * FROM orders WHERE (id = ? OR order_number = ?) AND store_id = 2 LIMIT 1',
-    [!isNaN(numId) ? numId : 0, cleanId]
+    'SELECT * FROM orders WHERE (id = ? OR order_number = ?) AND store_id = ? LIMIT 1',
+    [!isNaN(numId) ? numId : 0, cleanId, sId]
   );
-  if (rows && rows[0]) return { ord: rows[0], table: 'orders', isCustomForge: false };
+  if (rows && rows[0]) return { ord: rows[0], table: 'orders', isCustomForge: false, storeId: sId };
 
-  if (!preferCf) {
+  if (sId === 2 && !preferCf) {
     const [cfRows] = await pool.execute(
       'SELECT * FROM custom_forge_orders WHERE (id = ? OR order_number = ?) AND store_id = 2 LIMIT 1',
       [!isNaN(numId) ? numId : 0, cleanId]
     );
-    if (cfRows && cfRows[0]) return { ord: cfRows[0], table: 'custom_forge_orders', isCustomForge: true };
+    if (cfRows && cfRows[0]) return { ord: cfRows[0], table: 'custom_forge_orders', isCustomForge: true, storeId: 2 };
   }
   return null;
 };
 
 /**
- * Admin: Assign Shiprocket AWB idempotently for Store 2 order and persist AWB + courier.
+ * Admin: Assign Shiprocket AWB idempotently for Store 1 or Store 2 order and persist AWB + courier.
  */
-const assignShiprocketAwbForOrder = async ({ orderId, isCustomForge = false, courierId = null } = {}) => {
-  const loaded = await loadStore2OrderForShiprocketOp(orderId, isCustomForge);
-  if (!loaded) throw Object.assign(new Error('Store 2 order not found.'), { statusCode: 404 });
+const assignShiprocketAwbForOrder = async ({ orderId, isCustomForge = false, courierId = null, storeId = 2 } = {}) => {
+  const sId = parseInt(storeId, 10) === 1 ? 1 : 2;
+  const loaded = await loadStore2OrderForShiprocketOp(orderId, isCustomForge, sId);
+  if (!loaded) throw Object.assign(new Error(`Store ${sId} order not found.`), { statusCode: 404 });
   const { ord, table, isCustomForge: isCf } = loaded;
+
+  const readiness = validateOrderForShiprocketDispatch(ord, isCf);
+  if (!readiness.eligible) {
+    throw Object.assign(new Error(readiness.reason), { statusCode: 400, code: readiness.code });
+  }
 
   if (ord.awb_code) {
     return {
@@ -1345,8 +1594,38 @@ const assignShiprocketAwbForOrder = async ({ orderId, isCustomForge = false, cou
     throw Object.assign(new Error('Shiprocket shipment ID is missing. Dispatch order to Shiprocket first.'), { statusCode: 400 });
   }
 
-  const res = await shiprocketService.assignAwb({ shipmentId: ord.shiprocket_shipment_id, courierId });
+  // Guard against blind retry when previous AWB assignment timed out / was ambiguous
+  if (String(ord.shiprocket_status || '').toUpperCase() === 'AWB_UNCERTAIN') {
+    const rec = await reconcileRemoteShiprocketOrder({ ord, table, isCustomForge: isCf });
+    if (rec.found && rec.awb_code) {
+      return {
+        assigned: true,
+        reconciled: true,
+        awb_code: rec.awb_code,
+        courier_name: rec.courier_name || null,
+        shiprocket_shipment_id: rec.shiprocket_shipment_id || ord.shiprocket_shipment_id
+      };
+    }
+    if (!rec.found || rec.ambiguous) {
+      throw Object.assign(
+        new Error('Previous AWB assignment had an ambiguous response; reconcile remotely before retrying.'),
+        { statusCode: 409, code: 'AWB_UNCERTAIN_REQUIRES_RECONCILE' }
+      );
+    }
+  }
+
+  const res = await shiprocketService.assignAwb({ shipmentId: ord.shiprocket_shipment_id, courierId, storeId: sId });
   if (!res.assigned) {
+    if (res.ambiguous) {
+      const opsCols = await tableHasColumns(table, ['shiprocket_status']);
+      if (opsCols.shiprocket_status) {
+        await pool.execute(
+          `UPDATE ${table} SET shiprocket_status = 'AWB_UNCERTAIN' WHERE id = ? AND store_id = ?`,
+          [ord.id, sId]
+        ).catch(() => {});
+      }
+      return { assigned: false, uncertain: true, code: 'AWB_UNCERTAIN', error: res.error || 'Ambiguous assignAwb response; reconcile before retrying.' };
+    }
     return { assigned: false, error: res.error || res.data?.message || 'Failed to assign Shiprocket AWB.', data: res.data || null };
   }
 
@@ -1354,21 +1633,47 @@ const assignShiprocketAwbForOrder = async ({ orderId, isCustomForge = false, cou
   const awbCode = respData.awb_code || res.data?.awb_code || null;
   const courierName = respData.courier_name || res.data?.courier_name || null;
 
-  const opsCols = await tableHasColumns(table, ['awb_code', 'courier_name', 'shiprocket_status']);
+  const opsCols = await tableHasColumns(table, [
+    'awb_code',
+    'tracking_no',
+    'tracking_number',
+    'courier_name',
+    'courier',
+    'shiprocket_status'
+  ]);
+  const awbUpdates = [];
+  const awbParams = [];
   if (opsCols.awb_code) {
+    awbUpdates.push('awb_code = COALESCE(?, awb_code)');
+    awbParams.push(awbCode);
+  }
+  if (opsCols.tracking_no) {
+    awbUpdates.push('tracking_no = COALESCE(?, tracking_no)');
+    awbParams.push(awbCode);
+  }
+  if (opsCols.tracking_number) {
+    awbUpdates.push('tracking_number = COALESCE(?, tracking_number)');
+    awbParams.push(awbCode);
+  }
+  if (opsCols.courier_name) {
+    awbUpdates.push('courier_name = COALESCE(?, courier_name)');
+    awbParams.push(courierName);
+  }
+  if (opsCols.courier) {
+    awbUpdates.push('courier = COALESCE(?, courier)');
+    awbParams.push(courierName);
+  }
+  if (opsCols.shiprocket_status) {
+    awbUpdates.push("shiprocket_status = 'AWB_ASSIGNED'");
+  }
+  if (awbUpdates.length > 0) {
     await pool.execute(
-      `UPDATE ${table}
-       SET awb_code = COALESCE(?, awb_code),
-           tracking_no = COALESCE(?, tracking_no),
-           courier_name = COALESCE(?, courier_name),
-           courier = COALESCE(?, courier)
-           ${opsCols.shiprocket_status ? ", shiprocket_status = 'AWB_ASSIGNED'" : ''}
-       WHERE id = ? AND store_id = 2`,
-      [awbCode, awbCode, courierName, courierName, ord.id]
+      `UPDATE ${table} SET ${awbUpdates.join(', ')} WHERE id = ? AND store_id = ?`,
+      [...awbParams, ord.id, sId]
     ).catch(() => {});
   }
 
-  if (awbCode) {
+  if (awbCode && sId === STORE_2_ID) {
     dispatchStore2TrackingLifecycleAfterAwb({
       orderId: ord.id,
       isCustomForge: isCf,
@@ -1392,10 +1697,16 @@ const assignShiprocketAwbForOrder = async ({ orderId, isCustomForge = false, cou
 /**
  * Admin: Schedule Shiprocket courier pickup explicitly (never assumes shipment creation booked pickup).
  */
-const scheduleShiprocketPickupForOrder = async ({ orderId, isCustomForge = false, pickupDate = null } = {}) => {
-  const loaded = await loadStore2OrderForShiprocketOp(orderId, isCustomForge);
-  if (!loaded) throw Object.assign(new Error('Store 2 order not found.'), { statusCode: 404 });
+const scheduleShiprocketPickupForOrder = async ({ orderId, isCustomForge = false, pickupDate = null, storeId = 2 } = {}) => {
+  const sId = parseInt(storeId, 10) === 1 ? 1 : 2;
+  const loaded = await loadStore2OrderForShiprocketOp(orderId, isCustomForge, sId);
+  if (!loaded) throw Object.assign(new Error(`Store ${sId} order not found.`), { statusCode: 404 });
   const { ord, table, isCustomForge: isCf } = loaded;
+
+  const readiness = validateOrderForShiprocketDispatch(ord, isCf);
+  if (!readiness.eligible) {
+    throw Object.assign(new Error(readiness.reason), { statusCode: 400, code: readiness.code });
+  }
 
   if (!ord.shiprocket_shipment_id) {
     throw Object.assign(new Error('Shiprocket shipment ID is required before scheduling pickup.'), { statusCode: 400 });
@@ -1403,9 +1714,29 @@ const scheduleShiprocketPickupForOrder = async ({ orderId, isCustomForge = false
   if (!ord.awb_code) {
     throw Object.assign(new Error('Assign an AWB before scheduling courier pickup.'), { statusCode: 400 });
   }
+  if (String(ord.pickup_status || '').toLowerCase() === 'scheduled' && ord.pickup_token_number) {
+    return {
+      scheduled: true,
+      already_scheduled: true,
+      pickup_status: ord.pickup_status,
+      pickup_scheduled_date: ord.pickup_scheduled_date || null,
+      pickup_token_number: ord.pickup_token_number,
+      order_id: ord.id,
+      order_number: ord.order_number,
+      is_custom_forge: isCf,
+      shiprocket_shipment_id: ord.shiprocket_shipment_id
+    };
+  }
+  if (String(ord.pickup_status || '').toLowerCase() === 'uncertain') {
+    throw Object.assign(
+      new Error('Previous pickup request had an ambiguous response; reconcile remotely before retrying.'),
+      { statusCode: 409, code: 'PICKUP_UNCERTAIN_REQUIRES_RECONCILE' }
+    );
+  }
 
-  const res = await shiprocketService.requestPickup({ shipmentId: ord.shiprocket_shipment_id, pickupDate });
+  const res = await shiprocketService.requestPickup({ shipmentId: ord.shiprocket_shipment_id, pickupDate, storeId: sId });
   const opsCols = await tableHasColumns(table, ['pickup_status', 'pickup_scheduled_date', 'pickup_token_number', 'shiprocket_status']);
+  const nextPickupStatus = res.ambiguous ? 'uncertain' : res.pickup_status;
   if (opsCols.pickup_status) {
     await pool.execute(
       `UPDATE ${table}
@@ -1413,8 +1744,8 @@ const scheduleShiprocketPickupForOrder = async ({ orderId, isCustomForge = false
            pickup_scheduled_date = COALESCE(?, pickup_scheduled_date),
            pickup_token_number = COALESCE(?, pickup_token_number)
            ${res.scheduled && opsCols.shiprocket_status ? ", shiprocket_status = 'PICKUP_SCHEDULED'" : ''}
-       WHERE id = ? AND store_id = 2`,
-      [res.pickup_status, res.pickup_scheduled_date, res.pickup_token_number, ord.id]
+       WHERE id = ? AND store_id = ?`,
+      [nextPickupStatus, res.pickup_scheduled_date, res.pickup_token_number, ord.id, sId]
     ).catch(() => {});
   }
 
@@ -1428,57 +1759,60 @@ const scheduleShiprocketPickupForOrder = async ({ orderId, isCustomForge = false
 };
 
 /**
- * Admin: Generate Shiprocket shipping label URL for Store 2 order.
+ * Admin: Generate Shiprocket shipping label URL for Store 1 or Store 2 order.
  */
-const generateShiprocketLabelForOrder = async ({ orderId, isCustomForge = false } = {}) => {
-  const loaded = await loadStore2OrderForShiprocketOp(orderId, isCustomForge);
-  if (!loaded) throw Object.assign(new Error('Store 2 order not found.'), { statusCode: 404 });
+const generateShiprocketLabelForOrder = async ({ orderId, isCustomForge = false, storeId = 2 } = {}) => {
+  const sId = parseInt(storeId, 10) === 1 ? 1 : 2;
+  const loaded = await loadStore2OrderForShiprocketOp(orderId, isCustomForge, sId);
+  if (!loaded) throw Object.assign(new Error(`Store ${sId} order not found.`), { statusCode: 404 });
   const { ord, table, isCustomForge: isCf } = loaded;
 
   if (!ord.shiprocket_shipment_id) {
     throw Object.assign(new Error('Shiprocket shipment ID is required before generating a label.'), { statusCode: 400 });
   }
 
-  const res = await shiprocketService.generateLabel({ shipmentIds: [ord.shiprocket_shipment_id] });
+  const res = await shiprocketService.generateLabel({ shipmentIds: [ord.shiprocket_shipment_id], storeId: sId });
   if (res.generated && res.label_url) {
     const opsCols = await tableHasColumns(table, ['label_url']);
     if (opsCols.label_url) {
-      await pool.execute(`UPDATE ${table} SET label_url = ? WHERE id = ? AND store_id = 2`, [res.label_url, ord.id]).catch(() => {});
+      await pool.execute(`UPDATE ${table} SET label_url = ? WHERE id = ? AND store_id = ?`, [res.label_url, ord.id, sId]).catch(() => {});
     }
   }
   return { ...res, order_id: ord.id, order_number: ord.order_number, is_custom_forge: isCf };
 };
 
 /**
- * Admin: Generate Shiprocket dispatch manifest URL for Store 2 order.
+ * Admin: Generate Shiprocket dispatch manifest URL for Store 1 or Store 2 order.
  */
-const generateShiprocketManifestForOrder = async ({ orderId, isCustomForge = false } = {}) => {
-  const loaded = await loadStore2OrderForShiprocketOp(orderId, isCustomForge);
-  if (!loaded) throw Object.assign(new Error('Store 2 order not found.'), { statusCode: 404 });
+const generateShiprocketManifestForOrder = async ({ orderId, isCustomForge = false, storeId = 2 } = {}) => {
+  const sId = parseInt(storeId, 10) === 1 ? 1 : 2;
+  const loaded = await loadStore2OrderForShiprocketOp(orderId, isCustomForge, sId);
+  if (!loaded) throw Object.assign(new Error(`Store ${sId} order not found.`), { statusCode: 404 });
   const { ord, table, isCustomForge: isCf } = loaded;
 
   if (!ord.shiprocket_shipment_id) {
     throw Object.assign(new Error('Shiprocket shipment ID is required before generating a manifest.'), { statusCode: 400 });
   }
 
-  const res = await shiprocketService.generateManifest({ shipmentIds: [ord.shiprocket_shipment_id] });
+  const res = await shiprocketService.generateManifest({ shipmentIds: [ord.shiprocket_shipment_id], storeId: sId });
   if (res.generated && res.manifest_url) {
     const opsCols = await tableHasColumns(table, ['manifest_url']);
     if (opsCols.manifest_url) {
-      await pool.execute(`UPDATE ${table} SET manifest_url = ? WHERE id = ? AND store_id = 2`, [res.manifest_url, ord.id]).catch(() => {});
+      await pool.execute(`UPDATE ${table} SET manifest_url = ? WHERE id = ? AND store_id = ?`, [res.manifest_url, ord.id, sId]).catch(() => {});
     }
   }
   return { ...res, order_id: ord.id, order_number: ord.order_number, is_custom_forge: isCf };
 };
 
 /**
- * Admin: Cancel Store 2 Shiprocket order/shipment and persist status cleanly.
+ * Admin: Cancel Store 1 or Store 2 Shiprocket order/shipment and persist status cleanly.
  */
-const cancelShiprocketForOrder = async ({ orderId, isCustomForge = false, shiprocketOrderId = null } = {}) => {
+const cancelShiprocketForOrder = async ({ orderId, isCustomForge = false, shiprocketOrderId = null, storeId = 2 } = {}) => {
+  const sId = parseInt(storeId, 10) === 1 ? 1 : 2;
   let targetSrId = parseInt(shiprocketOrderId, 10) || 0;
   let loaded = null;
   if (orderId) {
-    loaded = await loadStore2OrderForShiprocketOp(orderId, isCustomForge);
+    loaded = await loadStore2OrderForShiprocketOp(orderId, isCustomForge, sId);
     if (loaded && !targetSrId) {
       targetSrId = parseInt(loaded.ord.shiprocket_order_id, 10) || 0;
     }
@@ -1487,13 +1821,13 @@ const cancelShiprocketForOrder = async ({ orderId, isCustomForge = false, shipro
     throw Object.assign(new Error('No Shiprocket order ID found to cancel.'), { statusCode: 400 });
   }
 
-  const res = await shiprocketService.cancelShiprocketOrder([targetSrId]);
+  const res = await shiprocketService.cancelShiprocketOrder([targetSrId], sId);
   if (res.cancelled && loaded) {
     const opsCols = await tableHasColumns(loaded.table, ['shiprocket_status', 'pickup_status']);
     if (opsCols.shiprocket_status) {
       await pool.execute(
-        `UPDATE ${loaded.table} SET shiprocket_status = 'CANCELLED'${opsCols.pickup_status ? ", pickup_status = 'cancelled'" : ''} WHERE id = ? AND store_id = 2`,
-        [loaded.ord.id]
+        `UPDATE ${loaded.table} SET shiprocket_status = 'CANCELLED'${opsCols.pickup_status ? ", pickup_status = 'cancelled'" : ''} WHERE id = ? AND store_id = ?`,
+        [loaded.ord.id, sId]
       ).catch(() => {});
     }
   }
@@ -1505,11 +1839,12 @@ const cancelShiprocketForOrder = async ({ orderId, isCustomForge = false, shipro
 };
 
 /**
- * Reconcile live Shiprocket AWB tracking API state onto Store 2 DB order + timeline.
+ * Reconcile live Shiprocket AWB tracking API state onto Store 1 or Store 2 DB order + timeline.
  */
-const reconcileShiprocketTrackingForOrder = async ({ orderId, isCustomForge = false } = {}) => {
-  const loaded = await loadStore2OrderForShiprocketOp(orderId, isCustomForge);
-  if (!loaded) throw Object.assign(new Error('Store 2 order not found.'), { statusCode: 404 });
+const reconcileShiprocketTrackingForOrder = async ({ orderId, isCustomForge = false, storeId = 2 } = {}) => {
+  const sId = parseInt(storeId, 10) === 1 ? 1 : 2;
+  const loaded = await loadStore2OrderForShiprocketOp(orderId, isCustomForge, sId);
+  if (!loaded) throw Object.assign(new Error(`Store ${sId} order not found.`), { statusCode: 404 });
   const { ord, table, isCustomForge: isCf } = loaded;
 
   const awb = ord.awb_code || ord.tracking_no || null;
@@ -1524,7 +1859,7 @@ const reconcileShiprocketTrackingForOrder = async ({ orderId, isCustomForge = fa
     };
   }
 
-  const srRes = await shiprocketService.trackByAwb(awb);
+  const srRes = await shiprocketService.trackByAwb(awb, sId);
   if (!srRes.tracked || !srRes.data) {
     return {
       reconciled: false,
@@ -1551,13 +1886,14 @@ const reconcileShiprocketTrackingForOrder = async ({ orderId, isCustomForge = fa
          courier_name = COALESCE(?, courier_name),
          courier = COALESCE(?, courier)
          ${nextStatus ? `, ${statusCol} = ?` : ''}
-     WHERE id = ? AND store_id = 2`,
+     WHERE id = ? AND store_id = ?`,
     [
       ...(opsCols.shiprocket_status ? [norm.shippingState ? norm.shippingState.toUpperCase() : rawStatus || null] : []),
       track?.courier_name || null,
       track?.courier_name || null,
       ...(nextStatus ? [nextStatus] : []),
-      ord.id
+      ord.id,
+      sId
     ]
   ).catch(() => {});
 
@@ -1908,7 +2244,16 @@ const persistStore2Order = async ({
   cols.push('shipping_address'); placeholders.push('?'); params.push(JSON.stringify(shippingSnapshot));
   if (ordCols.shipping_method) { cols.push('shipping_method'); placeholders.push("'standard'"); }
 
-  const initialFulfillment = isPaid || isCod ? 'processing' : 'pending_payment';
+  let initialFulfillment = isPaid || isCod ? 'PROCESSING' : 'NEW';
+  try {
+    const [fsCol] = await connection.execute(
+      "SELECT COLUMN_TYPE FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'orders' AND COLUMN_NAME = 'fulfillment_status' LIMIT 1"
+    );
+    const colType = String(fsCol?.[0]?.COLUMN_TYPE || '');
+    if (colType && !colType.includes("'NEW'")) {
+      initialFulfillment = isPaid || isCod ? 'processing' : 'pending_payment';
+    }
+  } catch (_) {}
   cols.push('payment_method', 'payment_status', 'fulfillment_status', 'subtotal', 'discount_total', 'shipping_charge');
   placeholders.push('?', '?', '?', '?', '?', '?');
   params.push(
@@ -2265,7 +2610,9 @@ const createStore2DirectOrder = async ({ payload = {}, firebaseUser = null, gues
       discountPaise,
       shippingChargePaise: quote.shipping_fee_paise,
       codFeePaise: isCod ? quote.cod_fee_paise : 0,
-      actualShippingCostPaise: quote.actual_shipping_cost_paise || 0,
+      actualShippingCostPaise: isCod
+        ? (quote.actual_cod_shipping_cost_paise || quote.actual_shipping_cost_paise || 0)
+        : (quote.actual_shipping_cost_paise || 0),
       actualCodCostPaise: isCod ? (quote.actual_cod_cost_paise || 0) : 0,
       shippingSubsidyPaise: isCod ? (quote.cod_subsidy_paise || 0) : (quote.prepaid_subsidy_paise || 0),
       paymentMethod: isCod ? 'COD' : 'ONLINE',
@@ -2505,7 +2852,7 @@ const verifyStore2DirectPayment = async ({
         `UPDATE orders
          SET payment_status = 'paid',
              payment_method = 'RAZORPAY',
-             fulfillment_status = CASE WHEN fulfillment_status IN ('pending', 'pending_payment') THEN 'processing' ELSE fulfillment_status END,
+             fulfillment_status = CASE WHEN LOWER(COALESCE(fulfillment_status, '')) IN ('pending', 'pending_payment', 'new', '') THEN 'PROCESSING' ELSE fulfillment_status END,
              updated_at = NOW()
          WHERE id = ?`,
         [order.id]
@@ -2628,9 +2975,12 @@ const finalizeMagicCheckoutOrder = async ({
         allowCod: Boolean(preSession.cod_eligible)
       });
       if (liveSrQuote.available && liveSrQuote.serviceable) {
+        const isPreCod = Boolean(preSession.cod_eligible && liveSrQuote.cod_available);
         actualCostSnapshot = {
-          actual_shipping_cost_paise: liveSrQuote.actual_shipping_cost_paise || 0,
-          actual_cod_cost_paise: liveSrQuote.actual_cod_cost_paise || 0
+          actual_shipping_cost_paise: isPreCod
+            ? (liveSrQuote.actual_cod_shipping_cost_paise || liveSrQuote.actual_shipping_cost_paise || 0)
+            : (liveSrQuote.actual_shipping_cost_paise || 0),
+          actual_cod_cost_paise: isPreCod ? (liveSrQuote.actual_cod_cost_paise || 0) : 0
         };
       }
     } catch (_) {}
@@ -2887,15 +3237,19 @@ const finalizeMagicCheckoutOrder = async ({
 };
 
 /**
- * Inbound Shiprocket Tracking Webhook Handler (authenticated via x-api-key).
+ * Inbound Shiprocket Tracking Webhook Handler (authenticated via per-store x-api-key).
+ * Persistent SHA-256 deduplication survives worker restarts and multi-worker scaling.
  */
-const handleShiprocketWebhook = async (payload = {}, headerToken = '') => {
-  if (!shiprocketService.verifyWebhookToken(headerToken)) {
+const handleShiprocketWebhook = async (payload = {}, headerToken = '', storeId = 2) => {
+  const sId = parseInt(storeId, 10) === 1 ? 1 : 2;
+  if (!shiprocketService.verifyWebhookToken(headerToken, sId)) {
     throw Object.assign(new Error('Invalid Shiprocket webhook token.'), { statusCode: 401 });
   }
 
+  const fulfillmentService = require('./fulfillmentService');
   const srOrderId = parseInt(payload.order_id || payload.sr_order_id || 0, 10);
   const orderNumber = String(payload.channel_order_id || payload.order_number || '').trim();
+  const baseOrderNumber = orderNumber.replace(/-P\d+$/i, '');
   const awbCode = String(payload.awb || payload.awb_code || '').trim();
   const courierName = String(payload.courier_name || '').trim();
   const currentStatus = String(payload.current_status || payload.shipment_status || '').trim().toUpperCase();
@@ -2904,7 +3258,21 @@ const handleShiprocketWebhook = async (payload = {}, headerToken = '') => {
     return { updated: false, reason: 'No matching order identifier in Shiprocket webhook' };
   }
 
-  // Determine Store 2 order across orders & custom_forge_orders safely
+  // Persistent database-level deduplication (survives server restarts & multiple Node workers)
+  const persistentWh = await fulfillmentService.recordPersistentWebhookEvent({ storeId: sId, payload }).catch(() => ({ persistent: false, duplicate: false }));
+  if (persistentWh.duplicate) {
+    const normDup = shiprocketService.normalizeShiprocketTrackingStatus(currentStatus);
+    return {
+      updated: true,
+      duplicate: true,
+      persistent: true,
+      order_number: baseOrderNumber || orderNumber,
+      shipping_state: normDup.shippingState,
+      status: normDup.fulfillmentStatus || currentStatus
+    };
+  }
+
+  // Determine Store order across orders & custom_forge_orders safely (strict store_id scoping)
   let targetTable = null;
   let orderRow = null;
 
@@ -2913,87 +3281,168 @@ const handleShiprocketWebhook = async (payload = {}, headerToken = '') => {
     const [rows] = await pool.execute(
       `SELECT id, order_number, store_id, customer_email, customer_name, customer_phone, shipping_address, ${statusSelectCol} AS current_fulfillment_status
        FROM ${table}
-       WHERE store_id = 2 AND (order_number = ? OR awb_code = ? OR shiprocket_order_id = ?)
+       WHERE store_id = ? AND (order_number = ? OR order_number = ? OR awb_code = ? OR shiprocket_order_id = ?)
        LIMIT 1`,
-      [orderNumber || '__NONE__', awbCode || '__NONE__', srOrderId || 0]
+      [sId, orderNumber || '__NONE__', baseOrderNumber || '__NONE__', awbCode || '__NONE__', srOrderId || 0]
     ).catch(() => [[]]);
     return rows?.[0] || null;
   };
 
-  if (orderNumber.startsWith('CF-')) {
-    orderRow = await findIn('custom_forge_orders');
-    targetTable = 'custom_forge_orders';
-  }
-  if (!orderRow) {
-    orderRow = await findIn('orders');
-    if (orderRow) targetTable = 'orders';
-  }
-  if (!orderRow) {
-    orderRow = await findIn('custom_forge_orders');
-    if (orderRow) targetTable = 'custom_forge_orders';
-  }
-  if (!orderRow) {
-    return { updated: false, reason: 'Store 2 order not found' };
-  }
+  let isStaleWebhookDowngrade = false;
+  let norm = null;
+  let mappedStatus = null;
+  let priorStageUpper = '';
 
-  const norm = shiprocketService.normalizeShiprocketTrackingStatus(currentStatus);
-  const mappedStatus = targetTable === 'custom_forge_orders' ? norm.cfStatus : norm.fulfillmentStatus;
-  const opsCols = await tableHasColumns(targetTable, ['shiprocket_status']);
-  const priorStageUpper = String(orderRow.current_fulfillment_status || orderRow.fulfillment_status || orderRow.production_status || '').trim().toUpperCase();
-  let priorSrUpper = '';
-  if (opsCols.shiprocket_status) {
-    const [srRows] = await pool.execute(
-      `SELECT shiprocket_status FROM ${targetTable} WHERE id = ? LIMIT 1`,
-      [orderRow.id]
-    ).catch(() => [[]]);
-    priorSrUpper = String(srRows?.[0]?.shiprocket_status || '').trim().toUpperCase();
-  }
-  const isStaleWebhookDowngrade =
-    (norm.shippingState === 'in_transit' && (
-      ['OUT_FOR_DELIVERY', 'DELIVERED', 'CANCELLED', 'CANCELED', 'RETURNED', 'REFUNDED', 'RTO_DELIVERED', 'RTO_INITIATED'].includes(priorStageUpper) ||
-      ['OUT_FOR_DELIVERY', 'DELIVERED', 'CANCELLED', 'CANCELED', 'RTO_DELIVERED', 'RTO_INITIATED'].includes(priorSrUpper)
-    )) ||
-    (norm.shippingState === 'out_for_delivery' && (
+  try {
+    if (sId === 2 && orderNumber.startsWith('CF-')) {
+      orderRow = await findIn('custom_forge_orders');
+      targetTable = 'custom_forge_orders';
+    }
+    if (!orderRow) {
+      orderRow = await findIn('orders');
+      if (orderRow) targetTable = 'orders';
+    }
+    if (!orderRow && sId === 2) {
+      orderRow = await findIn('custom_forge_orders');
+      if (orderRow) targetTable = 'custom_forge_orders';
+    }
+    if (!orderRow) {
+      await fulfillmentService.finalizePersistentWebhookEvent({ eventId: persistentWh.eventId, outcome: 'order_not_found' });
+      return { updated: false, reason: `Store ${sId} order not found` };
+    }
+
+    norm = shiprocketService.normalizeShiprocketTrackingStatus(currentStatus);
+    mappedStatus = targetTable === 'custom_forge_orders' ? norm.cfStatus : norm.fulfillmentStatus;
+    const opsCols = await tableHasColumns(targetTable, [
+      'awb_code',
+      'tracking_no',
+      'tracking_number',
+      'courier_name',
+      'courier',
+      'shiprocket_status'
+    ]);
+    priorStageUpper = String(orderRow.current_fulfillment_status || orderRow.fulfillment_status || orderRow.production_status || '').trim().toUpperCase();
+    let priorSrUpper = '';
+    if (opsCols.shiprocket_status) {
+      const [srRows] = await pool.execute(
+        `SELECT shiprocket_status FROM ${targetTable} WHERE id = ? LIMIT 1`,
+        [orderRow.id]
+      ).catch(() => [[]]);
+      priorSrUpper = String(srRows?.[0]?.shiprocket_status || '').trim().toUpperCase();
+    }
+    const eventTimeKey = String(payload.current_timestamp || payload.timestamp || payload.etd || '').trim();
+    const webhookEventFingerprint = crypto
+      .createHash('sha256')
+      .update(`${sId}|${orderRow.id}|${targetTable}|${awbCode}|${currentStatus}|${eventTimeKey}`)
+      .digest('hex');
+
+    if (!persistentWh.persistent && processedShiprocketWebhooks.has(webhookEventFingerprint)) {
+      return {
+        updated: true,
+        duplicate: true,
+        order_number: orderRow.order_number,
+        shipping_state: norm.shippingState,
+        status: mappedStatus || currentStatus
+      };
+    }
+
+    const isTerminalStage =
       ['DELIVERED', 'CANCELLED', 'CANCELED', 'RETURNED', 'REFUNDED', 'RTO_DELIVERED'].includes(priorStageUpper) ||
-      ['DELIVERED', 'CANCELLED', 'CANCELED', 'RTO_DELIVERED'].includes(priorSrUpper)
-    ));
+      ['DELIVERED', 'CANCELLED', 'CANCELED', 'RTO_DELIVERED'].includes(priorSrUpper);
+    isStaleWebhookDowngrade =
+      (isTerminalStage && norm.shippingState !== 'delivered' && norm.shippingState !== 'rto_delivered' && norm.shippingState !== 'cancelled') ||
+      (norm.shippingState === 'in_transit' && (
+        ['OUT_FOR_DELIVERY', 'DELIVERY_FAILED', 'RTO_INITIATED'].includes(priorStageUpper) ||
+        ['OUT_FOR_DELIVERY', 'DELIVERY_FAILED', 'RTO_INITIATED'].includes(priorSrUpper)
+      )) ||
+      (norm.shippingState === 'out_for_delivery' && (
+        ['RTO_INITIATED'].includes(priorSrUpper)
+      ));
 
-  const statusCol = targetTable === 'custom_forge_orders' ? 'production_status' : 'fulfillment_status';
-  await pool.execute(
-    `UPDATE ${targetTable}
-     SET awb_code = COALESCE(NULLIF(?, ''), awb_code),
-         tracking_no = COALESCE(NULLIF(?, ''), tracking_no),
-         courier_name = COALESCE(NULLIF(?, ''), courier_name),
-         courier = COALESCE(NULLIF(?, ''), courier)
-         ${opsCols.shiprocket_status && norm.shippingState && !isStaleWebhookDowngrade ? ', shiprocket_status = ?' : ''}
-         ${mappedStatus && !isStaleWebhookDowngrade ? `, ${statusCol} = ?` : ''}
-     WHERE id = ? AND store_id = 2`,
-    [
-      awbCode,
-      awbCode,
-      courierName,
-      courierName,
-      ...(opsCols.shiprocket_status && norm.shippingState && !isStaleWebhookDowngrade ? [norm.shippingState.toUpperCase()] : []),
-      ...(mappedStatus && !isStaleWebhookDowngrade ? [mappedStatus] : []),
-      orderRow.id
-    ]
-  );
+    const statusCol = targetTable === 'custom_forge_orders' ? 'production_status' : 'fulfillment_status';
+    const whUpdates = [];
+    const whParams = [];
+    if (opsCols.awb_code) {
+      whUpdates.push("awb_code = COALESCE(NULLIF(?, ''), awb_code)");
+      whParams.push(awbCode);
+    }
+    if (opsCols.tracking_no) {
+      whUpdates.push("tracking_no = COALESCE(NULLIF(?, ''), tracking_no)");
+      whParams.push(awbCode);
+    }
+    if (opsCols.tracking_number) {
+      whUpdates.push("tracking_number = COALESCE(NULLIF(?, ''), tracking_number)");
+      whParams.push(awbCode);
+    }
+    if (opsCols.courier_name) {
+      whUpdates.push("courier_name = COALESCE(NULLIF(?, ''), courier_name)");
+      whParams.push(courierName);
+    }
+    if (opsCols.courier) {
+      whUpdates.push("courier = COALESCE(NULLIF(?, ''), courier)");
+      whParams.push(courierName);
+    }
+    if (opsCols.shiprocket_status && norm.shippingState && !isStaleWebhookDowngrade) {
+      whUpdates.push('shiprocket_status = ?');
+      whParams.push(norm.shippingState.toUpperCase());
+    }
+    if (mappedStatus && !isStaleWebhookDowngrade) {
+      whUpdates.push(`${statusCol} = ?`);
+      whParams.push(mappedStatus);
+    }
+    if (whUpdates.length > 0) {
+      await pool.execute(
+        `UPDATE ${targetTable} SET ${whUpdates.join(', ')} WHERE id = ? AND store_id = ?`,
+        [...whParams, orderRow.id, sId]
+      );
+    }
 
-  // Append timeline milestone idempotently
-  const milestoneNote = `Courier update: ${currentStatus || norm.shippingState}${awbCode ? ` (AWB: ${awbCode})` : ''}`;
-  if (targetTable === 'custom_forge_orders') {
-    await pool.execute(
-      'INSERT INTO custom_forge_order_status_history (order_id, new_status, note, changed_by, created_at) VALUES (?, ?, ?, ?, NOW())',
-      [orderRow.id, mappedStatus || 'shipped', milestoneNote, 'Shiprocket Webhook']
-    );
-  } else {
-    await pool.execute(
-      'INSERT INTO order_status_history (order_id, status, changed_by, note, created_at) VALUES (?, ?, ?, ?, NOW())',
-      [orderRow.id, mappedStatus || 'SHIPPED', 'Shiprocket Webhook', milestoneNote]
-    );
+    await fulfillmentService.syncWebhookStatusToShipments({ storeId: sId, payload }).catch(() => {});
+
+    // Append timeline milestone idempotently (deduplicated against DB + persistent webhook table)
+    const milestoneNote = `Courier update: ${currentStatus || norm.shippingState}${awbCode ? ` (AWB: ${awbCode})` : ''}`;
+    const historyTable = targetTable === 'custom_forge_orders' ? 'custom_forge_order_status_history' : 'order_status_history';
+    let dupHist = [];
+    try {
+      const [dupRows] = await pool.execute(
+        `SELECT id FROM ${historyTable} WHERE order_id = ? AND changed_by = 'Shiprocket Webhook' AND note = ? LIMIT 1`,
+        [orderRow.id, milestoneNote]
+      );
+      dupHist = dupRows || [];
+    } catch (dupErr) {
+      if (dupErr?.code !== 'ER_NO_SUCH_TABLE') throw dupErr;
+    }
+    if (!dupHist || dupHist.length === 0) {
+      if (targetTable === 'custom_forge_orders') {
+        await pool.execute(
+          'INSERT INTO custom_forge_order_status_history (order_id, new_status, note, changed_by, created_at) VALUES (?, ?, ?, ?, NOW())',
+          [orderRow.id, mappedStatus || 'shipped', milestoneNote, 'Shiprocket Webhook']
+        );
+      } else {
+        await pool.execute(
+          'INSERT INTO order_status_history (order_id, status, changed_by, note, created_at) VALUES (?, ?, ?, ?, NOW())',
+          [orderRow.id, mappedStatus || 'SHIPPED', 'Shiprocket Webhook', milestoneNote]
+        );
+      }
+    }
+    if (processedShiprocketWebhooks.size >= MAX_SHIPROCKET_WH_CACHE) {
+      const oldestKey = processedShiprocketWebhooks.keys().next().value;
+      processedShiprocketWebhooks.delete(oldestKey);
+    }
+    processedShiprocketWebhooks.set(webhookEventFingerprint, Date.now());
+    await fulfillmentService.finalizePersistentWebhookEvent({
+      eventId: persistentWh.eventId,
+      outcome: isStaleWebhookDowngrade ? 'ignored_stale' : 'processed'
+    });
+  } catch (whErr) {
+    await fulfillmentService.finalizePersistentWebhookEvent({
+      eventId: persistentWh.eventId,
+      outcome: 'failed'
+    });
+    throw whErr;
   }
 
-  // Trigger Store 2 WhatsApp milestone update non-blocking (hydrate full order for item names & parsed address)
+  // Trigger Store-scoped WhatsApp milestone update non-blocking (Store 1 & Store 2 strictly isolated)
   (async () => {
     try {
       const whatsappNotificationService = require('./whatsappNotificationService');
@@ -3003,7 +3452,7 @@ const handleShiprocketWebhook = async (payload = {}, headerToken = '') => {
         hydratedOrder = await customForgeService.getCustomForgeOrderByIdInternal(orderRow.id).catch(() => null);
       } else {
         const orderService = require('./orderService');
-        hydratedOrder = await orderService.getOrderById(orderRow.id, STORE_2_ID).catch(() => null);
+        hydratedOrder = await orderService.getOrderById(orderRow.id, sId).catch(() => null);
       }
       const targetOrder = hydratedOrder || orderRow;
       if (isStaleWebhookDowngrade && !targetOrder.fulfillment_status && !targetOrder.production_status && priorStageUpper) {
@@ -3015,7 +3464,7 @@ const handleShiprocketWebhook = async (payload = {}, headerToken = '') => {
         await whatsappNotificationService.notifyOutForDelivery({
           order: targetOrder,
           orderId: orderRow.id,
-          storeId: 2,
+          storeId: sId,
           isCustomForge: isCf,
           extraData: {
             courier: courierName,
@@ -3028,25 +3477,26 @@ const handleShiprocketWebhook = async (payload = {}, headerToken = '') => {
         await whatsappNotificationService.notifyOrderDelivered({
           order: targetOrder,
           orderId: orderRow.id,
-          storeId: 2,
+          storeId: sId,
           isCustomForge: isCf
         });
       } else if (norm.shippingState === 'in_transit' && awbCode) {
         await whatsappNotificationService.notifyShippingUpdate({
           order: targetOrder,
           orderId: orderRow.id,
-          storeId: 2,
+          storeId: sId,
           isCustomForge: isCf,
           trackingInfo: { courier: courierName, tracking_no: awbCode, tracking_url: trackUrl }
         });
       }
     } catch (waErr) {
-      console.warn(`[WhatsApp Shiprocket Webhook Error] Order ${orderRow.order_number}:`, waErr.message);
+      console.warn(`[WhatsApp Shiprocket Webhook Error] Store ${sId} Order ${orderRow.order_number}:`, waErr.message);
     }
   })();
 
   return {
     updated: true,
+    store_id: sId,
     order_number: orderRow.order_number,
     shipping_state: norm.shippingState,
     status: mappedStatus || currentStatus
@@ -3199,7 +3649,7 @@ const getCheckoutConfirmationOrder = async ({ orderNumber, firebaseUser = null, 
  * Guest & Public Store 2 Order Tracking Verification (never exposes admin notes, courier cost, or another customer's PII).
  * Verifies ownership via either HMAC guest_order_token OR matching buyer email / last 10 phone digits.
  */
-const trackStore2GuestOrder = async ({ orderNumber, contact = '', guestOrderToken = null } = {}) => {
+const trackStore2GuestOrder = async ({ orderNumber, guestOrderToken = null, firebaseUser = null } = {}) => {
   const cleanOrderNum = String(orderNumber || '').trim().toUpperCase();
   if (!cleanOrderNum) {
     throw Object.assign(new Error('Order number is required.'), { statusCode: 400 });
@@ -3218,19 +3668,19 @@ const trackStore2GuestOrder = async ({ orderNumber, contact = '', guestOrderToke
 
   const verifiedToken = verifyGuestOrderToken(guestOrderToken);
   const tokenOk = Boolean(verifiedToken && String(verifiedToken.onum).toUpperCase() === cleanOrderNum && Number(verifiedToken.oid) === Number(order.id));
-
-  if (!tokenOk) {
-    const cleanContact = String(contact || '').trim().toLowerCase();
-    const contactDigits = cleanContact.replace(/\D/g, '').slice(-10);
-    const addr = safeJsonParse(order.shipping_address, {});
-    const emails = [order.customer_email, addr?.email].map((v) => String(v || '').trim().toLowerCase()).filter(Boolean);
-    const phones = [order.customer_phone, addr?.phone].map((v) => String(v || '').replace(/\D/g, '').slice(-10)).filter((v) => v.length >= 10);
-
-    const emailMatch = Boolean(cleanContact && cleanContact.includes('@') && emails.includes(cleanContact));
-    const phoneMatch = Boolean(contactDigits.length >= 10 && phones.includes(contactDigits));
-    if (!emailMatch && !phoneMatch) {
-      throw Object.assign(new Error('Order verification failed. Enter the email or 10-digit mobile number used at checkout.'), { statusCode: 403 });
+  let firebaseOwnerOk = false;
+  if (!tokenOk && firebaseUser && firebaseUser.uid) {
+    const [uRows] = await pool.execute('SELECT id FROM users WHERE firebase_uid = ? LIMIT 1', [firebaseUser.uid]).catch(() => [[]]);
+    if (uRows && uRows[0] && Number(uRows[0].id) === Number(order.customer_id)) {
+      firebaseOwnerOk = true;
     }
+  }
+
+  if (!tokenOk && !firebaseOwnerOk) {
+    throw Object.assign(
+      new Error('Verified guest order token or customer account sign-in is required to view order tracking details.'),
+      { statusCode: 403 }
+    );
   }
 
   // Timeline
@@ -3391,6 +3841,8 @@ module.exports = {
   resolveStore2ItemsSnapshot,
   resolveQuoteMetadataFromPayload,
   resolveStore2DeliveryQuote,
+  validateOrderForShiprocketDispatch,
+  reconcileRemoteShiprocketOrder,
   createMagicCheckoutSession,
   getMagicPromotions,
   applyMagicPromotion,

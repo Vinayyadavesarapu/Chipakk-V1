@@ -35,6 +35,9 @@ const DEFAULT_TX_WORDING_VERSION = 'mrsh_wa_tx_v1_2026_12';
 const DEFAULT_FB_WORDING_VERSION = 'mrsh_wa_fb_v1_2026_12';
 
 const VALID_CONSENT_SOURCES = new Set([
+  'store1_checkout',
+  'store1_cod',
+  'store1_retail_api',
   'store2_direct_prepaid',
   'store2_direct_cod',
   'store2_magic_checkout',
@@ -272,7 +275,7 @@ async function tableHasConsentColumns(tableName, conn = pool) {
 
 /**
  * Inserts immutable audit events + updates monotonic phone preference within caller's DB transaction.
- * Strictly Store 2 only.
+ * Store-scoped (Store 1 CHIPAKK or Store 2 THE MARSHANS).
  */
 async function persistOrderConsentEvents({
   connection = pool,
@@ -283,7 +286,8 @@ async function persistOrderConsentEvents({
   magicSessionToken = null,
   consent
 } = {}) {
-  if (parseInt(storeId, 10) !== STORE_2_ID || !consent || !consent.present || !consent.bound_phone) {
+  const sId = parseInt(storeId, 10) === 1 ? 1 : (parseInt(storeId, 10) === 2 ? 2 : 0);
+  if (!sId || !consent || !consent.present || !consent.bound_phone) {
     return { recorded: false };
   }
 
@@ -304,7 +308,7 @@ async function persistOrderConsentEvents({
       store_id, phone_normalized, customer_id, order_id, is_custom_forge, magic_session_token,
       scope, consent_status, consent_source, wording_version, wording_sha256,
       retention_expires_at, created_at
-    ) VALUES (2, ?, ?, ?, ?, ?, 'order_updates', ?, ?, ?, ?, ?, ?)`,
+    ) VALUES (${sId}, ?, ?, ?, ?, ?, 'order_updates', ?, ?, ?, ?, ?, ?)`,
     [
       consent.bound_phone,
       customerId || null,
@@ -325,7 +329,7 @@ async function persistOrderConsentEvents({
       store_id, phone_normalized, customer_id, order_id, is_custom_forge, magic_session_token,
       scope, consent_status, consent_source, wording_version, wording_sha256,
       retention_expires_at, created_at
-    ) VALUES (2, ?, ?, ?, ?, ?, 'feedback', ?, ?, ?, ?, ?, ?)`,
+    ) VALUES (${sId}, ?, ?, ?, ?, ?, 'feedback', ?, ?, ?, ?, ?, ?)`,
     [
       consent.bound_phone,
       customerId || null,
@@ -350,7 +354,7 @@ async function persistOrderConsentEvents({
       `INSERT INTO whatsapp_phone_preferences (
         store_id, phone_normalized, opted_out, opted_out_at, opt_out_source,
         last_event_timestamp, last_consent_event_id
-      ) VALUES (2, ?, 0, NULL, ?, ?, ?)
+      ) VALUES (${sId}, ?, 0, NULL, ?, ?, ?)
       ON DUPLICATE KEY UPDATE
         opted_out = IF(last_event_timestamp IS NULL OR last_event_timestamp <= VALUES(last_event_timestamp), 0, opted_out),
         opt_out_source = IF(last_event_timestamp IS NULL OR last_event_timestamp <= VALUES(last_event_timestamp), VALUES(opt_out_source), opt_out_source),
@@ -369,8 +373,9 @@ async function persistOrderConsentEvents({
  * or delayed/concurrent updates cannot skip consent or race opt-outs.
  * Fail-closed: returns null on DB errors or missing columns.
  */
-async function fetchAuthoritativeOrderConsentRow({ orderId, isCustomForge, conn = pool }) {
-  const table = isCustomForge ? 'custom_forge_orders' : 'orders';
+async function fetchAuthoritativeOrderConsentRow({ orderId, isCustomForge, storeId = 2, conn = pool }) {
+  const sId = parseInt(storeId, 10) === 1 ? 1 : 2;
+  const table = sId === 2 && isCustomForge ? 'custom_forge_orders' : 'orders';
   const hasCols = await tableHasConsentColumns(table, conn);
   if (!hasCols) {
     return { unavailable: true, reason: 'CONSENT_COLUMNS_MISSING' };
@@ -379,7 +384,7 @@ async function fetchAuthoritativeOrderConsentRow({ orderId, isCustomForge, conn 
     `SELECT id, store_id, customer_id, whatsapp_opt_in, whatsapp_feedback_opt_in,
             whatsapp_consent_phone, whatsapp_consent_at, whatsapp_consent_source, whatsapp_consent_version
      FROM ${table}
-     WHERE id = ? AND store_id = 2
+     WHERE id = ? AND store_id = ${sId}
      LIMIT 1`,
     [orderId]
   );
@@ -390,17 +395,19 @@ async function fetchAuthoritativeOrderConsentRow({ orderId, isCustomForge, conn 
 }
 
 /**
- * Fail-closed Store 2 consent & opt-out verification.
+ * Fail-closed Store 1 & Store 2 consent & opt-out verification.
  * Runs BEFORE template building and AGAIN immediately BEFORE calling Meta Cloud API.
  */
 async function checkStore2DispatchConsent({
   order,
   orderId = null,
   isCustomForge = false,
+  storeId = 2,
   eventType,
   recipientPhone,
   conn = pool
 } = {}) {
+  const sId = parseInt(storeId, 10) === 1 ? 1 : 2;
   try {
     const cleanPhone = normalizeWhatsAppPhone(recipientPhone);
     if (!cleanPhone) {
@@ -416,7 +423,7 @@ async function checkStore2DispatchConsent({
     let authOrder = null;
 
     if (!isNaN(numOrderId) && numOrderId > 0) {
-      const dbSnap = await fetchAuthoritativeOrderConsentRow({ orderId: numOrderId, isCustomForge, conn });
+      const dbSnap = await fetchAuthoritativeOrderConsentRow({ orderId: numOrderId, isCustomForge, storeId: sId, conn });
       if (dbSnap.unavailable) {
         return { allowed: false, reason: 'CONSENT_VERIFICATION_UNAVAILABLE' };
       }
@@ -464,7 +471,7 @@ async function checkStore2DispatchConsent({
     const [prefRows] = await conn.execute(
       `SELECT opted_out, opted_out_at, last_event_timestamp
        FROM whatsapp_phone_preferences
-       WHERE store_id = 2 AND phone_normalized = ?
+       WHERE store_id = ${sId} AND phone_normalized = ?
        LIMIT 1`,
       [cleanPhone]
     );
@@ -484,7 +491,7 @@ async function checkStore2DispatchConsent({
     const [withdrawnRows] = await conn.execute(
       `SELECT id, created_at
        FROM whatsapp_consent_events
-       WHERE store_id = 2 AND phone_normalized = ? AND consent_status = 'withdrawn' AND created_at >= ?
+       WHERE store_id = ${sId} AND phone_normalized = ? AND consent_status = 'withdrawn' AND created_at >= ?
        LIMIT 1`,
       [cleanPhone, new Date(authOrder.whatsapp_consent_at)]
     );
@@ -527,6 +534,7 @@ function parseInboundOptOutKeyword(textBody) {
  */
 async function recordOptOut({
   phone,
+  storeId = STORE_2_ID,
   source = 'whatsapp_inbound_stop',
   customerId = null,
   orderId = null,
@@ -535,6 +543,7 @@ async function recordOptOut({
   eventTimestamp = null,
   conn = pool
 } = {}) {
+  const sId = parseInt(storeId, 10) === 1 ? 1 : 2;
   const cleanPhone = normalizeWhatsAppPhone(phone);
   if (!cleanPhone) {
     return { ok: false, reason: 'INVALID_PHONE' };
@@ -573,7 +582,7 @@ async function recordOptOut({
       `INSERT INTO whatsapp_consent_events (
         store_id, phone_normalized, customer_id, order_id, is_custom_forge,
         scope, consent_status, consent_source, inbound_message_id, retention_expires_at, created_at
-      ) VALUES (2, ?, ?, ?, ?, 'all', 'withdrawn', ?, ?, ?, ?)`,
+      ) VALUES (${sId}, ?, ?, ?, ?, 'all', 'withdrawn', ?, ?, ?, ?)`,
       [
         cleanPhone,
         customerId || null,
@@ -595,7 +604,7 @@ async function recordOptOut({
 
   // Prevent delayed STOP webhooks from overwriting a newer explicit opt-in decision
   const [prefRows] = await conn.execute(
-    'SELECT id, opted_out, last_event_timestamp FROM whatsapp_phone_preferences WHERE store_id = 2 AND phone_normalized = ? LIMIT 1',
+    `SELECT id, opted_out, last_event_timestamp FROM whatsapp_phone_preferences WHERE store_id = ${sId} AND phone_normalized = ? LIMIT 1`,
     [cleanPhone]
   );
 
@@ -610,7 +619,7 @@ async function recordOptOut({
     `INSERT INTO whatsapp_phone_preferences (
       store_id, phone_normalized, opted_out, opted_out_at, opt_out_source,
       last_event_timestamp, last_consent_event_id
-    ) VALUES (2, ?, 1, ?, ?, ?, ?)
+    ) VALUES (${sId}, ?, 1, ?, ?, ?, ?)
     ON DUPLICATE KEY UPDATE
       opted_out = IF(last_event_timestamp IS NULL OR last_event_timestamp <= VALUES(last_event_timestamp), 1, opted_out),
       opted_out_at = IF(last_event_timestamp IS NULL OR last_event_timestamp <= VALUES(last_event_timestamp), VALUES(opted_out_at), opted_out_at),
@@ -626,20 +635,20 @@ async function recordOptOut({
     await conn.execute(
       `UPDATE whatsapp_notification_logs
        SET status = 'skipped', error_message = 'CUSTOMER_OPTED_OUT', updated_at = NOW()
-       WHERE store_id = 2 AND event_type = 'customer_feedback' AND status = 'scheduled'
+       WHERE store_id = ${sId} AND event_type = 'customer_feedback' AND status = 'scheduled'
          AND recipient_phone = ? AND created_at <= ?
          AND NOT EXISTS (
            SELECT 1 FROM orders o
            WHERE o.id = whatsapp_notification_logs.order_id
              AND whatsapp_notification_logs.is_custom_forge = 0
-             AND o.store_id = 2
+             AND o.store_id = ${sId}
              AND o.whatsapp_consent_at > ?
          )
          AND NOT EXISTS (
            SELECT 1 FROM custom_forge_orders cfo
            WHERE cfo.id = whatsapp_notification_logs.order_id
              AND whatsapp_notification_logs.is_custom_forge = 1
-             AND cfo.store_id = 2
+             AND cfo.store_id = ${sId}
              AND cfo.whatsapp_consent_at > ?
          )`,
       [cleanPhone, effectiveTs, effectiveTs, effectiveTs]
@@ -650,15 +659,16 @@ async function recordOptOut({
 }
 
 /**
- * Allows an authenticated customer to manage phone preference cleanly on Store 2.
+ * Allows an authenticated customer to manage phone preference cleanly on Store 1 or Store 2.
  */
-async function updateCustomerPreference({ phone, optedOut, customerId = null, source = 'customer_account_pref', conn = pool } = {}) {
+async function updateCustomerPreference({ phone, optedOut, storeId = STORE_2_ID, customerId = null, source = 'customer_account_pref', conn = pool } = {}) {
+  const sId = parseInt(storeId, 10) === 1 ? 1 : 2;
   const cleanPhone = normalizeWhatsAppPhone(phone);
   if (!cleanPhone) {
     return { ok: false, reason: 'INVALID_PHONE' };
   }
   if (optedOut) {
-    return recordOptOut({ phone: cleanPhone, source, customerId, conn });
+    return recordOptOut({ phone: cleanPhone, storeId: sId, source, customerId, conn });
   }
 
   const schema = await checkConsentTablesAvailable(conn);
@@ -675,7 +685,7 @@ async function updateCustomerPreference({ phone, optedOut, customerId = null, so
     `INSERT INTO whatsapp_consent_events (
       store_id, phone_normalized, customer_id, scope, consent_status, consent_source,
       wording_version, wording_sha256, retention_expires_at, created_at
-    ) VALUES (2, ?, ?, 'order_updates', 'granted', ?, ?, ?, ?, ?)`,
+    ) VALUES (${sId}, ?, ?, 'order_updates', 'granted', ?, ?, ?, ?, ?)`,
     [cleanPhone, customerId || null, authSource, wording.version, wording.sha256, expiresAt, now]
   );
 
@@ -683,7 +693,7 @@ async function updateCustomerPreference({ phone, optedOut, customerId = null, so
     `INSERT INTO whatsapp_phone_preferences (
       store_id, phone_normalized, opted_out, opted_out_at, opt_out_source,
       last_event_timestamp, last_consent_event_id
-    ) VALUES (2, ?, 0, NULL, ?, ?, ?)
+    ) VALUES (${sId}, ?, 0, NULL, ?, ?, ?)
     ON DUPLICATE KEY UPDATE
       opted_out = 0,
       opted_out_at = NULL,

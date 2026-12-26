@@ -1,6 +1,5 @@
 const orderService = require('../services/orderService');
 const customForgeService = require('../services/customForgeService');
-const velocityService = require('../services/velocityService');
 const shiprocketService = require('../services/shiprocketService');
 const { writeAuditLog } = require('../services/auditService');
 const { sendSuccess, sendError } = require('../utils/responseHandler');
@@ -192,6 +191,25 @@ const createCustomerOrderHandler = async (req, res, next) => {
     };
 
     const order = await orderService.createCustomerOrder(payload, req.user);
+    if (order && !order.guest_order_token) {
+      const sId = parseInt(req.storeId || order.store_id || 1, 10) === 2 ? 2 : 1;
+      if (sId === 1) {
+        const { signStoreGuestOrderToken } = require('./fulfillmentController');
+        order.guest_order_token = signStoreGuestOrderToken({
+          storeId: 1,
+          orderId: order.id,
+          orderNumber: order.order_number,
+          isCustomForge: false
+        });
+      } else {
+        const { signGuestOrderToken } = require('../services/magicCheckoutService');
+        order.guest_order_token = signGuestOrderToken({
+          orderId: order.id,
+          orderNumber: order.order_number,
+          isCustomForge: false
+        });
+      }
+    }
     return sendSuccess(res, order, 'Order placed successfully', 201);
   } catch (error) {
     if (error.statusCode) {
@@ -288,13 +306,20 @@ const getCustomerOrderTrackingHandler = async (req, res, next) => {
     };
 
     const orderStoreId = parseInt(order.store_id, 10) || (resolvedStoreId === 2 ? 2 : 1);
+    const fulfillmentService = require('../services/fulfillmentService');
+    const unifiedExtra = await fulfillmentService.getUnifiedOrderTracking({
+      storeId: orderStoreId,
+      order,
+      isCustomForge: orderStoreId === 2 && String(order.order_number || '').startsWith('CF-')
+    }).catch(() => null);
 
-    if (awb && orderStoreId === 2) {
-      // Store 2 (THE MARSHANS): Sole Shiprocket live AWB tracking (NEVER Velocity)
-      trackingData.track_url = `https://shiprocket.co/tracking/${encodeURIComponent(String(awb).trim())}`;
-      if (shiprocketService.getShiprocketConfig().configured) {
+    if (awb && (orderStoreId === 2 || (orderStoreId === 1 && unifiedExtra?.carrier_provider !== 'velocity'))) {
+      // Shiprocket live AWB tracking (both Store 1 & Store 2 when Shiprocket is configured & enabled; historical Velocity AWBs stay read-only)
+      trackingData.track_url = unifiedExtra?.track_url || `https://shiprocket.co/tracking/${encodeURIComponent(String(awb).trim())}`;
+      const srCfg = shiprocketService.getShiprocketConfig(orderStoreId);
+      if (srCfg.enabled && srCfg.configured) {
         try {
-          const srRes = await shiprocketService.trackByAwb(awb);
+          const srRes = await shiprocketService.trackByAwb(awb, orderStoreId);
           const td = srRes?.data?.tracking_data || srRes?.data || {};
           const track = Array.isArray(td.shipment_track) ? td.shipment_track[0] : (td.shipment_track || {});
           const acts = Array.isArray(td.shipment_track_activities) ? td.shipment_track_activities : [];
@@ -310,23 +335,18 @@ const getCustomerOrderTrackingHandler = async (req, res, next) => {
           console.warn(`[Tracking Warning] Shiprocket tracking fetch failed for AWB ${awb}:`, srErr.message);
         }
       }
-    } else if (awb && orderStoreId === 1 && velocityService.isConfigured(1)) {
-      // Store 1 (CHIPAKK): Velocity tracking preserved
-      try {
-        const velRes = await velocityService.trackShipment(awb, 1);
-        const result = Array.isArray(velRes) ? velRes[0] : (velRes?.data?.[0] || velRes?.data || velRes);
-        if (result && typeof result === 'object') {
-          trackingData.current_status = result.status || result.current_status || order.fulfillment_status;
-          trackingData.courier = result.courier || result.courier_name || courierName;
-          trackingData.track_url = result.track_url || result.tracking_url || null;
-          trackingData.activities = Array.isArray(result.activities)
-            ? result.activities
-            : (Array.isArray(result.tracking_activities) ? result.tracking_activities : []);
-          if (result.pickup_date) trackingData.pickup_date = result.pickup_date;
-          if (result.delivered_date) trackingData.delivered_date = result.delivered_date;
-        }
-      } catch (velErr) {
-        console.warn(`[Tracking Warning] Velocity tracking fetch failed for AWB ${awb}:`, velErr.message);
+    }
+
+    if (unifiedExtra) {
+      trackingData.carrier_provider = unifiedExtra.carrier_provider;
+      trackingData.ready_to_ship_approved = unifiedExtra.ready_to_ship_approved;
+      trackingData.pickup_scheduled_date = unifiedExtra.pickup_scheduled_date;
+      trackingData.parcels = unifiedExtra.parcels;
+      if ((!trackingData.activities || trackingData.activities.length === 0) && Array.isArray(unifiedExtra.activities) && unifiedExtra.activities.length > 0) {
+        trackingData.activities = unifiedExtra.activities;
+      }
+      if (!trackingData.track_url && unifiedExtra.track_url) {
+        trackingData.track_url = unifiedExtra.track_url;
       }
     }
 
@@ -346,8 +366,8 @@ const SERVICEABILITY_MESSAGES = {
  * Check Order Pincode Serviceability Handler
  * POST /api/orders/serviceability
  *
- * Store 2 (THE MARSHANS): Sole Shiprocket provider (never falls back to Velocity).
- * Store 1 (CHIPAKK): Velocity provider preserved unchanged.
+ * Both Store 1 (CHIPAKK) and Store 2 (THE MARSHANS) use their respective isolated
+ * Shiprocket credentials and pickup configurations (Velocity removed).
  */
 const checkOrderServiceabilityHandler = async (req, res, next) => {
   try {
@@ -420,33 +440,48 @@ const checkOrderServiceabilityHandler = async (req, res, next) => {
       }, 'Serviceability checked successfully via Shiprocket');
     }
 
-    // Store 1 (CHIPAKK) — Velocity provider preserved unchanged
-    if (!velocityService.isConfigured(storeId) || !velocityService.isPickupConfigured(storeId)) {
-      console.warn(`[Velocity Serviceability] VELOCITY credentials or pickup PIN not configured for store ${storeId}.`);
-      return unavailable();
+    // Store 1 (CHIPAKK) — Shiprocket (strictly isolated credentials; never falls back to Store 2 or Velocity)
+    const srCfg1 = shiprocketService.getShiprocketConfig(1);
+    if (!srCfg1.enabled) {
+      return unavailable('shiprocket_disabled');
+    }
+    if (!srCfg1.configured) {
+      console.warn(`[Shiprocket Serviceability] Missing config (${srCfg1.missing.join(', ')}) for Store 1.`);
+      return unavailable('shiprocket_unconfigured');
     }
 
-    let result;
-    try {
-      result = await velocityService.checkServiceability({ to: cleanPin, payment_mode: paymentMode, storeId });
-    } catch (velErr) {
-      console.warn(`[Velocity Serviceability] PIN ${cleanPin} unavailable: code=${velErr.code || '-'} status=${velErr.statusCode || '-'} ${velErr.message}`);
-      return unavailable();
+    const quote1 = await shiprocketService.checkServiceabilityAndRate({
+      storeId: 1,
+      deliveryPincode: cleanPin,
+      weightGrams: parseInt(weight_grams, 10) || 250,
+      cod: paymentMode === 'cod'
+    });
+
+    if (!quote1.available) {
+      return unavailable(quote1.reason || 'shiprocket_unavailable');
     }
 
-    if (result.status === 'unavailable') {
-      return unavailable();
-    }
+    const isServiceable1 = paymentMode === 'cod'
+      ? Boolean(quote1.serviceable && quote1.cod_available)
+      : Boolean(quote1.serviceable);
+    const status1 = isServiceable1 ? 'serviceable' : 'not_serviceable';
+    const carriers1 = isServiceable1 && quote1.courier_name
+      ? [{ carrier_id: quote1.courier_id, carrier_name: quote1.courier_name }]
+      : [];
 
-    const status = result.serviceable ? 'serviceable' : 'not_serviceable';
     return sendSuccess(res, {
-      status,
-      serviceable: result.serviceable,
-      carriers: result.carriers,
+      status: status1,
+      serviceable: isServiceable1,
+      carriers: carriers1,
+      shipping_fee_paise: quote1.serviceable ? quote1.shipping_fee_paise : 0,
+      cod_available: Boolean(quote1.cod_available),
+      cod_fee_paise: quote1.cod_available ? quote1.cod_fee_paise : 0,
+      etd: quote1.etd || null,
+      rate_source: 'shiprocket',
       pincode: cleanPin,
       payment_mode: paymentMode,
-      message: SERVICEABILITY_MESSAGES[status]
-    }, 'Serviceability checked successfully');
+      message: SERVICEABILITY_MESSAGES[status1]
+    }, 'Serviceability checked successfully via Shiprocket');
   } catch (error) {
     return next(error);
   }
@@ -482,30 +517,42 @@ const writeShiprocketAudit = async (req, action, meta, details = {}) => {
 };
 
 /**
- * Admin (Store 2 only): Create / Dispatch Shiprocket Order
+ * Admin: Legacy manual Shiprocket dispatch — strictly gated by persistent Ready to Ship approval
  * POST /api/admin/orders/:id/shiprocket-dispatch
  */
 const adminShiprocketDispatchHandler = async (req, res, next) => {
   try {
     const storeId = parseInt(req.storeId, 10) || 1;
+    const fulfillmentService = require('../services/fulfillmentService');
+
+    if (storeId === 1) {
+      if (!shiprocketService.getShiprocketConfig(1).enabled) {
+        return sendError(res, 'Store 1 Shiprocket external dispatch is disabled until seller credentials, pickup location, and webhook verification are complete (CHIPAKK_SHIPROCKET_ENABLED=false).', 403);
+      }
+      const ord1 = await orderService.getOrderById(req.params.id, 1).catch(() => null);
+      if (!ord1) return sendError(res, 'Store 1 order not found.', 404);
+      const check1 = fulfillmentService.validateOrderReadinessStrict(ord1, { storeId: 1, isCustomForge: false, requireReadyToShipApproval: true });
+      if (!check1.eligible) {
+        return sendError(res, check1.reason, 400, { code: check1.code });
+      }
+      return sendError(res, 'Use POST /api/admin/logistics/ready-to-ship & fulfillment job runner for Store 1 Shiprocket dispatch.', 400);
+    }
+
     if (storeId !== 2) {
-      return sendError(res, 'Shiprocket dispatch is exclusive to THE MARSHANS (Store 2).', 403);
+      return sendError(res, 'Shiprocket dispatch is only supported for Store 1 (when enabled) and Store 2.', 403);
     }
     const meta = await resolveStore2OrderMeta(req.params.id, req.body?.is_custom_forge);
     if (!meta) {
       return sendError(res, 'Order not found for Shiprocket dispatch.', 404);
     }
 
-    // Custom Forge made-to-order gate: NEVER dispatch before ready_to_ship
-    if (meta.isCustomForge) {
-      const prodStatus = String(meta.order.production_status || '').toLowerCase();
-      if (!['ready_to_ship', 'shipped', 'delivered'].includes(prodStatus)) {
-        return sendError(
-          res,
-          `Custom Forge order is in stage '${prodStatus}'. Production & QC must reach 'ready_to_ship' before Shiprocket dispatch.`,
-          400
-        );
-      }
+    const readiness = fulfillmentService.validateOrderReadinessStrict(meta.order, {
+      storeId: 2,
+      isCustomForge: meta.isCustomForge,
+      requireReadyToShipApproval: true
+    });
+    if (!readiness.eligible) {
+      return sendError(res, readiness.reason, 400, { code: readiness.code });
     }
 
     const magicCheckoutService = require('../services/magicCheckoutService');
@@ -539,22 +586,51 @@ const adminShiprocketDispatchHandler = async (req, res, next) => {
 };
 
 /**
- * Admin (Store 2 only): Assign Shiprocket AWB for existing Shipment
+ * Resolves store-scoped order context for admin Shiprocket operations (Store 1 & Store 2).
+ * Enforces CHIPAKK_SHIPROCKET_ENABLED=true gate for Store 1 external carrier writes.
+ */
+const resolveAdminShiprocketContext = async (req, res, { requireOrder = true } = {}) => {
+  const storeId = parseInt(req.storeId, 10) || 1;
+  if (storeId !== 1 && storeId !== 2) {
+    sendError(res, 'Shiprocket operations are supported only for Store 1 and Store 2.', 403);
+    return null;
+  }
+  const srCfg = shiprocketService.getShiprocketConfig(storeId);
+  if (storeId === 1 && !srCfg.enabled) {
+    sendError(res, 'Store 1 Shiprocket external writes are disabled until seller credentials, pickup location, and webhook verification are complete (CHIPAKK_SHIPROCKET_ENABLED=false).', 403);
+    return null;
+  }
+  if (!requireOrder) return { storeId, meta: null };
+  let meta = null;
+  if (storeId === 2) {
+    meta = await resolveStore2OrderMeta(req.params.id, req.body?.is_custom_forge);
+  } else {
+    const ord = await orderService.getOrderById(req.params.id, 1).catch(() => null);
+    if (ord) meta = { order: ord, numericId: ord.id, isCustomForge: false };
+  }
+  if (!meta) {
+    sendError(res, `Store ${storeId} order not found.`, 404);
+    return null;
+  }
+  return { storeId, meta };
+};
+
+/**
+ * Admin (Store 1 & Store 2): Assign Shiprocket AWB for existing Shipment
  * POST /api/admin/orders/:id/shiprocket-awb
  */
 const adminShiprocketAssignAwbHandler = async (req, res, next) => {
   try {
-    if ((parseInt(req.storeId, 10) || 1) !== 2) {
-      return sendError(res, 'Shiprocket AWB assignment is exclusive to THE MARSHANS (Store 2).', 403);
-    }
-    const meta = await resolveStore2OrderMeta(req.params.id, req.body?.is_custom_forge);
-    if (!meta) return sendError(res, 'Store 2 order not found.', 404);
+    const ctx = await resolveAdminShiprocketContext(req, res);
+    if (!ctx) return;
+    const { storeId, meta } = ctx;
 
     const magicCheckoutService = require('../services/magicCheckoutService');
     const result = await magicCheckoutService.assignShiprocketAwbForOrder({
       orderId: meta.numericId,
       isCustomForge: meta.isCustomForge,
-      courierId: req.body?.courier_id || null
+      courierId: req.body?.courier_id || null,
+      storeId
     });
     if (!result.assigned) {
       return sendError(res, result.error || 'Failed to assign Shiprocket AWB.', 400);
@@ -575,22 +651,21 @@ const adminShiprocketAssignAwbHandler = async (req, res, next) => {
 };
 
 /**
- * Admin (Store 2 only): Schedule Shiprocket Courier Pickup
+ * Admin (Store 1 & Store 2): Schedule Shiprocket Courier Pickup
  * POST /api/admin/orders/:id/shiprocket-pickup
  */
 const adminShiprocketSchedulePickupHandler = async (req, res, next) => {
   try {
-    if ((parseInt(req.storeId, 10) || 1) !== 2) {
-      return sendError(res, 'Shiprocket pickup booking is exclusive to THE MARSHANS (Store 2).', 403);
-    }
-    const meta = await resolveStore2OrderMeta(req.params.id, req.body?.is_custom_forge);
-    if (!meta) return sendError(res, 'Store 2 order not found.', 404);
+    const ctx = await resolveAdminShiprocketContext(req, res);
+    if (!ctx) return;
+    const { storeId, meta } = ctx;
 
     const magicCheckoutService = require('../services/magicCheckoutService');
     const result = await magicCheckoutService.scheduleShiprocketPickupForOrder({
       orderId: meta.numericId,
       isCustomForge: meta.isCustomForge,
-      pickupDate: req.body?.pickup_date || null
+      pickupDate: req.body?.pickup_date || null,
+      storeId
     });
     if (!result.scheduled) {
       return sendError(res, result.error || 'Shiprocket pickup booking failed.', 400);
@@ -612,21 +687,20 @@ const adminShiprocketSchedulePickupHandler = async (req, res, next) => {
 };
 
 /**
- * Admin (Store 2 only): Generate Shiprocket Shipping Label
+ * Admin (Store 1 & Store 2): Generate Shiprocket Shipping Label
  * POST /api/admin/orders/:id/shiprocket-label
  */
 const adminShiprocketLabelHandler = async (req, res, next) => {
   try {
-    if ((parseInt(req.storeId, 10) || 1) !== 2) {
-      return sendError(res, 'Shiprocket label generation is exclusive to THE MARSHANS (Store 2).', 403);
-    }
-    const meta = await resolveStore2OrderMeta(req.params.id, req.body?.is_custom_forge);
-    if (!meta) return sendError(res, 'Store 2 order not found.', 404);
+    const ctx = await resolveAdminShiprocketContext(req, res);
+    if (!ctx) return;
+    const { storeId, meta } = ctx;
 
     const magicCheckoutService = require('../services/magicCheckoutService');
     const result = await magicCheckoutService.generateShiprocketLabelForOrder({
       orderId: meta.numericId,
-      isCustomForge: meta.isCustomForge
+      isCustomForge: meta.isCustomForge,
+      storeId
     });
     if (!result.generated) {
       return sendError(res, result.error || 'Failed to generate Shiprocket label.', 400);
@@ -644,21 +718,20 @@ const adminShiprocketLabelHandler = async (req, res, next) => {
 };
 
 /**
- * Admin (Store 2 only): Generate Shiprocket Manifest
+ * Admin (Store 1 & Store 2): Generate Shiprocket Manifest
  * POST /api/admin/orders/:id/shiprocket-manifest
  */
 const adminShiprocketManifestHandler = async (req, res, next) => {
   try {
-    if ((parseInt(req.storeId, 10) || 1) !== 2) {
-      return sendError(res, 'Shiprocket manifest generation is exclusive to THE MARSHANS (Store 2).', 403);
-    }
-    const meta = await resolveStore2OrderMeta(req.params.id, req.body?.is_custom_forge);
-    if (!meta) return sendError(res, 'Store 2 order not found.', 404);
+    const ctx = await resolveAdminShiprocketContext(req, res);
+    if (!ctx) return;
+    const { storeId, meta } = ctx;
 
     const magicCheckoutService = require('../services/magicCheckoutService');
     const result = await magicCheckoutService.generateShiprocketManifestForOrder({
       orderId: meta.numericId,
-      isCustomForge: meta.isCustomForge
+      isCustomForge: meta.isCustomForge,
+      storeId
     });
     if (!result.generated) {
       return sendError(res, result.error || 'Failed to generate Shiprocket manifest.', 400);
@@ -676,21 +749,20 @@ const adminShiprocketManifestHandler = async (req, res, next) => {
 };
 
 /**
- * Admin (Store 2 only): Reconcile Live Shiprocket Tracking State
+ * Admin (Store 1 & Store 2): Reconcile Live Shiprocket Tracking State
  * POST /api/admin/orders/:id/shiprocket-track
  */
 const adminShiprocketTrackHandler = async (req, res, next) => {
   try {
-    if ((parseInt(req.storeId, 10) || 1) !== 2) {
-      return sendError(res, 'Shiprocket live tracking reconciliation is exclusive to THE MARSHANS (Store 2).', 403);
-    }
-    const meta = await resolveStore2OrderMeta(req.params.id, req.body?.is_custom_forge);
-    if (!meta) return sendError(res, 'Store 2 order not found.', 404);
+    const ctx = await resolveAdminShiprocketContext(req, res);
+    if (!ctx) return;
+    const { storeId, meta } = ctx;
 
     const magicCheckoutService = require('../services/magicCheckoutService');
     const result = await magicCheckoutService.reconcileShiprocketTrackingForOrder({
       orderId: meta.numericId,
-      isCustomForge: meta.isCustomForge
+      isCustomForge: meta.isCustomForge,
+      storeId
     });
     if (!result.tracked) {
       return sendError(res, result.error || result.reason || 'Shiprocket tracking unavailable.', 400);
@@ -704,20 +776,23 @@ const adminShiprocketTrackHandler = async (req, res, next) => {
 };
 
 /**
- * Admin (Store 2 only): Cancel Shiprocket Order
+ * Admin (Store 1 & Store 2): Cancel Shiprocket Order
  * POST /api/admin/orders/:id/shiprocket-cancel
  */
 const adminShiprocketCancelHandler = async (req, res, next) => {
   try {
-    if ((parseInt(req.storeId, 10) || 1) !== 2) {
-      return sendError(res, 'Shiprocket cancellation is exclusive to THE MARSHANS (Store 2).', 403);
-    }
-    const meta = await resolveStore2OrderMeta(req.params.id, req.body?.is_custom_forge).catch(() => null);
+    const ctx = await resolveAdminShiprocketContext(req, res, { requireOrder: false });
+    if (!ctx) return;
+    const { storeId } = ctx;
+    const meta = storeId === 2
+      ? await resolveStore2OrderMeta(req.params.id, req.body?.is_custom_forge).catch(() => null)
+      : await orderService.getOrderById(req.params.id, 1).then((ord) => (ord ? { order: ord, numericId: ord.id, isCustomForge: false } : null)).catch(() => null);
     const magicCheckoutService = require('../services/magicCheckoutService');
     const result = await magicCheckoutService.cancelShiprocketForOrder({
       orderId: meta?.numericId || req.params.id,
       isCustomForge: meta?.isCustomForge || Boolean(req.body?.is_custom_forge),
-      shiprocketOrderId: req.body?.shiprocket_order_id || meta?.order?.shiprocket_order_id || null
+      shiprocketOrderId: req.body?.shiprocket_order_id || meta?.order?.shiprocket_order_id || null,
+      storeId
     });
     if (!result.cancelled) {
       return sendError(res, result.error || 'Failed to cancel Shiprocket order.', 400);
@@ -739,15 +814,14 @@ const adminShiprocketCancelHandler = async (req, res, next) => {
 };
 
 /**
- * Admin (Store 2 only): Fetch Configured Shiprocket Pickup Locations
+ * Admin (Store 1 & Store 2): Fetch Configured Shiprocket Pickup Locations
  * GET /api/admin/shiprocket/pickup-locations
  */
 const adminShiprocketPickupLocationsHandler = async (req, res, next) => {
   try {
-    if ((parseInt(req.storeId, 10) || 1) !== 2) {
-      return sendError(res, 'Shiprocket pickup locations are exclusive to THE MARSHANS (Store 2).', 403);
-    }
-    const result = await shiprocketService.fetchPickupLocations();
+    const ctx = await resolveAdminShiprocketContext(req, res, { requireOrder: false });
+    if (!ctx) return;
+    const result = await shiprocketService.fetchPickupLocations({ storeId: ctx.storeId });
     if (!result.ok && !result.fetched) {
       return sendError(res, result.error || 'Unable to fetch Shiprocket pickup locations.', 503);
     }

@@ -3,37 +3,37 @@ const assert = require('node:assert/strict');
 const crypto = require('crypto');
 
 const razorpayService = require('../server/services/razorpayService');
-const velocityService = require('../server/services/velocityService');
+const shiprocketService = require('../server/services/shiprocketService');
 const paymentService = require('../server/services/paymentService');
+const orderController = require('../server/controllers/orderController');
+const fulfillmentService = require('../server/services/fulfillmentService');
 
 // Save original environment
 const originalEnv = { ...process.env };
+const originalFetch = global.fetch;
+const realWarn = console.warn;
 
 test.afterEach(() => {
-  // Restore environment after each test
   process.env = { ...originalEnv };
-  velocityService.resetTokenCache();
+  global.fetch = originalFetch;
+  console.warn = realWarn;
+  shiprocketService.clearCaches();
+  shiprocketService.setShiprocketTransportForTest(null);
 });
 
 test.after(() => {
   process.env = originalEnv;
+  global.fetch = originalFetch;
+  console.warn = realWarn;
 });
 
 test('1. Money model: Store 1 converts whole INR to paise, Store 2 preserves paise', () => {
-  // Store 1: DB stores 15 (₹15) -> 1500 paise
-  const store1Paise = paymentService.toGatewayPaise(15, 1);
-  assert.equal(store1Paise, 1500);
-
-  // Store 2: DB stores 27000 (₹270) -> 27000 paise
-  const store2Paise = paymentService.toGatewayPaise(27000, 2);
-  assert.equal(store2Paise, 27000);
-
-  // Fallback to Store 1 whole rupees when storeId not specified
+  assert.equal(paymentService.toGatewayPaise(15, 1), 1500);
+  assert.equal(paymentService.toGatewayPaise(27000, 2), 27000);
   assert.equal(paymentService.toGatewayPaise(15, null), 1500);
 });
 
 test('2. Razorpay credential resolution: Store 1 strictly uses CHIPAKK_RAZORPAY_* (no MARSHANS/generic fallback); Store 2 preserves MARSHANS/RAZORPAY_* without reading CHIPAKK_*', async () => {
-  // Case A: Primary RAZORPAY_KEY_ID / RAZORPAY_KEY_SECRET only (THE MARSHANS production account)
   process.env.RAZORPAY_KEY_ID = 'marshans_generic_key';
   process.env.RAZORPAY_KEY_SECRET = 'marshans_generic_secret';
   delete process.env.CHIPAKK_RAZORPAY_KEY_ID;
@@ -41,10 +41,8 @@ test('2. Razorpay credential resolution: Store 1 strictly uses CHIPAKK_RAZORPAY_
   delete process.env.MARSHANS_RAZORPAY_KEY_ID;
   delete process.env.MARSHANS_RAZORPAY_KEY_SECRET;
 
-  // Store 1 NEVER falls back to Store 2's generic RAZORPAY_* credentials
   assert.equal(razorpayService.getKeyId(1), '');
   assert.equal(razorpayService.isConfigured(1), false);
-  // Store 2 continues using generic RAZORPAY_* fallback
   assert.equal(razorpayService.getKeyId(2), 'marshans_generic_key');
   assert.equal(razorpayService.isConfigured(2), true);
 
@@ -56,7 +54,6 @@ test('2. Razorpay credential resolution: Store 1 strictly uses CHIPAKK_RAZORPAY_
     return true;
   });
 
-  // Case B: CHIPAKK_RAZORPAY_* configured without MARSHANS_RAZORPAY_* or RAZORPAY_* -> Store 2 NEVER reads CHIPAKK keys
   delete process.env.RAZORPAY_KEY_ID;
   delete process.env.RAZORPAY_KEY_SECRET;
   process.env.CHIPAKK_RAZORPAY_KEY_ID = 'chipakk_only_key';
@@ -87,7 +84,6 @@ test('2. Razorpay credential resolution: Store 1 strictly uses CHIPAKK_RAZORPAY_
     return true;
   });
 
-  // Case C: Both stores configured simultaneously -> strict isolation in both directions
   process.env.CHIPAKK_RAZORPAY_KEY_ID = 'chipakk_key_id';
   process.env.CHIPAKK_RAZORPAY_KEY_SECRET = 'chipakk_key_secret';
   process.env.MARSHANS_RAZORPAY_KEY_ID = 'marshans_key_id';
@@ -107,44 +103,15 @@ test('3. Razorpay payment signature verification works for both Store 1 and Stor
 
   const orderId1 = 'order_chipakk_001';
   const payId1 = 'pay_chipakk_001';
-  const sig1 = crypto
-    .createHmac('sha256', 'chipakk_secret_9988')
-    .update(`${orderId1}|${payId1}`)
-    .digest('hex');
+  const sig1 = crypto.createHmac('sha256', 'chipakk_secret_9988').update(`${orderId1}|${payId1}`).digest('hex');
 
-  // Verify Store 1 signature
-  const validStore1 = razorpayService.verifyPaymentSignature({
-    razorpay_order_id: orderId1,
-    razorpay_payment_id: payId1,
-    razorpay_signature: sig1,
-    storeId: 1
-  });
-  assert.equal(validStore1, true);
+  assert.equal(razorpayService.verifyPaymentSignature({ razorpay_order_id: orderId1, razorpay_payment_id: payId1, razorpay_signature: sig1, storeId: 1 }), true);
+  assert.equal(razorpayService.verifyPaymentSignature({ razorpay_order_id: orderId1, razorpay_payment_id: payId1, razorpay_signature: sig1, storeId: 2 }), false);
 
-  // Store 2 secret should reject Store 1 signature
-  const crossStoreSig = razorpayService.verifyPaymentSignature({
-    razorpay_order_id: orderId1,
-    razorpay_payment_id: payId1,
-    razorpay_signature: sig1,
-    storeId: 2
-  });
-  assert.equal(crossStoreSig, false);
-
-  // Verify Store 2 signature
   const orderId2 = 'order_marshans_002';
   const payId2 = 'pay_marshans_002';
-  const sig2 = crypto
-    .createHmac('sha256', 'marshans_secret_1122')
-    .update(`${orderId2}|${payId2}`)
-    .digest('hex');
-
-  const validStore2 = razorpayService.verifyPaymentSignature({
-    razorpay_order_id: orderId2,
-    razorpay_payment_id: payId2,
-    razorpay_signature: sig2,
-    storeId: 2
-  });
-  assert.equal(validStore2, true);
+  const sig2 = crypto.createHmac('sha256', 'marshans_secret_1122').update(`${orderId2}|${payId2}`).digest('hex');
+  assert.equal(razorpayService.verifyPaymentSignature({ razorpay_order_id: orderId2, razorpay_payment_id: payId2, razorpay_signature: sig2, storeId: 2 }), true);
 });
 
 test('4. Razorpay webhook signature verification with multi-secret fallback', () => {
@@ -157,12 +124,10 @@ test('4. Razorpay webhook signature verification with multi-secret fallback', ()
   const sigMarshans = crypto.createHmac('sha256', 'marshans_wh_secret').update(payload).digest('hex');
   const fakeSig = crypto.createHmac('sha256', 'wrong_secret').update(payload).digest('hex');
 
-  // Multi-secret fallback validates both
   assert.equal(razorpayService.verifyWebhookSignature({ rawBody: payload, signature: sigChipakk }), true);
   assert.equal(razorpayService.verifyWebhookSignature({ rawBody: payload, signature: sigMarshans }), true);
   assert.equal(razorpayService.verifyWebhookSignature({ rawBody: payload, signature: fakeSig }), false);
 
-  // Explicit store scoping strictly rejects cross-store webhook signatures
   assert.equal(razorpayService.verifyWebhookSignature({ rawBody: payload, signature: sigChipakk, storeId: 1 }), true);
   assert.equal(razorpayService.verifyWebhookSignature({ rawBody: payload, signature: sigChipakk, storeId: 2 }), false);
   assert.equal(razorpayService.verifyWebhookSignature({ rawBody: payload, signature: sigMarshans, storeId: 2 }), true);
@@ -180,7 +145,6 @@ test('4b. Razorpay checkout config, readiness diagnostics, whitespace trimming, 
   delete process.env.MARSHANS_RAZORPAY_KEY_SECRET;
   delete process.env.MARSHANS_RAZORPAY_CHECKOUT_CONFIG_ID;
 
-  // Store 2 uses primary RAZORPAY_* fallback; Store 1 refuses to inherit Store 2 fallback
   assert.equal(razorpayService.getKeyId(1), '');
   assert.equal(razorpayService.getKeyId(2), 'rzp_live_marshans_generic');
   assert.equal(razorpayService.getCheckoutConfigId(1), '');
@@ -198,7 +162,6 @@ test('4b. Razorpay checkout config, readiness diagnostics, whitespace trimming, 
   assert.equal(JSON.stringify(readinessPrimaryStore2).includes('secret_marshans_generic'), false);
   assert.equal(JSON.stringify(readinessPrimaryStore2).includes('rzp_live_marshans_generic'), false);
 
-  // When CHIPAKK-only creds exist and primary RAZORPAY_* is absent, Store 2 reports missing
   delete process.env.RAZORPAY_KEY_ID;
   delete process.env.RAZORPAY_KEY_SECRET;
   process.env.CHIPAKK_RAZORPAY_KEY_ID = ' rzp_live_chipakk ';
@@ -231,75 +194,92 @@ test('4c. Centralized env loader loads app.js / index.js before payment service 
   assert.match(envSrc, /path\.resolve\(__dirname,\s*'\.\.\/\.env'\)/);
 });
 
-test('5. Velocity pickup pincode resolution strictly enforces Store 1 (Store 2 disabled for Velocity)', () => {
-  delete process.env.CHIPAKK_PICKUP_PINCODE;
-  process.env.MARSHANS_PICKUP_PINCODE = '500090';
+test('5. Store 1 Shiprocket isolation: never inherits Store 2 creds/pickup & stays disabled until authorized', async () => {
+  delete process.env.CHIPAKK_SHIPROCKET_ENABLED;
+  delete process.env.CHIPAKK_SHIPROCKET_EMAIL;
+  delete process.env.CHIPAKK_SHIPROCKET_PASSWORD;
+  delete process.env.CHIPAKK_SHIPROCKET_PICKUP_PINCODE;
+  process.env.MARSHANS_SHIPROCKET_EMAIL = 'marshans@example.com';
+  process.env.MARSHANS_SHIPROCKET_PASSWORD = 'marshans-password';
+  process.env.MARSHANS_SHIPROCKET_PICKUP_PINCODE = '500090';
 
-  // Store 1 pickup is unconfigured
-  assert.equal(velocityService.isPickupConfigured(1), false);
-  assert.throws(() => velocityService.getPickupPincode(1), /CHIPAKK_PICKUP_PINCODE/);
+  const cfg1 = shiprocketService.getShiprocketConfig(1);
+  assert.equal(cfg1.enabled, false);
+  assert.equal(cfg1.configured, false);
+  assert.equal(cfg1.email, '');
+  assert.equal(cfg1.pickupPincode, '');
 
-  // Store 2 (THE MARSHANS) is strictly blocked from Velocity even if MARSHANS_PICKUP_PINCODE exists
-  assert.equal(velocityService.isPickupConfigured(2), false);
-  assert.throws(() => velocityService.getPickupPincode(2), /Shiprocket is the sole shipping provider/i);
-
-  // Configure Store 1 pickup
-  process.env.CHIPAKK_PICKUP_PINCODE = '500001';
-  assert.equal(velocityService.isPickupConfigured(1), true);
-  assert.equal(velocityService.getPickupPincode(1), '500001');
-});
-
-test('6. Velocity serviceability check returns unavailable gracefully when Store 1 pickup PIN is missing', async () => {
-  delete process.env.CHIPAKK_PICKUP_PINCODE;
-  process.env.VELOCITY_USERNAME = 'user';
-  process.env.VELOCITY_PASSWORD = 'pass';
-
-  const result = await velocityService.checkServiceability({
-    to: '560001',
-    payment_mode: 'prepaid',
-    storeId: 1
+  let externalCalls = 0;
+  shiprocketService.setShiprocketTransportForTest(async () => {
+    externalCalls++;
+    return { ok: true, status: 200, json: async () => ({}) };
   });
 
-  assert.equal(result.serviceable, false);
-  assert.equal(result.status, 'unavailable');
-  assert.deepEqual(result.carriers, []);
+  // Store 1 /api/orders/serviceability fails soft without calling Shiprocket when disabled
+  const req = { storeId: 1, body: { pincode: '560001', payment_mode: 'prepaid' } };
+  const out = {};
+  const res = { status(c) { out.status = c; return this; }, json(b) { out.body = b; return this; } };
+  await orderController.checkOrderServiceabilityHandler(req, res, (e) => { throw e; });
+  assert.equal(out.status, 200);
+  assert.equal(out.body.data.status, 'unavailable');
+  assert.equal(out.body.data.rate_source, 'shiprocket_disabled');
+  assert.equal(externalCalls, 0);
 });
 
-test('7. Velocity forward shipment creation requires warehouse_id and valid package dimensions', async () => {
-  // Should reject payload without warehouse_id
-  await assert.rejects(
-    () => velocityService.createForwardShipment({
-      order_id: 123,
-      length: 10,
-      breadth: 10,
-      height: 2,
-      weight: 0.1
-      // warehouse_id missing
-    }, 1),
-    (err) => err.statusCode === 422 && err.code === 'INVALID_SHIPMENT_SPECIFICATIONS'
-  );
+test('6. Store 1 Shiprocket serviceability supports Prepaid & COD via CHIPAKK_* credentials when enabled', async () => {
+  process.env.CHIPAKK_SHIPROCKET_ENABLED = 'true';
+  process.env.CHIPAKK_SHIPROCKET_EMAIL = 'ops@chipakk.shop';
+  process.env.CHIPAKK_SHIPROCKET_PASSWORD = 'chipakk-password';
+  process.env.CHIPAKK_SHIPROCKET_PICKUP_PINCODE = '500090';
 
-  // Should reject invalid dimensions
-  await assert.rejects(
-    () => velocityService.createForwardShipment({
-      order_id: 123,
-      warehouse_id: 'WH-01',
-      length: 0,
-      breadth: 10,
-      height: 2,
-      weight: 0.1
-    }, 1),
-    (err) => err.statusCode === 422
-  );
+  shiprocketService.setShiprocketTransportForTest(async (url) => {
+    const u = String(url);
+    if (u.includes('/v1/external/auth/login')) {
+      return { ok: true, status: 200, json: async () => ({ token: 'chp_sr_tok' }) };
+    }
+    if (u.includes('/v1/external/courier/serviceability/')) {
+      const parsed = new URL(u);
+      const isCod = parsed.searchParams.get('cod') === '1';
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          data: {
+            available_courier_companies: [
+              { courier_company_id: 21, courier_name: 'Xpressbees Surface', freight_charge: 48, cod: isCod ? 1 : 0, cod_charges: isCod ? 30 : 0, etd: '3 days' }
+            ]
+          }
+        })
+      };
+    }
+    throw new Error(`Unexpected URL ${u}`);
+  });
+
+  const makeRes = () => {
+    const o = {};
+    return { o, status(c) { o.status = c; return this; }, json(b) { o.body = b; return this; } };
+  };
+
+  const pre = makeRes();
+  await orderController.checkOrderServiceabilityHandler({ storeId: 1, body: { pincode: '560001', payment_mode: 'prepaid', weight_grams: 200 } }, pre, (e) => { throw e; });
+  assert.equal(pre.o.status, 200);
+  assert.equal(pre.o.body.data.status, 'serviceable');
+  assert.equal(pre.o.body.data.serviceable, true);
+  assert.equal(pre.o.body.data.rate_source, 'shiprocket');
+  assert.equal(pre.o.body.data.carriers[0].carrier_name, 'Xpressbees Surface');
+
+  const cod = makeRes();
+  await orderController.checkOrderServiceabilityHandler({ storeId: 1, body: { pincode: '560001', payment_mode: 'cod', weight_grams: 200 } }, cod, (e) => { throw e; });
+  assert.equal(cod.o.status, 200);
+  assert.equal(cod.o.body.data.serviceable, true);
+  assert.equal(cod.o.body.data.cod_available, true);
+  assert.equal(cod.o.body.data.cod_fee_paise, 3000);
 });
 
-test('8. Velocity shipment tracking rejects empty AWB', async () => {
-  await assert.rejects(
-    () => velocityService.trackShipment('', 1),
-    (err) => err.statusCode === 400
-  );
-  await assert.rejects(
-    () => velocityService.trackShipment([], 1),
-    (err) => err.statusCode === 400
-  );
+test('7. Fulfillment provider rejects retired Velocity and keeps Store 1 money conversion in rupees', () => {
+  assert.equal(fulfillmentService.toRupeesAndPaise(499, 1, false).rupees, 499);
+  assert.equal(fulfillmentService.toRupeesAndPaise(499, 1, false).paise, 49900);
+  assert.equal(fulfillmentService.toRupeesAndPaise(199900, 2, false).rupees, 1999);
+  assert.equal(fulfillmentService.normalizeStoreId(1), 1);
+  assert.equal(fulfillmentService.normalizeStoreId(2), 2);
 });

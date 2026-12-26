@@ -2487,6 +2487,188 @@
                         <tbody id="shipping-tbody"></tbody>
                     </table>
                 </div>
+
+                <!-- UNIFIED LOGISTICS & READY-TO-SHIP OPERATIONS WORKSPACE (STORE-ISOLATED) -->
+                <div id="logistics-workspace-root" class="retro-panel" style="margin-top: 24px; background: #fff; border: 2px solid #000; padding: 18px;">
+                    <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px; border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; margin-bottom: 16px;">
+                        <div>
+                            <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                                <h3 style="margin:0; font-weight:900; text-transform:uppercase; font-size:1rem;">Unified Logistics &amp; Ready-to-Ship Operations</h3>
+                                <span id="logistics-store-badge" class="status-badge" style="background:#0f172a; color:#fff;">LOADING...</span>
+                                <span id="logistics-provider-badge" class="status-badge" style="background:#e0f2fe; color:#0369a1;">—</span>
+                            </div>
+                            <p style="margin:4px 0 0 0; font-size:0.78rem; color:#475569;">QC &rarr; Physical Packing &rarr; Verified Weight/Dimensions &rarr; Staff Approval &rarr; Label / Pickup / Manifest</p>
+                        </div>
+                        <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+                            <div id="logistics-wallet-badge" style="background:#f8fafc; border:1px solid #cbd5e1; border-radius:6px; padding:6px 10px; font-size:0.78rem; font-weight:700;">Wallet: —</div>
+                            <button type="button" id="logistics-recover-jobs-btn" class="retro-btn" style="padding:6px 10px; font-size:0.75rem;">♻️ CRASH LEASE RECOVERY</button>
+                            <button type="button" id="logistics-refresh-btn" class="retro-btn" style="padding:6px 12px; font-size:0.75rem; background:#000; color:#fff;">🔄 REFRESH WORKSPACE</button>
+                        </div>
+                    </div>
+
+                    <div id="logistics-subnav" style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:16px;">
+                        <button type="button" class="retro-btn logistics-subtab-btn active" data-subtab="queue" style="padding:6px 12px; font-size:0.78rem;">📦 Ready-to-Ship Queue</button>
+                        <button type="button" class="retro-btn logistics-subtab-btn" data-subtab="shipments" style="padding:6px 12px; font-size:0.78rem;">🚚 Shipments &amp; Pickup Batches</button>
+                        <button type="button" class="retro-btn logistics-subtab-btn" data-subtab="exceptions" style="padding:6px 12px; font-size:0.78rem;">⚠️ Exceptions, NDR &amp; Returns</button>
+                        <button type="button" class="retro-btn logistics-subtab-btn" data-subtab="settings" style="padding:6px 12px; font-size:0.78rem;">⚙️ Courier Rules &amp; COD Ledger</button>
+                    </div>
+
+                    <!-- Subpanel: Queue + Jobs -->
+                    <div id="logistics-panel-queue" class="logistics-subpanel">
+                        <div style="overflow-x:auto;">
+                            <table class="admin-table" style="font-size:0.8rem;">
+                                <thead>
+                                    <tr>
+                                        <th>Order #</th>
+                                        <th>Type / Stage</th>
+                                        <th>Payment</th>
+                                        <th>Customer</th>
+                                        <th>RTS Approval</th>
+                                        <th>Action</th>
+                                    </tr>
+                                </thead>
+                                <tbody id="logistics-queue-tbody"></tbody>
+                            </table>
+                        </div>
+                        <h4 style="margin:18px 0 8px 0; font-size:0.85rem; text-transform:uppercase;">Durable Fulfillment Jobs &amp; Reconciliation</h4>
+                        <div style="overflow-x:auto;">
+                            <table class="admin-table" style="font-size:0.78rem;">
+                                <thead>
+                                    <tr>
+                                        <th>Job ID</th>
+                                        <th>Order / Parcel</th>
+                                        <th>Current Step</th>
+                                        <th>Status</th>
+                                        <th>Last Note / Error</th>
+                                        <th>Controls</th>
+                                    </tr>
+                                </thead>
+                                <tbody id="logistics-jobs-tbody"></tbody>
+                            </table>
+                        </div>
+                    </div>
+
+                    <!-- Subpanel: Shipments & Pickup Batches -->
+                    <div id="logistics-panel-shipments" class="logistics-subpanel" style="display:none;">
+                        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:10px;">
+                            <span style="font-size:0.78rem; color:#475569; font-weight:600;">Select Shiprocket shipments below to schedule eligible pickup &amp; generate consolidated manifest.</span>
+                            <div style="display:flex; gap:8px; align-items:center;">
+                                <input type="date" id="logistics-batch-pickup-date" class="retro-input" style="padding:4px 8px; font-size:0.75rem;" title="Optional pickup date (respects cutoff rules)" />
+                                <button type="button" id="logistics-batch-pickup-btn" class="retro-btn" style="padding:6px 12px; font-size:0.75rem; background:#0284c7; color:#fff;">📦 BATCH PICKUP &amp; MANIFEST</button>
+                            </div>
+                        </div>
+                        <div style="overflow-x:auto;">
+                            <table class="admin-table" style="font-size:0.78rem;">
+                                <thead>
+                                    <tr>
+                                        <th><input type="checkbox" id="logistics-select-all-ships" /></th>
+                                        <th>Parcel</th>
+                                        <th>Provider</th>
+                                        <th>AWB / Courier</th>
+                                        <th>Verified Wt &amp; Dims</th>
+                                        <th>Status / Pickup</th>
+                                        <th>Docs</th>
+                                    </tr>
+                                </thead>
+                                <tbody id="logistics-shipments-tbody"></tbody>
+                            </table>
+                        </div>
+                        <h4 style="margin:16px 0 8px 0; font-size:0.85rem; text-transform:uppercase;">Recent Pickup Batches &amp; Manifests</h4>
+                        <div id="logistics-batches-list" style="font-size:0.78rem;"></div>
+                    </div>
+
+                    <!-- Subpanel: Exceptions, NDR & Returns -->
+                    <div id="logistics-panel-exceptions" class="logistics-subpanel" style="display:none;">
+                        <div style="overflow-x:auto; margin-bottom:16px;">
+                            <table class="admin-table" style="font-size:0.78rem;">
+                                <thead>
+                                    <tr>
+                                        <th>Type</th>
+                                        <th>Order / AWB</th>
+                                        <th>Summary</th>
+                                        <th>Status</th>
+                                        <th>Resolution</th>
+                                    </tr>
+                                </thead>
+                                <tbody id="logistics-exceptions-tbody"></tbody>
+                            </table>
+                        </div>
+                        <div style="background:#f8fafc; border:1px solid #cbd5e1; border-radius:6px; padding:12px;">
+                            <strong style="font-size:0.8rem; display:block; margin-bottom:8px;">Create Reverse Return Order (Official Shiprocket Return API)</strong>
+                            <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+                                <input type="text" id="logistics-ret-order-id" class="retro-input" placeholder="Shiprocket / Order #" style="padding:5px 8px; width:170px; font-size:0.78rem;" />
+                                <input type="text" id="logistics-ret-cust-name" class="retro-input" placeholder="Pickup Customer Name" style="padding:5px 8px; width:170px; font-size:0.78rem;" />
+                                <input type="text" id="logistics-ret-pin" class="retro-input" placeholder="Customer PIN (6 digits)" style="padding:5px 8px; width:170px; font-size:0.78rem;" />
+                                <input type="text" id="logistics-ret-phone" class="retro-input" placeholder="10d Mobile" style="padding:5px 8px; width:130px; font-size:0.78rem;" />
+                                <button type="button" id="logistics-create-return-btn" class="retro-btn" style="padding:6px 12px; font-size:0.75rem;">↩️ CREATE RETURN</button>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Subpanel: Settings & Financial Ledger -->
+                    <div id="logistics-panel-settings" class="logistics-subpanel" style="display:none;">
+                        <form id="logistics-settings-form" style="display:grid; grid-template-columns:repeat(auto-fit,minmax(200px,1fr)); gap:12px; background:#f8fafc; border:1px solid #cbd5e1; border-radius:6px; padding:12px; margin-bottom:16px;">
+                            <div>
+                                <label style="font-size:0.72rem; font-weight:800;">PRIMARY PROVIDER</label>
+                                <select id="log-set-provider" class="retro-input" style="width:100%; padding:5px;">
+                                    <option value="shiprocket">Shiprocket V2 (Default)</option>
+                                    <option value="manual">Manual Dispatch</option>
+                                </select>
+                            </div>
+                            <div>
+                                <label style="font-size:0.72rem; font-weight:800;">PICKUP LOCATION NAME</label>
+                                <input type="text" id="log-set-pickup-loc" class="retro-input" style="width:100%; padding:5px;" value="Primary" />
+                            </div>
+                            <div>
+                                <label style="font-size:0.72rem; font-weight:800;">PICKUP PINCODE</label>
+                                <input type="text" id="log-set-pickup-pin" class="retro-input" style="width:100%; padding:5px;" maxlength="6" />
+                            </div>
+                            <div>
+                                <label style="font-size:0.72rem; font-weight:800;">DAILY PICKUP CUTOFF (IST)</label>
+                                <input type="text" id="log-set-cutoff" class="retro-input" style="width:100%; padding:5px;" placeholder="14:00:00" />
+                            </div>
+                            <div>
+                                <label style="font-size:0.72rem; font-weight:800;">COURIER SELECTION MODE</label>
+                                <select id="log-set-mode" class="retro-input" style="width:100%; padding:5px;">
+                                    <option value="cheapest_eligible">Cheapest Eligible Courier</option>
+                                    <option value="fastest">Fastest ETD</option>
+                                    <option value="preferred_first">Preferred Courier IDs First</option>
+                                </select>
+                            </div>
+                            <div>
+                                <label style="font-size:0.72rem; font-weight:800;">PREFERRED COURIER IDs (COMMA)</label>
+                                <input type="text" id="log-set-preferred" class="retro-input" style="width:100%; padding:5px;" placeholder="e.g. 12, 43" />
+                            </div>
+                            <div>
+                                <label style="font-size:0.72rem; font-weight:800;">BLOCKED COURIER IDs (COMMA)</label>
+                                <input type="text" id="log-set-blocked" class="retro-input" style="width:100%; padding:5px;" placeholder="e.g. 99" />
+                            </div>
+                            <div style="display:flex; flex-direction:column; justify-content:flex-end;">
+                                <button type="submit" id="log-set-save-btn" class="retro-btn" style="padding:8px; background:#000; color:#fff; font-size:0.78rem;">💾 SAVE STORE LOGISTICS</button>
+                            </div>
+                        </form>
+                        <div style="display:flex; gap:10px; flex-wrap:wrap; margin-bottom:14px; font-size:0.74rem;" title="These reflect local backend safety policies enforced on server calls; configure Shiprocket account-level toggles inside Shiprocket Dashboard.">
+                            <span class="status-badge" style="background:#f1f5f9; color:#334155;">🔒 Local Policy · Sculpture Insurance: DISABLED</span>
+                            <span class="status-badge" style="background:#f1f5f9; color:#334155;">🔒 Local Policy · Smart Orders WhatsApp: DISABLED (Meta Direct Only)</span>
+                            <span class="status-badge" style="background:#f1f5f9; color:#334155;">🔒 Local Policy · Same-Day Pickup Assumed: OFF (Carrier Slots &amp; Cutoff Enforced)</span>
+                        </div>
+                        <h4 style="margin:8px 0; font-size:0.85rem; text-transform:uppercase;">COD &amp; Freight Financial Reconciliation Ledger</h4>
+                        <div style="overflow-x:auto;">
+                            <table class="admin-table" style="font-size:0.76rem;">
+                                <thead>
+                                    <tr>
+                                        <th>Order #</th>
+                                        <th>Mode</th>
+                                        <th>Customer Paid (Ship / COD)</th>
+                                        <th>Est. Cost (Freight / COD)</th>
+                                        <th>Remittance Status</th>
+                                    </tr>
+                                </thead>
+                                <tbody id="logistics-ledger-tbody"></tbody>
+                            </table>
+                        </div>
+                    </div>
+                </div>
             </section>
 
             <!-- TAB: AUDIT LOGS -->

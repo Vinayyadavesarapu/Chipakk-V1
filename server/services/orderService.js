@@ -57,6 +57,8 @@ const checkTableOpsCols = async (tableName = 'orders') => {
     'pickup_token_number',
     'label_url',
     'manifest_url',
+    'carrier_provider',
+    'ready_to_ship_approved',
     'refund_id',
     'refund_amount',
     'refund_status',
@@ -100,6 +102,8 @@ const buildOpsSelectSql = (alias, colsMap, { includeLegacyCourierCols = false } 
     ['pickup_token_number', 'NULL'],
     ['label_url', 'NULL'],
     ['manifest_url', 'NULL'],
+    ['carrier_provider', 'NULL'],
+    ['ready_to_ship_approved', '0'],
     ['refund_id', 'NULL'],
     ['refund_amount', '0'],
     ['refund_status', 'NULL'],
@@ -1465,10 +1469,10 @@ const createCustomerOrder = async (orderPayload, firebaseUser) => {
     };
 
     // 10. Insert into orders table (check for columns dynamically)
-    const store2Consent = activeStoreId === 2
+    const storeConsent = (activeStoreId === 1 || activeStoreId === 2)
       ? whatsappConsentService.parseCheckoutConsent({
           payload: orderPayload,
-          expectedSource: 'store2_retail_api',
+          expectedSource: activeStoreId === 1 ? 'store1_retail_api' : 'store2_retail_api',
           buyerPhone,
           recipientPhone: cleanPhone
         })
@@ -1534,7 +1538,16 @@ const createCustomerOrder = async (orderPayload, firebaseUser) => {
       orderParams.push(actualShippingCostPaise, shippingSubsidyPaise);
     }
 
-    const initialFulfillmentStatus = activeStoreId === 2 ? 'pending_payment' : 'pending';
+    let initialFulfillmentStatus = safePaymentMethod === 'COD' ? 'PROCESSING' : 'NEW';
+    try {
+      const [fsCol] = await connection.execute(
+        "SELECT COLUMN_TYPE FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'orders' AND COLUMN_NAME = 'fulfillment_status' LIMIT 1"
+      );
+      const colType = String(fsCol?.[0]?.COLUMN_TYPE || '');
+      if (colType && !colType.includes("'NEW'")) {
+        initialFulfillmentStatus = safePaymentMethod === 'COD' ? 'processing' : 'pending';
+      }
+    } catch (_) {}
     orderColumns.push('payment_method', 'payment_status', 'fulfillment_status', 'subtotal', 'discount_total', 'shipping_charge');
     orderPlaceholders.push('?', "'pending'", '?', '?', '?', '?');
     orderParams.push(
@@ -1576,19 +1589,19 @@ const createCustomerOrder = async (orderPayload, firebaseUser) => {
       validatedCoupon ? validatedCoupon.code : null
     );
 
-    if (activeStoreId === 2 && hasConsentCols && store2Consent.present) {
+    if ((activeStoreId === 1 || activeStoreId === 2) && hasConsentCols && storeConsent.present) {
       orderColumns.push(
         'whatsapp_opt_in', 'whatsapp_feedback_opt_in', 'whatsapp_consent_phone',
         'whatsapp_consent_at', 'whatsapp_consent_source', 'whatsapp_consent_version'
       );
       orderPlaceholders.push('?', '?', '?', '?', '?', '?');
       orderParams.push(
-        store2Consent.order_updates_granted ? 1 : 0,
-        store2Consent.feedback_granted ? 1 : 0,
-        store2Consent.bound_phone || null,
-        store2Consent.consent_at || null,
-        store2Consent.consent_source || null,
-        store2Consent.wording_version || null
+        storeConsent.order_updates_granted ? 1 : 0,
+        storeConsent.feedback_granted ? 1 : 0,
+        storeConsent.bound_phone || null,
+        storeConsent.consent_at || null,
+        storeConsent.consent_source || null,
+        storeConsent.wording_version || null
       );
     }
 
@@ -1596,14 +1609,14 @@ const createCustomerOrder = async (orderPayload, firebaseUser) => {
     const [orderResult] = await connection.execute(orderInsertQuery, orderParams);
     const orderId = orderResult.insertId;
 
-    if (activeStoreId === 2 && store2Consent.present) {
+    if ((activeStoreId === 1 || activeStoreId === 2) && storeConsent.present) {
       await whatsappConsentService.persistOrderConsentEvents({
         connection,
-        storeId: 2,
+        storeId: activeStoreId,
         customerId,
         orderId,
         isCustomForge: false,
-        consent: store2Consent
+        consent: storeConsent
       });
     }
 

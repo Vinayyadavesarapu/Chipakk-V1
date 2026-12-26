@@ -204,6 +204,11 @@ async function runParentTests() {
     await pool.execute('DELETE FROM order_items WHERE order_id >= 9800');
     await pool.execute('DELETE FROM orders WHERE id >= 9800');
 
+    const [fsColMeta] = await pool.execute(
+      "SELECT COLUMN_TYPE FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'orders' AND COLUMN_NAME = 'fulfillment_status' LIMIT 1"
+    );
+    const defaultFs = String(fsColMeta?.[0]?.COLUMN_TYPE || '').includes("'NEW'") ? 'NEW' : 'pending';
+
     const insertTestOrder = async (id, num, phone = '919876543210') => {
       await pool.execute(
         `INSERT INTO orders (
@@ -213,8 +218,8 @@ async function runParentTests() {
           whatsapp_opt_in, whatsapp_feedback_opt_in, whatsapp_consent_phone, whatsapp_consent_at,
           whatsapp_consent_source, whatsapp_consent_version
         ) VALUES (?, 2, ?, 'MultiWorker Buyer', 'mw@example.com', ?, '{"name":"MultiWorker Buyer","phone":"9876543210"}',
-                  'ONLINE', 'paid', 'pending', 129900, 0, 8000, 137900, 1, 1, ?, NOW(), 'store2_direct_prepaid', 'mrsh_wa_tx_v1_2026_12')`,
-        [id, num, phone, phone]
+                  'ONLINE', 'paid', ?, 129900, 0, 8000, 137900, 1, 1, ?, NOW(), 'store2_direct_prepaid', 'mrsh_wa_tx_v1_2026_12')`,
+        [id, num, phone, defaultFs, phone]
       );
     };
 

@@ -314,47 +314,44 @@ check('2.7 findUserByFirebaseUid does not select non-existent "role" column from
 
 
 // =============================================================================
-// SUITE 3: VELOCITY INTEGRATION (ENDPOINT PATHS & AUTH RULES)
+// SUITE 3: UNIFIED SHIPROCKET INTEGRATION (STORE 1 & STORE 2) & VELOCITY RETIREMENT
 // =============================================================================
-console.log('\n--- SUITE 3: VELOCITY (STORE 1 ONLY) & SHIPROCKET (STORE 2 ONLY) ---');
+console.log('\n--- SUITE 3: UNIFIED SHIPROCKET (STORE 1 & STORE 2) & VELOCITY RETIREMENT ---');
 
-const velocityServiceContent = fs.readFileSync(path.join(__dirname, '../server/services/velocityService.js'), 'utf8');
+const velocityRemoved = !fs.existsSync(path.join(__dirname, '../server/services/velocityService.js'));
 const shiprocketServiceContent = fs.readFileSync(path.join(__dirname, '../server/services/shiprocketService.js'), 'utf8');
+const orderControllerContent = fs.readFileSync(path.join(__dirname, '../server/controllers/orderController.js'), 'utf8');
 
-// Check 3.1: Auth Token Endpoint is POST /custom/api/v1/auth-token
-check('3.1 Auth endpoint matches Velocity documentation: POST /custom/api/v1/auth-token',
-  velocityServiceContent.includes('/custom/api/v1/auth-token')
+check('3.1 Obsolete server/services/velocityService.js has been retired and removed',
+  velocityRemoved && !orderControllerContent.includes('velocityService')
 );
 
-// Check 3.2: Tracking Endpoint is POST /custom/api/v1/order-tracking
-check('3.2 Tracking endpoint matches Velocity documentation: POST /custom/api/v1/order-tracking',
-  velocityServiceContent.includes('/custom/api/v1/order-tracking')
+check('3.2 Shiprocket supports Store 1 (CHIPAKK_SHIPROCKET_*) & Store 2 (MARSHANS_SHIPROCKET_*) with strict isolation',
+  shiprocketServiceContent.includes('CHIPAKK_SHIPROCKET') &&
+  shiprocketServiceContent.includes('MARSHANS_SHIPROCKET') &&
+  !shiprocketServiceContent.includes('process.env.MARSHANS_SHIPROCKET_BASE_URL || DEFAULT_BASE_URL')
 );
 
-// Check 3.3: Serviceability endpoint
-check('3.3 Serviceability endpoint matches Velocity documentation: POST /custom/api/v1/serviceability',
-  velocityServiceContent.includes('/custom/api/v1/serviceability')
+check('3.3 Store 1 Shiprocket external writes default strictly disabled (CHIPAKK_SHIPROCKET_ENABLED=false)',
+  shiprocketServiceContent.includes("process.env.CHIPAKK_SHIPROCKET_ENABLED || 'false'") &&
+  shiprocketServiceContent.includes("reason: 'shiprocket_disabled'")
 );
 
-// Check 3.4: Forward Order Orchestration endpoint
-check('3.4 Forward order endpoint matches Velocity documentation: POST /custom/api/v1/forward-order-orchestration',
-  velocityServiceContent.includes('/custom/api/v1/forward-order-orchestration')
+check('3.4 Store 1 & Store 2 serviceability routes both use shiprocketService (no Velocity fallback)',
+  orderControllerContent.includes('shiprocketService.getShiprocketConfig(1)') &&
+  orderControllerContent.includes('shiprocketService.checkServiceabilityAndRate') &&
+  !orderControllerContent.includes('velocityService')
 );
 
-// Check 3.5: Credentials strictly server-side
-check('3.5 Credentials exclusively read from process.env server-side',
-  velocityServiceContent.includes('process.env.VELOCITY_USERNAME') &&
-  velocityServiceContent.includes('process.env.VELOCITY_PASSWORD') &&
-  velocityServiceContent.includes('VELOCITY_DISABLED_FOR_STORE_2')
-);
-
-check('3.6 Shiprocket service strictly handles Store 2 serviceability, order creation, AWB, cancel & tracking',
+check('3.5 Shiprocket service covers auth, serviceability, adhoc order, AWB, pickup, label, manifest, NDR, return & tracking',
   shiprocketServiceContent.includes('/v1/external/auth/login') &&
   shiprocketServiceContent.includes('/v1/external/courier/serviceability/') &&
   shiprocketServiceContent.includes('/v1/external/orders/create/adhoc') &&
   shiprocketServiceContent.includes('/v1/external/courier/assign/awb') &&
   shiprocketServiceContent.includes('/v1/external/orders/cancel') &&
-  shiprocketServiceContent.includes('/v1/external/courier/track/awb/')
+  shiprocketServiceContent.includes('/v1/external/courier/track/awb/') &&
+  shiprocketServiceContent.includes('/v1/external/ndr') &&
+  shiprocketServiceContent.includes('/v1/external/orders/create/return')
 );
 
 
@@ -365,12 +362,14 @@ console.log('\n--- SUITE 4: CLIENT BUNDLE SECRET EXPOSURE SCAN ---');
 
 const clientDirs = [
   path.join(__dirname, '../web'),
+  path.join(__dirname, '../customer-workspace'),
   path.join(__dirname, '../public')
 ];
 
 const forbiddenSecrets = [
   'RAZORPAY_KEY_SECRET',
   'RAZORPAY_WEBHOOK_SECRET',
+  'SHIPROCKET_PASSWORD',
   'VELOCITY_PASSWORD',
   'VELOCITY_USERNAME'
 ];

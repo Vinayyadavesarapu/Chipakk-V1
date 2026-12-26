@@ -548,7 +548,13 @@
           },
           coupon_code: appliedCoupon ? appliedCoupon.code : null,
           shipping_method: "standard",
-          payment_method: selectedPayment.toUpperCase()
+          payment_method: selectedPayment.toUpperCase(),
+          whatsapp_consent: {
+            order_updates: Boolean($("#whatsappOrderUpdatesCheckbox")?.checked),
+            feedback: false,
+            phone: cleanPhone,
+            wording_version: "mrsh_wa_tx_v1_2026_12"
+          }
         };
 
         let response = null;
@@ -568,6 +574,16 @@
           placeBtn.disabled = false;
           placeBtn.textContent = "Pay Now";
           return;
+        }
+
+        // Persist Store 1 signed guest order token in sessionStorage ONLY (never URL/localStorage)
+        if (realOrder.guest_order_token && realOrder.order_number) {
+          try {
+            window.sessionStorage?.setItem(
+              `chipakk_guest_token_${String(realOrder.order_number).trim().toUpperCase()}`,
+              String(realOrder.guest_order_token)
+            );
+          } catch (_) {}
         }
 
         // 7. Persist Local Shipping Address Snapshot for re-orders
@@ -1154,6 +1170,18 @@
     initPlaceOrder();
     initCheckoutAuthAndAutoFill();
     syncCartTaxRates();
+
+    // Reset WhatsApp consent checkbox whenever customer phone number changes (explicit re-opt-in required)
+    const waBox = $("#whatsappOrderUpdatesCheckbox");
+    const custPhoneEl = $("#custPhone");
+    let lastWaPhoneDigits = String(custPhoneEl?.value || "").replace(/\D/g, "").slice(-10);
+    custPhoneEl?.addEventListener("input", () => {
+      const nextDigits = String(custPhoneEl.value || "").replace(/\D/g, "").slice(-10);
+      if (nextDigits !== lastWaPhoneDigits) {
+        lastWaPhoneDigits = nextDigits;
+        if (waBox) waBox.checked = false;
+      }
+    });
 
     // Listen for cart changes across drawers or tabs
     window.addEventListener("chipakk-cart-updated", renderCheckoutSummary);

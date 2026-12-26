@@ -60,6 +60,13 @@ function createMockDbHarness() {
       shiprocket_order_id: base.shiprocket_order_id || null,
       shiprocket_shipment_id: base.shiprocket_shipment_id || null,
       shiprocket_status: base.shiprocket_status || null,
+      ready_to_ship_approved: base.ready_to_ship_approved !== undefined ? base.ready_to_ship_approved : 1,
+      ready_to_ship_approved_by: base.ready_to_ship_approved_by || 'ops@themarshans.shop',
+      qc_passed: base.qc_passed !== undefined ? base.qc_passed : 1,
+      physically_packed: base.physically_packed !== undefined ? base.physically_packed : 1,
+      measurement_source: base.measurement_source || 'verified_physical',
+      verified_weight_grams: base.verified_weight_grams || 500,
+      verified_dimensions_cm: base.verified_dimensions_cm || JSON.stringify({ length: 18, breadth: 15, height: 15 }),
       awb_code: base.awb_code !== undefined ? base.awb_code : null,
       tracking_no: base.tracking_no !== undefined ? base.tracking_no : null,
       courier_name: base.courier_name || null,
@@ -116,7 +123,9 @@ function createMockDbHarness() {
       if (tblParam === 'orders' || q.includes("TABLE_NAME = 'orders'")) {
         return [[
           'cod_fee', 'coupon_code', 'discount_total', 'shiprocket_order_id', 'shiprocket_shipment_id',
-          'awb_code', 'courier_name', 'shiprocket_status', 'whatsapp_opt_in', 'whatsapp_feedback_opt_in',
+          'awb_code', 'courier_name', 'shiprocket_status', 'ready_to_ship_approved', 'ready_to_ship_approved_by',
+          'qc_passed', 'physically_packed', 'measurement_source', 'verified_weight_grams', 'verified_dimensions_cm',
+          'whatsapp_opt_in', 'whatsapp_feedback_opt_in',
           'whatsapp_consent_phone', 'whatsapp_consent_at', 'whatsapp_consent_source', 'whatsapp_consent_version'
         ].map((COLUMN_NAME) => ({ COLUMN_NAME }))];
       }
@@ -124,6 +133,8 @@ function createMockDbHarness() {
         return [[
           'cod_fee', 'coupon_code', 'discount_total', 'shiprocket_order_id', 'shiprocket_shipment_id',
           'awb_code', 'courier_name', 'courier', 'tracking_no', 'shiprocket_status',
+          'ready_to_ship_approved', 'ready_to_ship_approved_by', 'qc_passed', 'physically_packed',
+          'measurement_source', 'verified_weight_grams', 'verified_dimensions_cm',
           'whatsapp_opt_in', 'whatsapp_feedback_opt_in', 'whatsapp_consent_phone',
           'whatsapp_consent_at', 'whatsapp_consent_source', 'whatsapp_consent_version'
         ].map((COLUMN_NAME) => ({ COLUMN_NAME }))];
@@ -132,7 +143,7 @@ function createMockDbHarness() {
     }
 
     // Order freshness query inside whatsappNotificationService
-    if (q.startsWith('SELECT fulfillment_status') && q.includes('FROM orders WHERE id = ? AND store_id = 2')) {
+    if (q.startsWith('SELECT fulfillment_status') && q.includes('FROM orders WHERE id = ?')) {
       const row = state.orders.get(Number(params[0]));
       return [row ? [{ fulfillment_status: row.fulfillment_status, shiprocket_status: row.shiprocket_status, created_at: row.created_at }] : []];
     }
@@ -141,7 +152,15 @@ function createMockDbHarness() {
       return [row ? [{ production_status: row.production_status, shiprocket_status: row.shiprocket_status, created_at: row.created_at }] : []];
     }
 
-    // Consent order lookups
+    // Consent order lookups (Store 1 & Store 2)
+    if (q.includes('SELECT id, store_id') && q.includes('whatsapp_opt_in') && q.includes('FROM custom_forge_orders')) {
+      const row = state.cfOrders.get(Number(params[0]));
+      return [row ? [row] : []];
+    }
+    if (q.includes('SELECT id, store_id') && q.includes('whatsapp_opt_in') && q.includes('FROM orders')) {
+      const row = state.orders.get(Number(params[0]));
+      return [row ? [row] : []];
+    }
     if (q.includes('SELECT whatsapp_opt_in') && q.includes('FROM custom_forge_orders')) {
       const row = state.cfOrders.get(Number(params[0]));
       return [row ? [row] : []];
@@ -336,12 +355,21 @@ function createMockDbHarness() {
       const found = state.cfOrders.get(Number(idOrNum)) || Array.from(state.cfOrders.values()).find((r) => r.order_number === String(params[1] || idOrNum));
       return [found ? [found] : []];
     }
-    if (q.includes('FROM custom_forge_orders WHERE') && q.includes('store_id = 2')) {
-      const numId = Number(params[0]);
-      const strId = String(params[1] || '');
-      const srId = Number(params[2] || 0);
-      const found = state.cfOrders.get(numId) ||
-        Array.from(state.cfOrders.values()).find((r) => r.order_number === strId || (srId && r.shiprocket_order_id === srId) || (params[1] && r.awb_code === params[1]));
+    if (q.includes('FROM custom_forge_orders WHERE') && (q.includes('store_id = 2') || q.includes('store_id = ?'))) {
+      const hasStoreParam = q.includes('store_id = ?');
+      const targetStore = hasStoreParam ? Number(params[0]) : 2;
+      const offset = hasStoreParam ? 1 : 0;
+      const numId = Number(params[offset]);
+      const strId = String(params[offset + 1] || '');
+      const altStrId = String(params[offset + 2] || strId);
+      const awbKey = String(params[offset + 3] || strId);
+      const srId = Number(params[offset + 4] || params[offset + 2] || 0);
+      const found = [state.cfOrders.get(numId), ...Array.from(state.cfOrders.values())].find(
+        (r) => r && Number(r.store_id) === targetStore && (
+          r.id === numId || r.order_number === strId || r.order_number === altStrId ||
+          (awbKey && r.awb_code === awbKey) || (srId && r.shiprocket_order_id === srId)
+        )
+      );
       return [found ? [{ ...found, current_fulfillment_status: found.production_status }] : []];
     }
     if (q.includes('FROM custom_forge_order_items')) {
@@ -385,12 +413,21 @@ function createMockDbHarness() {
       const row = state.cfOrders.get(Number(params[0]));
       return [row ? [{ shiprocket_status: row.shiprocket_status }] : []];
     }
-    if (q.includes('FROM orders WHERE') && q.includes('store_id = 2')) {
-      const numId = Number(params[0]);
-      const strKey = String(params[1] || '');
-      const srId = Number(params[2] || 0);
-      const found = state.orders.get(numId) ||
-        Array.from(state.orders.values()).find((r) => r.order_number === strKey || r.awb_code === strKey || (srId && r.shiprocket_order_id === srId));
+    if (q.includes('FROM orders WHERE') && (q.includes('store_id = 2') || q.includes('store_id = ?'))) {
+      const hasStoreParam = q.includes('store_id = ?');
+      const targetStore = hasStoreParam ? Number(params[0]) : 2;
+      const offset = hasStoreParam ? 1 : 0;
+      const numId = Number(params[offset]);
+      const strKey = String(params[offset + 1] || '');
+      const altStrKey = String(params[offset + 2] || strKey);
+      const awbKey = String(params[offset + 3] || strKey);
+      const srId = Number(params[offset + 4] || params[offset + 2] || 0);
+      const found = [state.orders.get(numId), ...Array.from(state.orders.values())].find(
+        (r) => r && Number(r.store_id) === targetStore && (
+          r.id === numId || r.order_number === strKey || r.order_number === altStrKey ||
+          (awbKey && r.awb_code === awbKey) || (srId && r.shiprocket_order_id === srId)
+        )
+      );
       return [found ? [{ ...found, current_fulfillment_status: found.fulfillment_status }] : []];
     }
     if (q.includes('FROM order_items oi')) {
@@ -434,52 +471,52 @@ function createMockDbHarness() {
       if (row) row.fulfillment_status = params[0];
       return [{ affectedRows: row ? 1 : 0 }];
     }
-    if (q.startsWith('UPDATE orders SET awb_code = COALESCE(NULLIF') || q.startsWith('UPDATE custom_forge_orders SET awb_code = COALESCE(NULLIF')) {
-      const isCf = q.startsWith('UPDATE custom_forge_orders');
+    if (/^UPDATE\s+(orders|custom_forge_orders)\s+SET\s+/i.test(q) && (q.includes('awb_code = COALESCE') || q.includes('shiprocket_status = ?'))) {
+      const isCf = /^UPDATE\s+custom_forge_orders\b/i.test(q);
       const map = isCf ? state.cfOrders : state.orders;
-      const id = Number(params[params.length - 1]);
+      const hasStoreParam = /AND\s+store_id\s*=\s*\?/i.test(q);
+      const id = Number(hasStoreParam ? params[params.length - 2] : params[params.length - 1]);
       const row = map.get(id);
       if (row) {
-        const [awb, , cName] = params;
-        if (awb) {
-          row.awb_code = awb;
-          row.tracking_no = awb;
+        const setSegment = (q.split(/\bSET\b/i)[1] || '').split(/\bWHERE\b/i)[0] || '';
+        const clauses = [];
+        let buf = '';
+        let depth = 0;
+        for (const ch of setSegment) {
+          if (ch === '(') depth++;
+          else if (ch === ')') depth = Math.max(0, depth - 1);
+          if (ch === ',' && depth === 0) {
+            if (buf.trim()) clauses.push(buf.trim());
+            buf = '';
+          } else {
+            buf += ch;
+          }
         }
-        if (cName) {
-          row.courier_name = cName;
-          row.courier = cName;
+        if (buf.trim()) clauses.push(buf.trim());
+        let pIdx = 0;
+        for (const clause of clauses) {
+          const placeholders = (clause.match(/\?/g) || []).length;
+          const val = placeholders > 0 ? params[pIdx] : undefined;
+          pIdx += placeholders;
+          if (/^awb_code\b/i.test(clause) && val) {
+            row.awb_code = val;
+            row.tracking_no = row.tracking_no || val;
+          } else if (/^tracking_no\b|^tracking_number\b/i.test(clause) && val) {
+            row.tracking_no = val;
+          } else if (/^courier_name\b/i.test(clause) && val) {
+            row.courier_name = val;
+            row.courier = row.courier || val;
+          } else if (/^courier\b/i.test(clause) && val) {
+            row.courier = val;
+          } else if (/^shiprocket_status\s*=\s*'([^']+)'/i.test(clause)) {
+            row.shiprocket_status = clause.match(/^shiprocket_status\s*=\s*'([^']+)'/i)[1];
+          } else if (/^shiprocket_status\s*=/i.test(clause) && val) {
+            row.shiprocket_status = val;
+          } else if (/^(fulfillment_status|production_status)\s*=/i.test(clause) && val) {
+            const col = clause.match(/^(fulfillment_status|production_status)/i)[1];
+            row[col] = val;
+          }
         }
-        const statusCol = isCf ? 'production_status' : 'fulfillment_status';
-        if (q.includes('shiprocket_status = ?')) {
-          row.shiprocket_status = params[4];
-          if (q.includes(`${statusCol} = ?`)) row[statusCol] = params[5];
-        } else if (q.includes(`${statusCol} = ?`)) {
-          row[statusCol] = params[4];
-        }
-      }
-      return [{ affectedRows: row ? 1 : 0 }];
-    }
-    if (q.startsWith('UPDATE orders SET awb_code = COALESCE')) {
-      const [awb, trk, cName, c, id] = params;
-      const row = state.orders.get(Number(id));
-      if (row) {
-        if (awb) row.awb_code = awb;
-        if (trk) row.tracking_no = trk;
-        if (cName) row.courier_name = cName;
-        if (c) row.courier = c;
-        if (q.includes("shiprocket_status = 'AWB_ASSIGNED'")) row.shiprocket_status = 'AWB_ASSIGNED';
-      }
-      return [{ affectedRows: row ? 1 : 0 }];
-    }
-    if (q.startsWith('UPDATE custom_forge_orders SET awb_code = COALESCE')) {
-      const [awb, trk, cName, c, id] = params;
-      const row = state.cfOrders.get(Number(id));
-      if (row) {
-        if (awb) row.awb_code = awb;
-        if (trk) row.tracking_no = trk;
-        if (cName) row.courier_name = cName;
-        if (c) row.courier = c;
-        if (q.includes("shiprocket_status = 'AWB_ASSIGNED'")) row.shiprocket_status = 'AWB_ASSIGNED';
       }
       return [{ affectedRows: row ? 1 : 0 }];
     }
@@ -1047,20 +1084,40 @@ test('Store 2 WhatsApp Tracking Safety & Lifecycle Regression Suite', async (t) 
     assert.equal(chipakkDisabled.status, 'skipped');
     assert.equal(chipakkDisabled.reason, 'STORE_ISOLATION_EXCLUDED');
 
-    // 9b. Even if Store 1 were enabled in future, Store 1 preserves its own template behavior untouched
+    // 9b. When Store 1 is explicitly configured with its own credentials, event flag, cutoff & consent, Store 1 stays isolated
     process.env.CHIPAKK_WHATSAPP_ENABLED = 'true';
+    process.env.CHIPAKK_WHATSAPP_ORDER_CONFIRMATION_ENABLED = 'true';
+    process.env.CHIPAKK_WHATSAPP_SHIPPING_UPDATE_ENABLED = 'true';
+    process.env.CHIPAKK_WHATSAPP_ACTIVATION_CUTOFF_AT = '2026-01-01T00:00:00Z';
     process.env.CHIPAKK_WHATSAPP_TEMPLATE_APPROVAL_STATUS = 'APPROVED';
     process.env.CHIPAKK_WHATSAPP_PHONE_NUMBER_ID = '999111222';
     process.env.CHIPAKK_WHATSAPP_ACCESS_TOKEN = 'chipakk_tok';
     process.env.CHIPAKK_WHATSAPP_TEMPLATE_SHIPPING_UPDATE = 'chipakk_shipping_update';
+    const chipakkConsentedOrder = {
+      id: 2002,
+      store_id: 1,
+      order_number: 'CHP-2026-2002',
+      customer_phone: '9876543210',
+      fulfillment_status: 'SHIPPED',
+      awb_code: 'SR200200',
+      created_at: new Date('2026-12-26T00:00:00Z'),
+      whatsapp_opt_in: 1,
+      whatsapp_feedback_opt_in: 0,
+      whatsapp_consent_phone: '919876543210',
+      whatsapp_consent_at: new Date('2026-12-26T00:00:00Z')
+    };
+    harness.state.orders.set(2002, chipakkConsentedOrder);
     const chipakkRes = await whatsappService.notifyShippingUpdate({
-      order: { id: 2002, store_id: 1, order_number: 'CHP-2026-2002', customer_phone: '9876543210' },
+      order: chipakkConsentedOrder,
       orderId: 2002,
       storeId: 1
     });
     assert.equal(chipakkRes.status, 'queued');
     assert.equal(sentPayloads[sentPayloads.length - 1].template.name, 'chipakk_shipping_update');
     delete process.env.CHIPAKK_WHATSAPP_ENABLED;
+    delete process.env.CHIPAKK_WHATSAPP_ORDER_CONFIRMATION_ENABLED;
+    delete process.env.CHIPAKK_WHATSAPP_SHIPPING_UPDATE_ENABLED;
+    delete process.env.CHIPAKK_WHATSAPP_ACTIVATION_CUTOFF_AT;
     delete process.env.CHIPAKK_WHATSAPP_TEMPLATE_APPROVAL_STATUS;
     delete process.env.CHIPAKK_WHATSAPP_PHONE_NUMBER_ID;
     delete process.env.CHIPAKK_WHATSAPP_ACCESS_TOKEN;

@@ -16,7 +16,8 @@ const {
   magicGetPromotionsHandler,
   magicApplyPromotionHandler,
   magicShippingInfoHandler,
-  shiprocketWebhookHandler
+  shiprocketWebhookHandler,
+  chipakkShiprocketWebhookHandler
 } = require('../controllers/magicCheckoutController');
 
 const marshansRouter = express.Router();
@@ -96,8 +97,10 @@ razorpayMagicRouter.post('/promotions/list', magicS2SLimiter, magicGetPromotions
 razorpayMagicRouter.post('/promotions/apply', magicS2SLimiter, magicApplyPromotionHandler);
 razorpayMagicRouter.post('/shipping-info', magicS2SLimiter, magicShippingInfoHandler);
 
-// Shiprocket Inbound Webhook (verified via x-api-key header)
+// Shiprocket Inbound Webhooks (isolated cryptographic verification per store)
 shiprocketRouter.post('/webhook', shiprocketWebhookHandler);
+shiprocketRouter.post('/chipakk-webhook', chipakkShiprocketWebhookHandler);
+shiprocketRouter.post('/webhook/chipakk', chipakkShiprocketWebhookHandler);
 
 module.exports = {
   marshansRouter,

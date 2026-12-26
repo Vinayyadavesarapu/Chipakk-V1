@@ -1,0 +1,15 @@
+diff --git a/server/services/magicCheckoutService.js b/server/services/magicCheckoutService.js
+index f5ca79c..e8d4c50 100644
+--- a/server/services/magicCheckoutService.js
++++ b/server/services/magicCheckoutService.js
+@@ -1059,6 +1059,10 @@ const syncOrderToShiprocket = async ({ orderId, isCustomForge = false, forceDisp
+     return { synced: false, configured: false, reason: 'Shiprocket credentials not configured' };
+   }
+ 
++  if (!forceDispatch) {
++    return { synced: false, deferred: true, code: 'AWAITING_READY_TO_SHIP_APPROVAL', reason: 'Legacy automatic Shiprocket dispatch disabled during safe rollback.' };
++  }
++
+   const table = isCustomForge ? 'custom_forge_orders' : 'orders';
+   const srCols = await tableHasColumns(table, ['shiprocket_order_id', 'shiprocket_shipment_id', 'awb_code', 'courier_name', 'cod_fee']);
+   const [rows] = await pool.execute(`SELECT * FROM ${table} WHERE id = ? AND store_id = 2 LIMIT 1`, [orderId]);

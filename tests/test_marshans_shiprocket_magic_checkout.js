@@ -46,11 +46,18 @@ test.afterEach(() => {
   delete process.env.MARSHANS_CUSTOMER_COD_FEE_PAISE;
 });
 
-test('1. Shiprocket enforces Store 2 isolation (rejects Store 1 CHIPAKK)', async () => {
+test('1. Shiprocket Store 1 fails closed until CHIPAKK_SHIPROCKET_ENABLED=true and never inherits Store 2 creds', async () => {
+  process.env.MARSHANS_SHIPROCKET_EMAIL = 'api@themarshans.shop';
+  process.env.MARSHANS_SHIPROCKET_PASSWORD = 'secret-password';
+  process.env.MARSHANS_SHIPROCKET_PICKUP_PINCODE = '500090';
+  delete process.env.CHIPAKK_SHIPROCKET_ENABLED;
+  delete process.env.CHIPAKK_SHIPROCKET_EMAIL;
+
   await assert.rejects(
     () => shiprocketService.checkServiceabilityAndRate({ storeId: 1, deliveryPincode: '560001' }),
-    (err) => err.statusCode === 403 && /Store ID 2/i.test(err.message)
+    (err) => err.statusCode === 403 && /Store ID 2|disabled/i.test(err.message)
   );
+  assert.equal(shiprocketService.getShiprocketConfig(1).configured, false);
 });
 
 test('2. Shiprocket checkServiceabilityAndRate computes exact freight + COD paise and retries on 401', async () => {
@@ -430,7 +437,14 @@ test('8. Webhook order.placed reconciles Magic Checkout COD order + triggers Shi
         cod_fee: 4000,
         total_price: 192000,
         payment_method: 'COD',
-        payment_status: 'pending'
+        payment_status: 'pending',
+        ready_to_ship_approved: 1,
+        ready_to_ship_approved_by: 'ops@themarshans.shop',
+        qc_passed: 1,
+        physically_packed: 1,
+        measurement_source: 'verified_physical',
+        verified_weight_grams: 500,
+        verified_dimensions_cm: JSON.stringify({ length: 18, breadth: 15, height: 15 })
       }]];
     }
     if (sql.includes('FROM order_items')) {
@@ -497,7 +511,12 @@ test('8. Webhook order.placed reconciles Magic Checkout COD order + triggers Shi
   assert.ok(insertedParams.length === 1);
   // Check authoritative total_price stored in orders = 200000 - 20000 + 8000 + 4000 = 192000 paise (no double charge!)
   assert.ok(insertedParams[0].params.includes(192000), 'Order total must equal 192000 paise without double charges');
-  assert.ok(shiprocketAdhocBody, 'Shiprocket adhoc order should be created on confirmed COD');
+  // Placement webhook must NEVER prematurely create a Shiprocket shipment before Ready to Ship approval
+  assert.equal(shiprocketAdhocBody, null, 'Order placement must not prematurely create Shiprocket shipment');
+
+  const dispatchRes = await magicCheckoutService.syncOrderToShiprocket({ orderId: 888, isCustomForge: false, forceDispatch: true });
+  assert.equal(dispatchRes.created, true);
+  assert.ok(shiprocketAdhocBody, 'Shiprocket adhoc order should be created upon Ready to Ship dispatch');
   assert.equal(shiprocketAdhocBody.payment_method, 'COD');
   assert.equal(shiprocketAdhocBody.sub_total, 2000);
   assert.equal(shiprocketAdhocBody.shipping_charges, 80);
@@ -505,37 +524,27 @@ test('8. Webhook order.placed reconciles Magic Checkout COD order + triggers Shi
   assert.equal(shiprocketAdhocBody.total_discount, 200);
 });
 
-test('9. Velocity is completely disabled for Store 2 while remaining enabled for Store 1', async () => {
-  const velocityService = require('../server/services/velocityService');
-  process.env.VELOCITY_USERNAME = 'vel_user';
-  process.env.VELOCITY_PASSWORD = 'vel_pass';
-  process.env.MARSHANS_VELOCITY_USERNAME = 'mrsh_vel_user';
-  process.env.MARSHANS_VELOCITY_PASSWORD = 'mrsh_vel_pass';
-  process.env.MARSHANS_PICKUP_PINCODE = '500090';
-  process.env.CHIPAKK_PICKUP_PINCODE = '500001';
+test('9. Velocity is retired across both stores and Store 1 uses isolated Shiprocket config only', async () => {
+  const fs = require('fs');
+  const path = require('path');
+  assert.equal(fs.existsSync(path.join(__dirname, '../server/services/velocityService.js')), false, 'velocityService.js must be deleted');
 
-  // Store 2 reports unconfigured and throws 403 on all Velocity operations
-  assert.equal(velocityService.isConfigured(2), false);
-  assert.equal(velocityService.isPickupConfigured(2), false);
-  assert.throws(() => velocityService.getPickupPincode(2), (e) => e.statusCode === 403);
-  await assert.rejects(() => velocityService.getAuthToken(2), (e) => e.statusCode === 403);
-  await assert.rejects(() => velocityService.checkServiceability({ to: '560001', storeId: 2 }), (e) => e.statusCode === 403);
-  await assert.rejects(() => velocityService.createForwardShipment({ order_id: 1, warehouse_id: 'w', length: 1, breadth: 1, height: 1, weight: 1 }, 2), (e) => e.statusCode === 403);
-  await assert.rejects(() => velocityService.trackShipment('AWB123', 2), (e) => e.statusCode === 403);
-  await assert.rejects(() => velocityService.cancelShipment('AWB123', 2), (e) => e.statusCode === 403);
-  await assert.rejects(() => velocityService.createReverseShipment({ order_id: 1 }, 2), (e) => e.statusCode === 403);
+  // Even when Store 2 Shiprocket creds exist, Store 1 stays unconfigured & disabled until explicit Store 1 setup
+  process.env.MARSHANS_SHIPROCKET_EMAIL = 'api@themarshans.shop';
+  process.env.MARSHANS_SHIPROCKET_PASSWORD = 'secret';
+  process.env.MARSHANS_SHIPROCKET_PICKUP_PINCODE = '500090';
+  delete process.env.CHIPAKK_SHIPROCKET_ENABLED;
+  delete process.env.CHIPAKK_SHIPROCKET_EMAIL;
+  delete process.env.CHIPAKK_SHIPROCKET_PASSWORD;
+  delete process.env.CHIPAKK_SHIPROCKET_PICKUP_PINCODE;
 
-  // Store 1 CHIPAKK continues operating on Velocity
-  assert.equal(velocityService.isConfigured(1), true);
-  assert.equal(velocityService.isPickupConfigured(1), true);
-  assert.equal(velocityService.getPickupPincode(1), '500001');
+  assert.equal(shiprocketService.getShiprocketConfig(2).configured, true);
+  assert.equal(shiprocketService.getShiprocketConfig(1).enabled, false);
+  assert.equal(shiprocketService.getShiprocketConfig(1).configured, false);
 
-  delete process.env.VELOCITY_USERNAME;
-  delete process.env.VELOCITY_PASSWORD;
-  delete process.env.MARSHANS_VELOCITY_USERNAME;
-  delete process.env.MARSHANS_VELOCITY_PASSWORD;
-  delete process.env.MARSHANS_PICKUP_PINCODE;
-  delete process.env.CHIPAKK_PICKUP_PINCODE;
+  const reqOut = await shiprocketService.createAdhocOrder({ order_number: 'CHP-1' }, { storeId: 1 });
+  assert.equal(reqOut.created, false);
+  assert.equal(reqOut.reason, 'shiprocket_disabled');
 });
 
 test('10. Store 2 serviceability & live tracking routes exclusively use Shiprocket (fail safely when unconfigured)', async () => {
@@ -840,7 +849,14 @@ test('12. Approved Customer Tariff (₹80 + ₹40) vs Actual Shiprocket Costs (�
         shipping_subsidy: 4100,
         total_price: 211900,
         payment_method: 'COD',
-        payment_status: 'pending'
+        payment_status: 'pending',
+        ready_to_ship_approved: 1,
+        ready_to_ship_approved_by: 'ops@themarshans.shop',
+        qc_passed: 1,
+        physically_packed: 1,
+        measurement_source: 'verified_physical',
+        verified_weight_grams: 500,
+        verified_dimensions_cm: JSON.stringify({ length: 18, breadth: 15, height: 15 })
       }]];
     }
     if (sql.includes('FROM order_items')) {
@@ -874,7 +890,12 @@ test('12. Approved Customer Tariff (₹80 + ₹40) vs Actual Shiprocket Costs (�
   assert.ok(persistedOrderInsert.params.includes(4900), 'Actual Shiprocket COD ₹49 (4900 paise) must be persisted');
   assert.ok(persistedOrderInsert.params.includes(4100), 'Total Marshans subsidy ₹41 (4100 paise) must be persisted');
 
-  // Verify Shiprocket COD collect amount matches exact customer charges (1999 + 80 + 40 = ₹2,119), NEVER ₹112/₹49
+  // Verify placement webhook does NOT prematurely dispatch before Ready to Ship approval
+  assert.equal(shiprocketOrderPayload, null);
+
+  // Verify Shiprocket COD collect amount upon Ready to Ship dispatch matches exact customer charges (1999 + 80 + 40 = ₹2,119), NEVER ₹112/₹49
+  const dispatchSubsidyRes = await magicCheckoutService.syncOrderToShiprocket({ orderId: 902, isCustomForge: false, forceDispatch: true });
+  assert.equal(dispatchSubsidyRes.created, true);
   assert.ok(shiprocketOrderPayload);
   assert.equal(shiprocketOrderPayload.payment_method, 'COD');
   assert.equal(shiprocketOrderPayload.sub_total, 1999);
@@ -1266,7 +1287,14 @@ test('19. Admin Shiprocket E2E ops (Ready-to-Ship gate, idempotent dispatch/AWB,
     awb_code: null,
     courier_name: null,
     shiprocket_status: null,
-    pickup_status: null
+    pickup_status: null,
+    ready_to_ship_approved: 0,
+    ready_to_ship_approved_by: null,
+    qc_passed: 0,
+    physically_packed: 0,
+    measurement_source: null,
+    verified_weight_grams: null,
+    verified_dimensions_cm: null
   };
 
   pool.execute = async (sql, params = []) => {
@@ -1360,8 +1388,15 @@ test('19. Admin Shiprocket E2E ops (Ready-to-Ship gate, idempotent dispatch/AWB,
   assert.equal(blockedRes.out.statusCode, 400);
   assert.equal(createOrderCalls, 0);
 
-  // Advance Custom Forge to ready_to_ship, then dispatch
+  // Advance Custom Forge to ready_to_ship (with verified Ready-to-Ship staff approval), then dispatch
   cfOrderState.production_status = 'ready_to_ship';
+  cfOrderState.ready_to_ship_approved = 1;
+  cfOrderState.ready_to_ship_approved_by = 'ops@themarshans.shop';
+  cfOrderState.qc_passed = 1;
+  cfOrderState.physically_packed = 1;
+  cfOrderState.measurement_source = 'verified_physical';
+  cfOrderState.verified_weight_grams = 1000;
+  cfOrderState.verified_dimensions_cm = JSON.stringify({ length: 22, breadth: 20, height: 22 });
   const disp1 = makeMockRes();
   await orderController.adminShiprocketDispatchHandler({ storeId: 2, params: { id: 'CF-MRSH-2026-OPS1' }, body: { is_custom_forge: true }, user: adminUser }, disp1, (e) => { throw e; });
   assert.equal(disp1.out.statusCode, 200);
@@ -1710,7 +1745,14 @@ test('24. Regression: custom_forge_order_status_history uses real column "note" 
         payment_method: 'ONLINE',
         payment_status: 'paid',
         production_status: 'ready_to_ship',
-        shiprocket_order_id: null
+        shiprocket_order_id: null,
+        ready_to_ship_approved: 1,
+        ready_to_ship_approved_by: 'ops@themarshans.shop',
+        qc_passed: 1,
+        physically_packed: 1,
+        measurement_source: 'verified_physical',
+        verified_weight_grams: 1000,
+        verified_dimensions_cm: JSON.stringify({ length: 22, breadth: 20, height: 22 })
       }]];
     }
     if (q.includes('FROM custom_forge_order_items')) {
@@ -1935,12 +1977,12 @@ test('25. MARSHANS_COD_CUSTOM_FORGE_ALLOWED=true enables Lady Justice COD within
   assert.equal(srCreateCalls, 0);
   assert.ok(insertedCfOrderParams && insertedCfOrderParams.includes('COD'));
 
-  // E. Admin advancing confirmed Custom Forge COD order to ready_to_ship triggers Shiprocket dispatch
+  // E. Advancing Custom Forge status alone without QC/physical packing/RTS approval MUST NOT auto-create Shiprocket shipments
   const customForgeService = require('../server/services/customForgeService');
   await customForgeService.updateCustomForgeOrderStatus(909, { status: 'ready_to_ship', note: 'QC passed' }, { role: 'admin', email: 'ops@themarshans.shop' });
   await new Promise((r) => setTimeout(r, 40));
   assert.equal(updatedProdStatus, 'ready_to_ship');
-  assert.equal(srCreateCalls, 1, 'Advancing confirmed COD Custom Forge order to ready_to_ship must trigger Shiprocket dispatch');
+  assert.equal(srCreateCalls, 0, 'Status update alone must NEVER bypass Ready to Ship physical approval to create a Shiprocket order');
 
   // Restore defaults
   delete process.env.MARSHANS_COD_CUSTOM_FORGE_ALLOWED;
@@ -2143,7 +2185,14 @@ test('26. Complete address transfer audit (Rahul synthetic data): Magic Checkout
         total_price: magicMode === 'COD' ? 381900 : 377900,
         payment_method: magicMode === 'COD' ? 'COD' : 'ONLINE',
         payment_status: magicMode === 'COD' ? 'pending' : 'paid',
-        production_status: 'ready_to_ship'
+        production_status: 'ready_to_ship',
+        ready_to_ship_approved: 1,
+        ready_to_ship_approved_by: 'ops@themarshans.shop',
+        qc_passed: 1,
+        physically_packed: 1,
+        measurement_source: 'verified_physical',
+        verified_weight_grams: 1000,
+        verified_dimensions_cm: JSON.stringify({ length: 22, breadth: 20, height: 22 })
       }]];
     }
     if (q.includes('FROM custom_forge_order_items')) {

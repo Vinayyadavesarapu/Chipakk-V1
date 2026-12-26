@@ -608,14 +608,19 @@
     const orderTotal = order.total_price_rupees ?? order.total_price ?? order.total_price_inr ?? order.total ?? 0;
     $("#trackModalTotal").textContent = formatPrice(orderTotal);
 
-    const courier = order.courier || order.courier_name || null;
-    const trackingNo = order.tracking_no || order.tracking_number || null;
+    const courier = order.courier_name || order.courier || null;
+    const trackingNo = order.awb_code || order.tracking_no || order.tracking_number || null;
 
     $("#trackModalCourier").textContent = courier || (trackingNo ? "Courier Partner" : "Standard Shipping (Awaiting Dispatch)");
     $("#trackModalTrackingNo").textContent = trackingNo || "Will be assigned once package is dispatched";
 
     const activitiesEl = $("#trackModalActivities");
+    const parcelsEl = $("#trackModalParcels");
     const liveLinkEl = $("#trackModalLiveLink");
+    if (parcelsEl) {
+      parcelsEl.style.display = "none";
+      parcelsEl.innerHTML = "";
+    }
     if (activitiesEl) {
       activitiesEl.style.display = "none";
       activitiesEl.innerHTML = "";
@@ -625,16 +630,26 @@
       liveLinkEl.innerHTML = "";
     }
 
-    if (order.id && trackingNo) {
+    if (order.id && (trackingNo || order.ready_to_ship_approved)) {
       const getTrackingFn = window.CHIPAKK?.getCustomerOrderTrackingApi || window.CHIPAKK?.api?.getOrderTracking;
       if (getTrackingFn) {
         getTrackingFn(order.id).then((tData) => {
           if (!tData) return;
           if (tData.courier) $("#trackModalCourier").textContent = tData.courier;
+          if (tData.awb_code || tData.tracking_no) $("#trackModalTrackingNo").textContent = tData.awb_code || tData.tracking_no;
           if (tData.current_status) $("#trackModalStatus").textContent = tData.current_status;
           if (tData.track_url && liveLinkEl) {
-            liveLinkEl.innerHTML = `<a href="${escapeAttr(tData.track_url)}" target="_blank" rel="noopener noreferrer" style="font-weight: 700; color: #2563eb; text-decoration: underline;">Track on Courier Website →</a>`;
+            liveLinkEl.innerHTML = `<a href="${escapeAttr(tData.track_url)}" target="_blank" rel="noopener noreferrer" style="font-weight: 700; color: #2563eb; text-decoration: underline;">Track on ${tData.carrier_provider === 'shiprocket' ? 'Shiprocket' : 'Courier Website'} →</a>`;
             liveLinkEl.style.display = "block";
+          }
+          if (Array.isArray(tData.parcels) && tData.parcels.length > 0 && parcelsEl) {
+            parcelsEl.innerHTML = `<div style="font-weight: 700; margin-bottom: 4px; color: #1e293b;">Shipments (${tData.parcels.length} parcel${tData.parcels.length > 1 ? 's' : ''}):</div>` +
+              tData.parcels.map((p) => {
+                const pAwb = p.awb_code ? ` · AWB: <code>${escapeHtml(p.awb_code)}</code>` : '';
+                const pLink = p.track_url ? ` <a href="${escapeAttr(p.track_url)}" target="_blank" rel="noopener noreferrer" style="color:#2563eb;font-weight:700;">Track ↗</a>` : '';
+                return `<div style="font-size:11px; padding:2px 0;">Parcel #${escapeHtml(p.parcel_index)} (${escapeHtml(p.courier_name || p.carrier_provider || 'Courier')})${pAwb} — <strong>${escapeHtml(p.shipment_status || 'PREPARING')}</strong>${pLink}</div>`;
+              }).join("");
+            parcelsEl.style.display = "block";
           }
           if (Array.isArray(tData.activities) && tData.activities.length > 0 && activitiesEl) {
             activitiesEl.innerHTML = `<div style="font-weight: 700; margin-bottom: 4px; color: #1e293b;">Tracking Milestones:</div>` +
@@ -1168,8 +1183,108 @@
      6. INIT ACCOUNT
      ========================================================= */
 
+  function initGuestTrackLookup() {
+    const form = $("#guestTrackForm");
+    if (!form) return;
+    const orderInput = $("#guestTrackOrderNum");
+    const tokenInput = $("#guestTrackToken");
+
+    const getStoredGuestToken = (num) => {
+      const clean = String(num || "").trim().toUpperCase();
+      if (!clean) return "";
+      try {
+        return window.sessionStorage?.getItem(`chipakk_guest_token_${clean}`) || "";
+      } catch (_) {
+        return "";
+      }
+    };
+
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const qOrder = (params.get("track") || params.get("orderNumber") || "").trim().toUpperCase();
+      const qTok = (params.get("guestToken") || params.get("guest_order_token") || "").trim();
+      if (qOrder && orderInput) orderInput.value = qOrder;
+      if (qTok && qOrder) {
+        try { window.sessionStorage?.setItem(`chipakk_guest_token_${qOrder}`, qTok); } catch (_) {}
+        if (window.history?.replaceState) {
+          params.delete("guestToken");
+          params.delete("guest_order_token");
+          const cleanQs = params.toString();
+          window.history.replaceState({}, document.title, window.location.pathname + (cleanQs ? `?${cleanQs}` : ""));
+        }
+      }
+      if (tokenInput && qOrder) {
+        tokenInput.value = qTok || getStoredGuestToken(qOrder);
+      }
+    } catch (_) {}
+
+    orderInput?.addEventListener("input", () => {
+      if (tokenInput && !tokenInput.value) {
+        const stored = getStoredGuestToken(orderInput.value);
+        if (stored) tokenInput.value = stored;
+      }
+    });
+
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const orderNum = (orderInput?.value || "").trim().toUpperCase();
+      const guestToken = (tokenInput?.value || "").trim() || getStoredGuestToken(orderNum);
+      const errEl = $("#guestTrackError");
+      const resEl = $("#guestTrackResult");
+      const btn = $("#guestTrackSubmitBtn");
+      if (errEl) { errEl.style.display = "none"; errEl.textContent = ""; }
+      if (!orderNum || !guestToken) {
+        if (errEl) {
+          errEl.textContent = "A verified order tracking token or signed-in CHIPAKK account is required to view order details.";
+          errEl.style.display = "block";
+        }
+        return;
+      }
+      if (btn) { btn.disabled = true; btn.textContent = "Checking..."; }
+      try {
+        const apiBase = window.CHIPAKK?.api?.getApiBaseUrl ? window.CHIPAKK.api.getApiBaseUrl() : "https://api.chipakk.shop/api";
+        const resp = await fetch(`${apiBase}/orders/track`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Store-ID": "1",
+            "X-Guest-Order-Token": guestToken
+          },
+          body: JSON.stringify({ order_number: orderNum })
+        });
+        const json = await resp.json().catch(() => ({}));
+        if (!resp.ok || !json.success || !json.data) {
+          throw new Error(json?.error?.message || json?.error || "Unable to verify order details.");
+        }
+        const d = json.data;
+        const awb = d.awb_code || d.tracking_no || "Pending dispatch";
+        const trackLink = d.track_url ? `<a href="${escapeAttr(d.track_url)}" target="_blank" rel="noopener noreferrer" style="color:#2563eb;font-weight:700;">Track Live ↗</a>` : "";
+        const parcelsHtml = Array.isArray(d.parcels) && d.parcels.length > 0
+          ? `<div style="margin-top:6px;">${d.parcels.map((p) => `<div>Parcel #${escapeHtml(p.parcel_index)}: ${escapeHtml(p.courier_name || p.carrier_provider || "Courier")} · AWB ${escapeHtml(p.awb_code || "Pending")} (${escapeHtml(p.shipment_status || "-")})</div>`).join("")}</div>`
+          : "";
+        if (resEl) {
+          resEl.innerHTML = `
+            <div><strong>Order:</strong> ${escapeHtml(d.order_number)} · <strong>Status:</strong> ${escapeHtml(String(d.current_status || d.fulfillment_status || "").toUpperCase())}</div>
+            <div><strong>Carrier:</strong> ${escapeHtml(d.courier || d.carrier_provider || "CHIPAKK Logistics")} · <strong>AWB:</strong> <code>${escapeHtml(awb)}</code> ${trackLink}</div>
+            ${d.pickup_scheduled_date ? `<div><strong>Pickup Scheduled:</strong> ${escapeHtml(String(d.pickup_scheduled_date).slice(0, 10))}</div>` : ""}
+            ${parcelsHtml}
+          `;
+          resEl.style.display = "block";
+        }
+      } catch (err) {
+        if (errEl) {
+          errEl.textContent = err.message || "Tracking lookup failed.";
+          errEl.style.display = "block";
+        }
+      } finally {
+        if (btn) { btn.disabled = false; btn.textContent = "Track Order →"; }
+      }
+    });
+  }
+
   function initAccount() {
     initAuthForms();
+    initGuestTrackLookup();
     // The page content depends on whether a customer is signed in: hold the loader until the
     // first auth state is known (success or failure), then release.
     const releaseLoader = loader.hold("account-auth");

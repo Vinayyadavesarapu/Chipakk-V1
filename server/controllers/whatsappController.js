@@ -174,6 +174,51 @@ const handleWhatsAppWebhookHandler = async (req, res) => {
   }
 };
 
+/**
+ * GET /api/whatsapp/chipakk/webhook & POST /api/whatsapp/chipakk/webhook (Store ID 1 only)
+ */
+const verifyChipakkWhatsAppWebhookHandler = (req, res) => {
+  const mode = req.query?.['hub.mode'] ?? req.query?.hub?.mode;
+  const verifyToken = req.query?.['hub.verify_token'] ?? req.query?.hub?.verify_token;
+  const challenge = req.query?.['hub.challenge'] ?? req.query?.hub?.challenge;
+
+  const result = verifyWebhookChallenge({ mode, verifyToken, challenge, storeId: 1 });
+  if (!result.ok) {
+    return sendError(res, result.message, result.statusCode, { code: result.code });
+  }
+  return res.status(200).type('text/plain').send(result.challenge);
+};
+
+const handleChipakkWhatsAppWebhookHandler = async (req, res) => {
+  try {
+    const signatureHeader = req.headers['x-hub-signature-256'];
+    const rawBody = req.rawBody;
+
+    const sigCheck = verifyWebhookSignature({ rawBody, signatureHeader, storeId: 1 });
+    if (!sigCheck.valid) {
+      return sendError(res, sigCheck.message, sigCheck.statusCode, { code: sigCheck.code });
+    }
+
+    let payload;
+    try {
+      payload = JSON.parse(rawBody);
+    } catch (_) {
+      return sendError(res, 'Malformed JSON payload.', 400);
+    }
+
+    const summary = await handleWebhookEvent({ payload, storeId: 1 });
+    return res.status(200).json({
+      success: true,
+      received: true,
+      data: summary,
+      timestamp: new Date().toISOString()
+    });
+  } catch (error) {
+    console.error('[CHIPAKK WhatsApp Webhook] Unexpected handler error:', error.message);
+    return sendError(res, 'Failed to process WhatsApp webhook event', 500);
+  }
+};
+
 // Bounded rate limiter for internal Admin QA test sends (max 10 per 15 min per actor)
 const qaRateBuckets = new Map();
 function checkQaTestRateLimit(actorKey) {
@@ -318,6 +363,8 @@ module.exports = {
   processDueFeedbackHandler,
   verifyWhatsAppWebhookHandler,
   handleWhatsAppWebhookHandler,
+  verifyChipakkWhatsAppWebhookHandler,
+  handleChipakkWhatsAppWebhookHandler,
   adminWhatsAppOptOutHandler,
   adminWhatsAppQaTestSendHandler,
   adminWhatsAppQaLogsHandler

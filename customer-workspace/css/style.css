@@ -552,10 +552,6 @@ input:focus-visible {
   height: 32px;
 }
 
-.hamburger {
-  display: none;
-}
-
 .mobile-only {
   display: none;
 }
@@ -2414,7 +2410,6 @@ input:focus-visible {
 @media (max-width: 1024px) {
   .main-nav { display: none; }
   .header-search-inline { width: 200px; }
-  .hamburger { display: inline-flex; }
 
   .hero-inner { grid-template-columns: 1fr; }
   .hero-visual { min-height: 380px; order: -1; }
@@ -2456,17 +2451,6 @@ input:focus-visible {
     height: var(--header-h);
     padding: 0 16px;
     gap: 0;
-  }
-
-  .hamburger {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    width: 42px;
-    height: 42px;
-    flex-shrink: 0;
-    z-index: 20;
-    margin: 0;
   }
 
   .logo-link {
@@ -2641,14 +2625,14 @@ input:focus-visible {
 @media (max-width: 430px) {
   .header-inner { padding: 0 12px; }
   .logo-link img { height: 36px; max-width: 125px; }
-  .hamburger, .btn-account-nav, #cartBtn { width: 40px; height: 40px; }
+  .btn-account-nav, #cartBtn { width: 40px; height: 40px; }
   .header-actions { gap: 6px; }
 }
 
 /* ---- 390px (Standard iPhone) & 375px (Compact Mobile) ---- */
 @media (max-width: 390px) {
   .header-inner { padding: 0 10px; }
-  .hamburger, .btn-account-nav, #cartBtn { width: 38px; height: 38px; }
+  .btn-account-nav, #cartBtn { width: 38px; height: 38px; }
   .logo-link img { height: 32px; max-width: 110px; }
   .header-actions { gap: 6px; }
   .hero-title { font-size: 34px; }
@@ -2663,7 +2647,7 @@ input:focus-visible {
 @media (max-width: 360px) {
   .header-inner { gap: 0; padding: 0 8px; }
   .logo-link img { height: 30px; max-width: 95px; }
-  .hamburger, .btn-account-nav, #cartBtn { width: 36px; height: 36px; }
+  .btn-account-nav, #cartBtn { width: 36px; height: 36px; }
   .products-grid { grid-template-columns: repeat(2, 1fr); gap: 8px; }
 }
 

@@ -94,6 +94,22 @@ const {
   updateStoreShippingConfigHandler
 } = require('../controllers/shippingController');
 const {
+  getLogisticsOverviewHandler,
+  getStoreLogisticsSettingsHandler,
+  updateStoreLogisticsSettingsHandler,
+  getPackagingProfilesHandler,
+  approveReadyToShipHandler,
+  runFulfillmentJobHandler,
+  reconcileFulfillmentJobHandler,
+  recoverExpiredJobsHandler,
+  createPickupBatchHandler,
+  generateShipmentDocumentHandler,
+  getNdrShipmentsHandler,
+  submitNdrActionHandler,
+  createReturnShipmentHandler,
+  getWalletSummaryHandler
+} = require('../controllers/fulfillmentController');
+const {
   getMaterialsHandler,
   getMaterialByIdHandler,
   createMaterialHandler,
@@ -200,6 +216,20 @@ router.patch('/reviews/:id/status', updateReviewHandler);
 // Consolidated Store Shipping Management
 router.get('/shipping/config', getStoreShippingConfigHandler);
 router.put('/shipping/config', updateStoreShippingConfigHandler);
+router.get('/logistics/overview', getLogisticsOverviewHandler);
+router.get('/logistics/settings', getStoreLogisticsSettingsHandler);
+router.put('/logistics/settings', updateStoreLogisticsSettingsHandler);
+router.get('/logistics/packaging-profiles', getPackagingProfilesHandler);
+router.post('/logistics/ready-to-ship', approveReadyToShipHandler);
+router.post('/logistics/jobs/recover-expired', recoverExpiredJobsHandler);
+router.post('/logistics/jobs/:jobId/run', runFulfillmentJobHandler);
+router.post('/logistics/jobs/:jobId/reconcile', reconcileFulfillmentJobHandler);
+router.post('/logistics/pickup-batches', createPickupBatchHandler);
+router.post('/logistics/shipments/:id/:docType(label|invoice)', generateShipmentDocumentHandler);
+router.get('/logistics/ndr', getNdrShipmentsHandler);
+router.post('/logistics/ndr/:awb/action', submitNdrActionHandler);
+router.post('/logistics/returns', createReturnShipmentHandler);
+router.get('/logistics/wallet', getWalletSummaryHandler);
 router.get('/shipping-rules', getShippingRulesHandler);
 router.get('/shipping-rules/:id', getShippingRuleByIdHandler);
 router.post('/shipping-rules', createShippingRuleHandler);

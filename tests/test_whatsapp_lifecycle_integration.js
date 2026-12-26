@@ -459,7 +459,7 @@ async function runTestSuite() {
           order: ord,
           orderId: 401,
           storeId: 2,
-          trackingInfo: { courier: 'Velocity', tracking_no: 'TRK100' }
+          trackingInfo: { courier: 'Delhivery Air', tracking_no: 'TRK100' }
         });
         assert.strictEqual(res.success, true);
         assert.strictEqual(res.status, 'gated');
@@ -1011,6 +1011,119 @@ async function runTestSuite() {
       assert.strictEqual(chipakkSummary.enabled, false);
       assert.strictEqual(chipakkSummary.credentials_configured, false);
       assert.strictEqual(chipakkSummary.sending_active, false);
+    });
+
+    await asyncCheck('9.3b Store 1 WhatsApp reconciles 5/5/6/4/2 params when reusing approved Marshans templates and blocks WABA mismatch', async () => {
+      process.env.CHIPAKK_WHATSAPP_TEMPLATE_ORDER_CONFIRMATION = 'marshans_order_confirmation';
+      process.env.CHIPAKK_WHATSAPP_TEMPLATE_SHIPPING_UPDATE = 'marshans_shipping_update';
+      process.env.CHIPAKK_WHATSAPP_TEMPLATE_OUT_FOR_DELIVERY = 'marshans_out_for_delivery';
+      process.env.CHIPAKK_WHATSAPP_TEMPLATE_ORDER_DELIVERED = 'marshans_order_delivered';
+      process.env.CHIPAKK_WHATSAPP_TEMPLATE_CUSTOMER_FEEDBACK = 'marshans_customer_feedback';
+
+      const chpOrder = {
+        id: 8801,
+        store_id: 1,
+        order_number: 'CHP-WA-8801',
+        customer_name: 'Kiran Nair',
+        customer_phone: '9876543210',
+        total_price: 349, // Store 1 whole rupees
+        payment_method: 'ONLINE',
+        payment_status: 'paid',
+        items: [{ product_name: 'Holo Anime Pack', quantity: 2 }]
+      };
+
+      const pConf = whatsappService.buildTemplateBodyParameters(
+        whatsappService.EVENT_TYPES.ORDER_CONFIRMATION, chpOrder, false, {}, 1
+      );
+      assert.strictEqual(pConf.length, 5);
+      assert.strictEqual(pConf[0].text, 'Kiran Nair');
+      assert.strictEqual(pConf[1].text, 'CHP-WA-8801');
+      assert.strictEqual(pConf[2].text, 'Holo Anime Pack x2');
+      assert.strictEqual(pConf[3].text, '₹349');
+      assert.strictEqual(pConf[4].text, 'Paid');
+
+      const pShip = whatsappService.buildTemplateBodyParameters(
+        whatsappService.EVENT_TYPES.SHIPPING_UPDATE, chpOrder, false,
+        { courier: 'Delhivery', tracking_no: 'SR1234567' }, 1
+      );
+      assert.strictEqual(pShip.length, 5);
+      assert.strictEqual(pShip[4].text, 'https://shiprocket.co/tracking/SR1234567');
+
+      const pOfd = whatsappService.buildTemplateBodyParameters(
+        whatsappService.EVENT_TYPES.OUT_FOR_DELIVERY, chpOrder, false,
+        { courier: 'Delhivery', tracking_no: 'SR1234567', expected_delivery: '28 Dec 2026' }, 1
+      );
+      assert.strictEqual(pOfd.length, 6);
+      assert.strictEqual(pOfd[5].text, 'https://shiprocket.co/tracking/SR1234567');
+
+      const pDeliv = whatsappService.buildTemplateBodyParameters(
+        whatsappService.EVENT_TYPES.ORDER_DELIVERED, chpOrder, false,
+        { delivery_date: '29 Dec 2026' }, 1
+      );
+      assert.strictEqual(pDeliv.length, 4);
+      assert.strictEqual(pDeliv[2].text, 'Holo Anime Pack x2');
+
+      const pFb = whatsappService.buildTemplateBodyParameters(
+        whatsappService.EVENT_TYPES.CUSTOMER_FEEDBACK, chpOrder, false, {}, 1
+      );
+      assert.strictEqual(pFb.length, 2);
+
+      // WABA mismatch blocks Store 1 marshans_* reuse safely without calling Meta
+      process.env.CHIPAKK_WHATSAPP_ENABLED = 'true';
+      process.env.CHIPAKK_WHATSAPP_ORDER_CONFIRMATION_ENABLED = 'true';
+      process.env.CHIPAKK_WHATSAPP_TEMPLATE_APPROVAL_STATUS = 'APPROVED';
+      process.env.CHIPAKK_WHATSAPP_PHONE_NUMBER_ID = '999888777';
+      process.env.CHIPAKK_WHATSAPP_ACCESS_TOKEN = 'chp_tok';
+      process.env.CHIPAKK_WHATSAPP_WABA_ID = '1111111111111111';
+      process.env.MARSHANS_WHATSAPP_WABA_ID = '2546993972470762';
+      process.env.CHIPAKK_WHATSAPP_ACTIVATION_CUTOFF_AT = '2026-12-26T00:00:00Z';
+
+      const { pool: lifecyclePool } = require('../server/config/database');
+      const prevPoolExec = lifecyclePool.execute;
+      lifecyclePool.execute = async (sql) => {
+        const q = String(sql);
+        if (q.includes('INFORMATION_SCHEMA.TABLES')) {
+          return [[{ TABLE_NAME: 'whatsapp_consent_events' }, { TABLE_NAME: 'whatsapp_phone_preferences' }]];
+        }
+        if (q.includes('INFORMATION_SCHEMA.COLUMNS')) {
+          return [[
+            { COLUMN_NAME: 'whatsapp_opt_in' }, { COLUMN_NAME: 'whatsapp_feedback_opt_in' },
+            { COLUMN_NAME: 'whatsapp_consent_phone' }, { COLUMN_NAME: 'whatsapp_consent_at' },
+            { COLUMN_NAME: 'whatsapp_consent_source' }, { COLUMN_NAME: 'whatsapp_consent_version' }
+          ]];
+        }
+        if (q.includes('SELECT id, store_id, customer_id, whatsapp_opt_in')) {
+          return [[{
+            ...chpOrder,
+            whatsapp_opt_in: 1,
+            whatsapp_feedback_opt_in: 0,
+            whatsapp_consent_phone: '919876543210',
+            whatsapp_consent_at: new Date(),
+            whatsapp_consent_source: 'store1_retail_api',
+            whatsapp_consent_version: 'mrsh_wa_tx_v1_2026_12',
+            created_at: new Date()
+          }]];
+        }
+        return [[]];
+      };
+
+      let metaCalls = 0;
+      whatsappService.setMetaApiTransportForTest(async () => {
+        metaCalls++;
+        return { statusCode: 200, body: { messages: [{ id: 'wamid.should_block' }] } };
+      });
+      try {
+        const mismatchRes = await whatsappService.notifyOrderConfirmation({
+          order: { ...chpOrder, whatsapp_opt_in: 1, whatsapp_consent_phone: '919876543210', whatsapp_consent_at: new Date(), created_at: new Date() },
+          orderId: 8801,
+          storeId: 1
+        });
+        assert.strictEqual(mismatchRes.reason, 'TEMPLATE_WABA_MISMATCH');
+        assert.strictEqual(metaCalls, 0);
+      } finally {
+        lifecyclePool.execute = prevPoolExec;
+        whatsappService.setMetaApiTransportForTest(null);
+      }
     });
 
     await asyncCheck('9.4 Disabled production config suppresses ALL Meta API calls across all 5 Store 2 events & Store 1', async () => {

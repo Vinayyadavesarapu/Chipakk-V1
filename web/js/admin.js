@@ -1213,8 +1213,8 @@ function updateCustomForgeNavBadge(count) {
 }
 
 async function checkCustomForgeUnreadCount() {
-    if (apiClient.getActiveStoreId() !== 2) {
-        updateCustomForgeNavBadge(0);
+    if (apiClient.getActiveStoreId() !== 2 || isLocalDevPreviewActive) {
+        updateCustomForgeNavBadge(isLocalDevPreviewActive && apiClient.getActiveStoreId() === 2 ? customForgeOrders.length : 0);
         return;
     }
     try {
@@ -1975,8 +1975,9 @@ function initDashboard() {
     updateStoreSwitcherUI(activeStoreId, { switchTab: false });
     // 4. restoreInitialTab()
     restoreInitialTab();
-    // 5. Initial dashboard state sync
+    // 5. Initial dashboard state sync + logistics workspace hydration
     updateState();
+    refreshLogisticsWorkspaceFromAPI();
 }
 
 const MARSHANS_ONLY_TABS = ['tab-custom-forge', 'tab-materials', 'tab-inventory', 'tab-finishing', 'tab-production-jobs', 'tab-custom-requests'];
@@ -2062,6 +2063,8 @@ function switchAdminTab(targetSecId, options = {}) {
         refreshCustomForgeProductFromAPI().catch(err => console.error('[switchAdminTab tab-custom-forge product]', err));
     } else if (finalTabId === 'tab-orders') {
         refreshOrdersFromAPI();
+    } else if (finalTabId === 'tab-shipping') {
+        refreshLogisticsWorkspaceFromAPI();
     } else if (finalTabId === 'tab-products') {
         refreshProductsFromAPI().catch(err => console.error('[switchAdminTab tab-products]', err));
     } else if (finalTabId === 'tab-categories') {
@@ -2336,6 +2339,7 @@ async function switchActiveStore(targetStoreId) {
     if (isLocalDevPreviewActive) {
         seedLocalDevPreviewData(numericId);
         updateState();
+        refreshLogisticsWorkspaceFromAPI();
         showToast(`Switched active preview context to ${numericId === 2 ? 'THE MARSHANS (3D Printing)' : 'CHIPAKK (Stickers & Merch)'}`);
         return;
     }
@@ -2382,6 +2386,7 @@ async function switchActiveStore(targetStoreId) {
             numericId === 2 ? refreshFinishingFromAPI() : Promise.resolve(),
             refreshReviewsFromAPI(),
             refreshShippingRulesFromAPI(),
+            typeof refreshLogisticsWorkspaceFromAPI === 'function' ? refreshLogisticsWorkspaceFromAPI() : Promise.resolve(),
             refreshStoreBuilderFromAPI(),
             refreshEventsFromAPI(),
             refreshCouponsFromAPI()
@@ -4186,6 +4191,9 @@ async function openOrderDetailModal(orderId) {
 
     if (o) renderOrderDetailModalContent(o);
     modal.style.display = 'flex';
+    if (isLocalDevPreviewActive && isLocalDevHost()) {
+        return;
+    }
 
     // Fetch fresh database order details including line items, images, tracking & breakdown
     try {
@@ -4295,10 +4303,7 @@ function bindShiprocketAndRefundControls({ prefix, order, isCustomForge, activeS
     const panel = document.getElementById(`${prefix}-shiprocket-ops-panel`);
     if (!panel) return;
 
-    if (!isCustomForge && parseInt(activeStoreId, 10) !== 2) {
-        panel.style.display = 'none';
-        return;
-    }
+    // Show unified Ready to Ship + Logistics panel for BOTH Store 1 (CHIPAKK) & Store 2 (THE MARSHANS)
     panel.style.display = 'block';
 
     const statusBadge = document.getElementById(`${prefix}-sr-status-badge`);
@@ -4309,9 +4314,10 @@ function bindShiprocketAndRefundControls({ prefix, order, isCustomForge, activeS
     const srShipmentId = order.shiprocket_shipment_id || null;
     const awb = order.awb_code || order.tracking_no || null;
     const courier = order.courier_name || order.courier || null;
-    const srStatus = order.shiprocket_status || (srOrderId ? 'CREATED (AWAITING AWB/PICKUP)' : 'NOT SYNCED');
+    const srStatus = order.shiprocket_status || (srOrderId ? 'CREATED (AWAITING AWB/PICKUP)' : (order.ready_to_ship_approved ? 'READY TO SHIP APPROVED' : 'AWAITING READY TO SHIP'));
     const pickupStatus = order.pickup_status || (srShipmentId ? 'not_scheduled' : '-');
     const pickupDate = order.pickup_scheduled_date || order.ship_date || '-';
+    const isRtsApproved = Boolean(Number(order.ready_to_ship_approved) === 1 || order.ready_to_ship_approved === true);
 
     if (statusBadge) {
         statusBadge.textContent = String(srStatus).replace(/_/g, ' ').toUpperCase();
@@ -4320,7 +4326,15 @@ function bindShiprocketAndRefundControls({ prefix, order, isCustomForge, activeS
     }
 
     if (metaGrid) {
+        const verifiedDims = typeof order.verified_dimensions_cm === 'string'
+            ? (() => { try { return JSON.parse(order.verified_dimensions_cm); } catch (_) { return null; } })()
+            : order.verified_dimensions_cm;
+        const verifiedMeta = isRtsApproved
+            ? `✅ ${escapeHtml(order.ready_to_ship_approved_by || 'Staff')} (${escapeHtml(order.verified_weight_grams || '-')}g · ${verifiedDims ? `${verifiedDims.length}x${verifiedDims.breadth}x${verifiedDims.height}cm` : '-'})`
+            : 'Pending QC + Physical Packing';
         metaGrid.innerHTML = `
+            <div><strong>Ready to Ship:</strong> ${verifiedMeta}</div>
+            <div><strong>Provider:</strong> ${escapeHtml((order.carrier_provider || 'shiprocket').toUpperCase())}</div>
             <div><strong>SR Order ID:</strong> <span style="font-family:monospace;">${escapeHtml(srOrderId || '-')}</span></div>
             <div><strong>Shipment ID:</strong> <span style="font-family:monospace;">${escapeHtml(srShipmentId || '-')}</span></div>
             <div><strong>AWB Code:</strong> <span style="font-family:monospace;">${escapeHtml(awb || 'Not Assigned')}</span></div>
@@ -4330,12 +4344,99 @@ function bindShiprocketAndRefundControls({ prefix, order, isCustomForge, activeS
         `;
     }
 
+    // Unified Ready to Ship Approval & Physical Measurement Box
+    let rtsBox = document.getElementById(`${prefix}-rts-approval-box`);
+    if (!rtsBox) {
+        rtsBox = document.createElement('div');
+        rtsBox.id = `${prefix}-rts-approval-box`;
+        rtsBox.style.cssText = 'margin:10px 0; padding:10px; background:#fff; border:1px solid #cbd5e1; border-radius:6px;';
+        metaGrid?.insertAdjacentElement('afterend', rtsBox);
+    }
+
+    if (isRtsApproved) {
+        rtsBox.innerHTML = `<div style="font-size:0.78rem; color:#166534; font-weight:700;">✅ Ready to Ship Verified &amp; Approved — Physical weight &amp; dimensions locked for dispatch.</div>`;
+    } else if (payStatusLower === 'failed' || payStatusLower === 'refunded') {
+        rtsBox.innerHTML = `<div style="font-size:0.78rem; color:#991b1b; font-weight:700;">⚠️ Payment is '${escapeHtml(payStatusLower)}' — shipment approval blocked.</div>`;
+    } else {
+        const profiles = Array.isArray(window.__logisticsPackagingProfiles) ? window.__logisticsPackagingProfiles : [];
+        const profOpts = ['<option value="">Select Preset (ESTIMATED only — weigh physically below)</option>']
+            .concat(profiles.map((p) => `<option value="${escapeHtml(p.id)}" data-w="${escapeHtml(p.default_total_weight_grams)}" data-l="${escapeHtml(p.length_cm)}" data-b="${escapeHtml(p.breadth_cm)}" data-h="${escapeHtml(p.height_cm)}">${escapeHtml(p.name)} [EST: ${escapeHtml(p.default_total_weight_grams)}g · ${escapeHtml(p.length_cm)}x${escapeHtml(p.breadth_cm)}x${escapeHtml(p.height_cm)}cm]</option>`))
+            .join('');
+        rtsBox.innerHTML = `
+            <div style="font-size:0.76rem; font-weight:900; text-transform:uppercase; margin-bottom:6px;">Physical Packing &amp; Ready-to-Ship Approval</div>
+            <div style="margin-bottom:6px;">
+                <select id="${prefix}-rts-profile" class="retro-input" style="width:100%; padding:4px 6px; font-size:0.74rem;">${profOpts}</select>
+            </div>
+            <div style="display:grid; grid-template-columns:repeat(auto-fit,minmax(85px,1fr)); gap:6px; margin-bottom:8px;">
+                <label style="font-size:0.7rem; font-weight:700;">Wt (g)<input type="number" id="${prefix}-rts-w" class="retro-input" value="500" min="10" style="width:100%; padding:4px;" /></label>
+                <label style="font-size:0.7rem; font-weight:700;">L (cm)<input type="number" id="${prefix}-rts-l" class="retro-input" value="18" min="1" step="0.1" style="width:100%; padding:4px;" /></label>
+                <label style="font-size:0.7rem; font-weight:700;">B (cm)<input type="number" id="${prefix}-rts-b" class="retro-input" value="15" min="1" step="0.1" style="width:100%; padding:4px;" /></label>
+                <label style="font-size:0.7rem; font-weight:700;">H (cm)<input type="number" id="${prefix}-rts-h" class="retro-input" value="15" min="1" step="0.1" style="width:100%; padding:4px;" /></label>
+                <label style="font-size:0.7rem; font-weight:700;">Parcels<input type="number" id="${prefix}-rts-parcels" class="retro-input" value="1" min="1" max="10" style="width:100%; padding:4px;" /></label>
+            </div>
+            <div style="display:flex; flex-direction:column; gap:4px; font-size:0.74rem; margin-bottom:8px;">
+                <label><input type="checkbox" id="${prefix}-rts-qc" /> QC Passed (product inspected)</label>
+                <label><input type="checkbox" id="${prefix}-rts-packed" /> Physically Packed in protective parcel</label>
+                <label><input type="checkbox" id="${prefix}-rts-measured" /> <strong>Verified physical measurements</strong> (weighed &amp; measured after packing — not estimated preset)</label>
+            </div>
+            <button type="button" id="${prefix}-rts-approve-btn" class="retro-btn" style="padding:6px 12px; font-size:0.76rem; background:#15803d; color:#fff; width:100%;">✅ READY TO SHIP (APPROVE)</button>
+        `;
+        const profSel = document.getElementById(`${prefix}-rts-profile`);
+        profSel?.addEventListener('change', () => {
+            const opt = profSel.options[profSel.selectedIndex];
+            if (opt && opt.value) {
+                const wEl = document.getElementById(`${prefix}-rts-w`);
+                const lEl = document.getElementById(`${prefix}-rts-l`);
+                const bEl = document.getElementById(`${prefix}-rts-b`);
+                const hEl = document.getElementById(`${prefix}-rts-h`);
+                if (wEl) wEl.value = opt.getAttribute('data-w') || '500';
+                if (lEl) lEl.value = opt.getAttribute('data-l') || '18';
+                if (bEl) bEl.value = opt.getAttribute('data-b') || '15';
+                if (hEl) hEl.value = opt.getAttribute('data-h') || '15';
+            }
+        });
+        const approveBtn = document.getElementById(`${prefix}-rts-approve-btn`);
+        approveBtn?.addEventListener('click', async () => {
+            const qc = document.getElementById(`${prefix}-rts-qc`)?.checked;
+            const pk = document.getElementById(`${prefix}-rts-packed`)?.checked;
+            const ms = document.getElementById(`${prefix}-rts-measured`)?.checked;
+            if (!qc || !pk || !ms) {
+                showToast('Confirm QC passed, physically packed, and physically measured checkboxes before approving Ready to Ship.', 'error');
+                return;
+            }
+            await runAdminOrderAction(
+                approveBtn,
+                '/admin/logistics/ready-to-ship',
+                {
+                    order_id: order.id || order.order_id,
+                    is_custom_forge: isCustomForge,
+                    qc_passed: true,
+                    physically_packed: true,
+                    measurement_source: 'verified_physical',
+                    weight_grams: parseInt(document.getElementById(`${prefix}-rts-w`)?.value || '0', 10),
+                    length_cm: Number(document.getElementById(`${prefix}-rts-l`)?.value || 0),
+                    breadth_cm: Number(document.getElementById(`${prefix}-rts-b`)?.value || 0),
+                    height_cm: Number(document.getElementById(`${prefix}-rts-h`)?.value || 0),
+                    packaging_profile_id: profSel?.value ? parseInt(profSel.value, 10) : null,
+                    parcel_count: parseInt(document.getElementById(`${prefix}-rts-parcels`)?.value || '1', 10)
+                },
+                (d) => `Ready to Ship approved (${d?.parcel_count || 1} parcel(s))`,
+                () => {
+                    if (typeof refreshLogisticsWorkspaceFromAPI === 'function') refreshLogisticsWorkspaceFromAPI();
+                    if (typeof onRefresh === 'function') onRefresh();
+                }
+            );
+        });
+    }
+
     const cfProdStatus = String(order.production_status || '').toLowerCase();
     const isCfReady = !isCustomForge || ['ready_to_ship', 'shipped', 'delivered'].includes(cfProdStatus);
     if (gateNote) {
-        if (!isCfReady && !srOrderId) {
+        if (!isRtsApproved && !srOrderId) {
             gateNote.style.display = 'block';
-            gateNote.textContent = `Custom Forge protection: Order is currently in '${cfProdStatus || 'order_placed'}'. Advance status to READY TO SHIP after QC before dispatching to Shiprocket.`;
+            gateNote.textContent = isCustomForge && !isCfReady
+                ? `Custom Forge protection: Order is at '${cfProdStatus || 'order_placed'}'. Advance to READY TO SHIP + confirm verified packing measurements above.`
+                : 'Shipment gate: Order requires Ready to Ship approval above before any courier shipment can be created.';
         } else {
             gateNote.style.display = 'none';
         }
@@ -4352,7 +4453,7 @@ function bindShiprocketAndRefundControls({ prefix, order, isCustomForge, activeS
     const manifestLink = document.getElementById(`${prefix}-sr-manifest-link`);
 
     if (dispatchBtn) {
-        dispatchBtn.disabled = Boolean(srOrderId) || !isCfReady || payStatusLower === 'refunded';
+        dispatchBtn.disabled = Boolean(srOrderId) || !isRtsApproved || !isCfReady || payStatusLower === 'refunded';
         dispatchBtn.onclick = () => runAdminOrderAction(
             dispatchBtn,
             `${apiPrefix}/shiprocket-dispatch`,
@@ -6153,15 +6254,51 @@ function renderCustomForgeTable() {
 
 async function openCustomForgeDetailModal(orderId) {
     try {
-        const res = await apiClient.get(`/admin/custom-forge/orders/${orderId}`);
-        const order = res?.data?.order || (res?.data?.id ? res.data : null) || res?.order || (res?.id ? res : null);
+        let order = null;
+        if (isLocalDevPreviewActive && isLocalDevHost()) {
+            const match = (customForgeOrders || []).find(
+                (c) => String(c.id) === String(orderId) || String(c.order_number) === String(orderId)
+            );
+            if (match) {
+                order = {
+                    ...match,
+                    customer_email: match.customer_email || 'collector@example.com',
+                    payment_method: match.payment_method || 'PREPAID',
+                    subtotal: match.total_amount_paise || 289900,
+                    shipping_charge: 8000,
+                    total_price: (match.total_amount_paise || 289900) + 8000,
+                    shipping_address: match.shipping_address || {
+                        recipient_name: match.customer_name,
+                        recipient_phone: match.customer_phone,
+                        address_line1: '14 Banjara Hills',
+                        city: 'Hyderabad',
+                        state: 'Telangana',
+                        pincode: '500034'
+                    },
+                    items: [{
+                        variant_name: match.size_label,
+                        size_label_snapshot: match.size_label,
+                        height_mm: String(match.size_label || '').includes('2') ? 610 : 457,
+                        custom_mode: match.custom_mode_enabled ? 1 : 0,
+                        customization: {
+                            engraved_name: match.engraved_name || '',
+                            second_name: match.engraved_second_name || '',
+                            finish_name: match.nameplate_material || 'Brass Gold'
+                        }
+                    }]
+                };
+            }
+        } else {
+            const res = await apiClient.get(`/admin/custom-forge/orders/${orderId}`);
+            order = res?.data?.order || (res?.data?.id ? res.data : null) || res?.order || (res?.id ? res : null);
+        }
         if (!order) {
             showToast("Custom Forge order not found", "error");
             return;
         }
 
         activeCfOrderViewing = order;
-        if ((order.payment_status || '').toLowerCase() === 'paid' && (order.production_status || '').toLowerCase() === 'order_placed') {
+        if (!isLocalDevPreviewActive && (order.payment_status || '').toLowerCase() === 'paid' && (order.production_status || '').toLowerCase() === 'order_placed') {
             apiClient.post('/admin/custom-forge/orders/acknowledge', { order_ids: [order.id] })
                 .then(() => checkCustomForgeUnreadCount())
                 .catch(() => {});
@@ -8991,4 +9128,333 @@ document.getElementById('save-supplier-btn')?.addEventListener('click', async ()
     } finally {
         if (btn) { btn.disabled = false; btn.textContent = original || 'SAVE LEGAL SUPPLIER'; }
     }
+});
+
+// =============================================================================
+// 14. UNIFIED LOGISTICS & READY-TO-SHIP WORKSPACE CONTROLLER
+// =============================================================================
+
+function buildLocalDevLogisticsOverview(storeId) {
+    const sId = Number(storeId) === 2 ? 2 : 1;
+    const isMarshans = sId === 2;
+    return {
+        store_id: sId,
+        store_name: isMarshans ? 'THE MARSHANS' : 'CHIPAKK',
+        wallet: { ok: isMarshans, configured: true, balance_rupees: isMarshans ? 4250 : null },
+        settings: {
+            primary_provider: 'shiprocket',
+            shiprocket_enabled: isMarshans,
+            pickup_location_name: 'Primary',
+            pickup_pincode: '500090',
+            pickup_cutoff_ist: '14:00:00',
+            courier_selection_mode: 'cheapest_eligible',
+            preferred_courier_ids: isMarshans ? [42, 11] : [],
+            blocked_courier_ids: []
+        },
+        packaging_profiles: isMarshans
+            ? [
+                { id: 1, name: 'Standard 1 FT Sculpture Box', weight_grams: 650, length_cm: 20, breadth_cm: 18, height_cm: 15 },
+                { id: 2, name: 'Large 2 FT Forge Crate', weight_grams: 1850, length_cm: 45, breadth_cm: 30, height_cm: 28 }
+              ]
+            : [
+                { id: 10, name: 'Rigid Stay-Flat Sticker Mailer', weight_grams: 120, length_cm: 22, breadth_cm: 16, height_cm: 2 }
+              ],
+        pending_queue: isMarshans
+            ? [
+                { id: 901, order_number: 'MRSH-1098', is_custom_forge: false, fulfillment_status: 'processing', payment_method: 'PREPAID', payment_status: 'paid', customer_name: 'Priya Nair', customer_phone: '+91 9876543210', ready_to_ship_approved: 0 },
+                { id: 702, order_number: 'MRSH-CF-2040', is_custom_forge: true, fulfillment_status: 'ready_to_ship', payment_method: 'COD', payment_status: 'pending', customer_name: 'Meera Iyer', customer_phone: '+91 9822011223', ready_to_ship_approved: 1 }
+              ]
+            : [
+                { id: 401, order_number: 'CHP-2084', is_custom_forge: false, fulfillment_status: 'processing', payment_method: 'RAZORPAY', payment_status: 'paid', customer_name: 'Rohan Kapoor', customer_phone: '+91 9810020030', ready_to_ship_approved: 0 }
+              ],
+        jobs: [
+            { id: isMarshans ? 21 : 11, order_id: isMarshans ? 702 : 401, parcel_index: 1, current_step: 'assign_awb', status: 'queued', last_error: 'Awaiting pickup confirmation before live carrier booking' },
+            { id: isMarshans ? 22 : 12, order_id: isMarshans ? 901 : 402, parcel_index: 1, current_step: 'create_order', status: 'uncertain', last_error: 'Network timeout during previous createOrder attempt — remote reconciliation required before retry' }
+        ],
+        shipments: [
+            { id: isMarshans ? 301 : 101, shiprocket_shipment_id: isMarshans ? 88101 : 77101, shiprocket_order_id: isMarshans ? 98101 : 78101, channel_order_id: isMarshans ? 'MRSH-CF-2040' : 'CHP-2083', parcel_index: 1, carrier_provider: 'shiprocket', awb_code: isMarshans ? 'SR774129801' : 'SR664129801', courier_name: 'Delhivery Surface', weight_grams: isMarshans ? 850 : 120, length_cm: isMarshans ? 24 : 22, breadth_cm: isMarshans ? 20 : 16, height_cm: isMarshans ? 18 : 2, shipment_status: 'AWB_ASSIGNED', pickup_scheduled_date: '2026-12-28', label_url: '#preview-label' },
+            ...(isMarshans ? [{ id: 302, shiprocket_shipment_id: 88102, shiprocket_order_id: 98102, channel_order_id: 'MRSH-CF-2040-P2', parcel_index: 2, carrier_provider: 'shiprocket', awb_code: 'SR774129802', courier_name: 'Delhivery Surface', weight_grams: 550, length_cm: 20, breadth_cm: 16, height_cm: 12, shipment_status: 'PICKUP_SCHEDULED', pickup_scheduled_date: '2026-12-28', label_url: '#preview-label-p2' }] : [])
+        ],
+        pickup_batches: isMarshans ? [{ id: 5, shipment_count: 2, pickup_scheduled_date: '2026-12-28', batch_status: 'pickup_scheduled', manifest_url: '#preview-manifest' }] : [],
+        exceptions: [
+            { id: 1, exception_type: 'NDR_CUSTOMER_UNAVAILABLE', order_number: isMarshans ? 'MRSH-1097' : 'CHP-2083', awb_code: isMarshans ? 'SR774129700' : 'SR664129700', summary: 'Buyer unreachable during first doorstep attempt — ready for Re-Attempt or RTO review.', status: 'open', resolution_action: null }
+        ],
+        financial_ledger: [
+            { order_number: isMarshans ? 'MRSH-CF-2040' : 'CHP-2084', payment_method: isMarshans ? 'COD' : 'PREPAID', customer_shipping_paise: isMarshans ? 8000 : 5000, customer_cod_fee_paise: isMarshans ? 4000 : 0, estimated_freight_paise: isMarshans ? 7400 : 4500, estimated_cod_paise: isMarshans ? 3500 : 0, cod_remittance_status: isMarshans ? 'pending_remittance' : 'not_applicable' }
+        ]
+    };
+}
+
+async function refreshLogisticsWorkspaceFromAPI() {
+    const root = document.getElementById('logistics-workspace-root');
+    if (!root) return;
+    try {
+        let data = {};
+        if (isLocalDevPreviewActive && isLocalDevHost()) {
+            const previewStoreId = apiClient.getActiveStoreId ? apiClient.getActiveStoreId() : 1;
+            data = buildLocalDevLogisticsOverview(previewStoreId);
+        } else {
+            const res = await apiClient.get('/admin/logistics/overview');
+            data = res?.data || res || {};
+        }
+        window.__logisticsPackagingProfiles = Array.isArray(data.packaging_profiles) ? data.packaging_profiles : [];
+
+        const storeBadge = document.getElementById('logistics-store-badge');
+        const provBadge = document.getElementById('logistics-provider-badge');
+        const walletBadge = document.getElementById('logistics-wallet-badge');
+        if (storeBadge) storeBadge.textContent = `STORE ${data.store_id}: ${data.store_name || ''}`;
+        if (provBadge) {
+            const srState = data.settings?.shiprocket_enabled
+                ? (data.settings?.shiprocket_configured ? 'SHIPROCKET ACTIVE' : 'SHIPROCKET ENABLED (CONFIG MISSING)')
+                : 'SHIPROCKET STANDBY';
+            provBadge.textContent = `${String(data.settings?.primary_provider || '').toUpperCase()} (${srState})`;
+        }
+        if (walletBadge) {
+            walletBadge.textContent = data.wallet?.ok && data.wallet?.balance_rupees !== null
+                ? `Shiprocket Wallet: ₹${Number(data.wallet.balance_rupees).toLocaleString('en-IN')}`
+                : 'Shiprocket Wallet: Unavailable / Unconfigured';
+        }
+
+        // Render Pending Ready-to-Ship Queue
+        const qBody = document.getElementById('logistics-queue-tbody');
+        if (qBody) {
+            const queue = Array.isArray(data.pending_queue) ? data.pending_queue : [];
+            qBody.innerHTML = queue.map((o) => `
+                <tr>
+                    <td><strong>${escapeHtml(o.order_number)}</strong></td>
+                    <td>${o.is_custom_forge ? '<span class="status-badge" style="background:#ede9fe;color:#5b21b6;">CUSTOM FORGE</span>' : '<span class="status-badge" style="background:#e0f2fe;color:#0369a1;">RETAIL</span>'} · ${escapeHtml(String(o.fulfillment_status || '').toUpperCase())}</td>
+                    <td>${escapeHtml(String(o.payment_method || '').toUpperCase())} (${escapeHtml(String(o.payment_status || '').toUpperCase())})</td>
+                    <td>${escapeHtml(o.customer_name || '-')} <small>${escapeHtml(o.customer_phone || '')}</small></td>
+                    <td>${Number(o.ready_to_ship_approved) === 1 ? '<span class="status-badge status-live">APPROVED</span>' : '<span class="status-badge status-pending">PENDING VERIFICATION</span>'}</td>
+                    <td><button type="button" class="retro-btn log-open-ord-btn" data-id="${escapeHtml(o.id)}" data-cf="${o.is_custom_forge ? '1' : '0'}" style="padding:3px 8px;font-size:0.72rem;">Inspect &amp; Ready-to-Ship</button></td>
+                </tr>
+            `).join('') || '<tr><td colspan="6">No pending orders in queue.</td></tr>';
+
+            qBody.querySelectorAll('.log-open-ord-btn').forEach((btn) => {
+                btn.addEventListener('click', () => {
+                    const id = btn.getAttribute('data-id');
+                    const isCf = btn.getAttribute('data-cf') === '1';
+                    if (isCf && typeof openCustomForgeDetailModal === 'function') openCustomForgeDetailModal(id);
+                    else if (typeof openOrderDetailModal === 'function') openOrderDetailModal(id);
+                });
+            });
+        }
+
+        // Render Durable Jobs & Uncertain Reconciliation
+        const jBody = document.getElementById('logistics-jobs-tbody');
+        if (jBody) {
+            const jobs = Array.isArray(data.jobs) ? data.jobs : [];
+            jBody.innerHTML = jobs.map((j) => `
+                <tr>
+                    <td>#${escapeHtml(j.id)}</td>
+                    <td>Order ${escapeHtml(j.order_id)} (P${escapeHtml(j.parcel_index)})</td>
+                    <td><strong>${escapeHtml(j.current_step)}</strong></td>
+                    <td><span class="status-badge">${escapeHtml(String(j.status || '').toUpperCase())}</span></td>
+                    <td style="max-width:260px; white-space:normal;">${escapeHtml(j.last_error || '-')}</td>
+                    <td>
+                        ${j.status === 'uncertain'
+                            ? `<button type="button" class="retro-btn log-reconcile-job-btn" data-id="${escapeHtml(j.id)}" style="padding:3px 8px;font-size:0.72rem;background:#b45309;color:#fff;">🔍 Reconcile Remote</button>`
+                            : (j.status === 'queued' || j.status === 'retry_wait'
+                                ? `<button type="button" class="retro-btn log-run-job-btn" data-id="${escapeHtml(j.id)}" style="padding:3px 8px;font-size:0.72rem;">▶ Run Step</button>`
+                                : '—')}
+                    </td>
+                </tr>
+            `).join('') || '<tr><td colspan="6">No fulfillment jobs recorded.</td></tr>';
+
+            jBody.querySelectorAll('.log-run-job-btn').forEach((btn) => {
+                btn.addEventListener('click', async () => {
+                    btn.disabled = true;
+                    try {
+                        await apiClient.post(`/admin/logistics/jobs/${btn.getAttribute('data-id')}/run`, {});
+                        showToast('Fulfillment job step processed');
+                        refreshLogisticsWorkspaceFromAPI();
+                    } catch (e) { showToast(e.message, 'error'); btn.disabled = false; }
+                });
+            });
+            jBody.querySelectorAll('.log-reconcile-job-btn').forEach((btn) => {
+                btn.addEventListener('click', async () => {
+                    btn.disabled = true;
+                    try {
+                        const r = await apiClient.post(`/admin/logistics/jobs/${btn.getAttribute('data-id')}/reconcile`, { confirm_retry_if_absent: true });
+                        showToast(r?.data?.found ? 'Found remote shipment & synced cleanly!' : 'Confirmed absent remotely; re-queued safely.');
+                        refreshLogisticsWorkspaceFromAPI();
+                    } catch (e) { showToast(e.message, 'error'); btn.disabled = false; }
+                });
+            });
+        }
+
+        // Render Multi-Parcel Shipments + Docs
+        const sBody = document.getElementById('logistics-shipments-tbody');
+        if (sBody) {
+            const ships = Array.isArray(data.shipments) ? data.shipments : [];
+            sBody.innerHTML = ships.map((s) => `
+                <tr>
+                    <td>${s.shiprocket_shipment_id ? `<input type="checkbox" class="log-ship-checkbox" value="${escapeHtml(s.id)}" />` : '—'}</td>
+                    <td><strong>${escapeHtml(s.channel_order_id)}</strong> (P${escapeHtml(s.parcel_index)})</td>
+                    <td>${escapeHtml(String(s.carrier_provider || '').toUpperCase())}</td>
+                    <td><code>${escapeHtml(s.awb_code || 'Pending AWB')}</code><br /><small>${escapeHtml(s.courier_name || '-')}</small></td>
+                    <td>${escapeHtml(s.weight_grams)}g · ${escapeHtml(s.length_cm)}x${escapeHtml(s.breadth_cm)}x${escapeHtml(s.height_cm)}cm</td>
+                    <td>${escapeHtml(s.shipment_status)}${s.pickup_scheduled_date ? `<br /><small>Pickup: ${escapeHtml(String(s.pickup_scheduled_date).slice(0, 10))}</small>` : ''}</td>
+                    <td>
+                        ${s.shiprocket_shipment_id ? `<button type="button" class="retro-btn log-gen-doc-btn" data-id="${escapeHtml(s.id)}" data-doc="label" style="padding:2px 6px;font-size:0.7rem;">🏷 Label</button>` : ''}
+                        ${s.shiprocket_order_id ? `<button type="button" class="retro-btn log-gen-doc-btn" data-id="${escapeHtml(s.id)}" data-doc="invoice" style="padding:2px 6px;font-size:0.7rem;">🧾 Inv</button>` : ''}
+                        ${s.label_url ? `<a href="${escapeHtml(s.label_url)}" target="_blank" rel="noopener noreferrer" style="font-size:0.7rem;margin-left:4px;">PDF</a>` : ''}
+                    </td>
+                </tr>
+            `).join('') || '<tr><td colspan="7">No shipment parcels yet.</td></tr>';
+
+            sBody.querySelectorAll('.log-gen-doc-btn').forEach((btn) => {
+                btn.addEventListener('click', async () => {
+                    btn.disabled = true;
+                    try {
+                        await apiClient.post(`/admin/logistics/shipments/${btn.getAttribute('data-id')}/${btn.getAttribute('data-doc')}`, {});
+                        showToast('Document generated');
+                        refreshLogisticsWorkspaceFromAPI();
+                    } catch (e) { showToast(e.message, 'error'); btn.disabled = false; }
+                });
+            });
+        }
+
+        // Render Pickup Batches
+        const bEl = document.getElementById('logistics-batches-list');
+        if (bEl) {
+            const batches = Array.isArray(data.pickup_batches) ? data.pickup_batches : [];
+            bEl.innerHTML = batches.map((b) => `
+                <div style="padding:6px 8px; border-bottom:1px solid #e2e8f0; display:flex; justify-content:space-between;">
+                    <span>Batch #${escapeHtml(b.id)} · ${escapeHtml(b.shipment_count)} shipment(s) · Pickup Date: ${escapeHtml(b.pickup_scheduled_date ? String(b.pickup_scheduled_date).slice(0, 10) : '-')}</span>
+                    <span>${escapeHtml(b.batch_status)} ${b.manifest_url ? `· <a href="${escapeHtml(b.manifest_url)}" target="_blank" rel="noopener noreferrer">Manifest PDF ↗</a>` : ''}</span>
+                </div>
+            `).join('') || '<div>No pickup batches generated yet.</div>';
+        }
+
+        // Render Exceptions / NDR / Returns
+        const eBody = document.getElementById('logistics-exceptions-tbody');
+        if (eBody) {
+            const exs = Array.isArray(data.exceptions) ? data.exceptions : [];
+            eBody.innerHTML = exs.map((ex) => `
+                <tr>
+                    <td><strong>${escapeHtml(ex.exception_type)}</strong></td>
+                    <td>${escapeHtml(ex.order_number)}<br /><small>${escapeHtml(ex.awb_code || '-')}</small></td>
+                    <td style="max-width:260px;white-space:normal;">${escapeHtml(ex.summary)}</td>
+                    <td>${escapeHtml(String(ex.status || '').toUpperCase())}</td>
+                    <td>
+                        ${ex.status === 'open' && ex.awb_code
+                            ? `<button type="button" class="retro-btn log-ndr-act-btn" data-awb="${escapeHtml(ex.awb_code)}" data-exid="${escapeHtml(ex.id)}" data-act="re-attempt" style="padding:2px 6px;font-size:0.7rem;">↻ Re-Attempt</button>
+                               <button type="button" class="retro-btn log-ndr-act-btn" data-awb="${escapeHtml(ex.awb_code)}" data-exid="${escapeHtml(ex.id)}" data-act="return" style="padding:2px 6px;font-size:0.7rem;">↩ RTO</button>`
+                            : escapeHtml(ex.resolution_action || '—')}
+                    </td>
+                </tr>
+            `).join('') || '<tr><td colspan="5">Zero open exceptions / NDR alerts.</td></tr>';
+
+            eBody.querySelectorAll('.log-ndr-act-btn').forEach((btn) => {
+                btn.addEventListener('click', async () => {
+                    btn.disabled = true;
+                    try {
+                        await apiClient.post(`/admin/logistics/ndr/${encodeURIComponent(btn.getAttribute('data-awb'))}/action`, {
+                            action: btn.getAttribute('data-act'),
+                            exception_id: Number(btn.getAttribute('data-exid'))
+                        });
+                        showToast('NDR action submitted');
+                        refreshLogisticsWorkspaceFromAPI();
+                    } catch (e) { showToast(e.message, 'error'); btn.disabled = false; }
+                });
+            });
+        }
+
+        // Populate Settings Form & Ledger
+        const st = data.settings || {};
+        const pSel = document.getElementById('log-set-provider');
+        if (pSel && st.primary_provider) pSel.value = st.primary_provider;
+        const pLoc = document.getElementById('log-set-pickup-loc');
+        if (pLoc) pLoc.value = st.pickup_location_name || 'Primary';
+        const pPin = document.getElementById('log-set-pickup-pin');
+        if (pPin) pPin.value = st.pickup_pincode || '';
+        const pCut = document.getElementById('log-set-cutoff');
+        if (pCut) pCut.value = st.pickup_cutoff_ist || '14:00:00';
+        const pMode = document.getElementById('log-set-mode');
+        if (pMode && st.courier_selection_mode) pMode.value = st.courier_selection_mode;
+        const pPref = document.getElementById('log-set-preferred');
+        if (pPref) pPref.value = Array.isArray(st.preferred_courier_ids) ? st.preferred_courier_ids.join(', ') : '';
+        const pBlk = document.getElementById('log-set-blocked');
+        if (pBlk) pBlk.value = Array.isArray(st.blocked_courier_ids) ? st.blocked_courier_ids.join(', ') : '';
+
+        const lBody = document.getElementById('logistics-ledger-tbody');
+        if (lBody) {
+            const led = Array.isArray(data.financial_ledger) ? data.financial_ledger : [];
+            lBody.innerHTML = led.map((l) => `
+                <tr>
+                    <td>${escapeHtml(l.order_number)}</td>
+                    <td>${escapeHtml(l.payment_method)}</td>
+                    <td>₹${Math.round((Number(l.customer_shipping_paise) || 0) / 100)} / ₹${Math.round((Number(l.customer_cod_fee_paise) || 0) / 100)}</td>
+                    <td>₹${Math.round((Number(l.estimated_freight_paise) || 0) / 100)} / ₹${Math.round((Number(l.estimated_cod_paise) || 0) / 100)}</td>
+                    <td>${escapeHtml(l.cod_remittance_status || '-')}</td>
+                </tr>
+            `).join('') || '<tr><td colspan="5">No financial reconciliation rows recorded yet.</td></tr>';
+        }
+    } catch (err) {
+        console.warn('[refreshLogisticsWorkspaceFromAPI]', err.message);
+    }
+}
+
+document.querySelectorAll('.logistics-subtab-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+        const target = btn.getAttribute('data-subtab');
+        document.querySelectorAll('.logistics-subtab-btn').forEach((b) => b.classList.toggle('active', b === btn));
+        document.querySelectorAll('.logistics-subpanel').forEach((p) => {
+            p.style.display = p.id === `logistics-panel-${target}` ? 'block' : 'none';
+        });
+    });
+});
+
+document.getElementById('logistics-refresh-btn')?.addEventListener('click', refreshLogisticsWorkspaceFromAPI);
+document.getElementById('logistics-recover-jobs-btn')?.addEventListener('click', async () => {
+    try {
+        const res = await apiClient.post('/admin/logistics/jobs/recover-expired', {});
+        showToast(`Crash recovery complete (${res?.data?.flagged_uncertain || 0} uncertain flagged)`);
+        refreshLogisticsWorkspaceFromAPI();
+    } catch (e) { showToast(e.message, 'error'); }
+});
+document.getElementById('logistics-select-all-ships')?.addEventListener('change', (e) => {
+    document.querySelectorAll('.log-ship-checkbox').forEach((cb) => { cb.checked = e.target.checked; });
+});
+document.getElementById('logistics-batch-pickup-btn')?.addEventListener('click', async () => {
+    const ids = Array.from(document.querySelectorAll('.log-ship-checkbox:checked')).map((c) => Number(c.value));
+    const dateVal = document.getElementById('logistics-batch-pickup-date')?.value || null;
+    if (ids.length === 0) return showToast('Select at least one shipment checkbox first.', 'error');
+    try {
+        await apiClient.post('/admin/logistics/pickup-batches', { shipment_ids: ids, pickup_date: dateVal });
+        showToast('Pickup batch & manifest processed');
+        refreshLogisticsWorkspaceFromAPI();
+    } catch (e) { showToast(e.message, 'error'); }
+});
+document.getElementById('logistics-create-return-btn')?.addEventListener('click', async () => {
+    const orderId = document.getElementById('logistics-ret-order-id')?.value?.trim();
+    const custName = document.getElementById('logistics-ret-cust-name')?.value?.trim();
+    const pin = document.getElementById('logistics-ret-pin')?.value?.trim();
+    const phone = document.getElementById('logistics-ret-phone')?.value?.trim();
+    if (!orderId || !custName || !pin || !phone) return showToast('Fill order ID, customer name, PIN, and phone.', 'error');
+    try {
+        await apiClient.post('/admin/logistics/returns', {
+            return_order: { order_id: orderId, pickup_customer_name: custName, pickup_pincode: pin, pickup_phone: phone }
+        });
+        showToast('Reverse return shipment created');
+        refreshLogisticsWorkspaceFromAPI();
+    } catch (e) { showToast(e.message, 'error'); }
+});
+document.getElementById('logistics-settings-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+        const parseIds = (str) => String(str || '').split(',').map((s) => parseInt(s.trim(), 10)).filter((n) => n > 0);
+        await apiClient.put('/admin/logistics/settings', {
+            primary_provider: document.getElementById('log-set-provider')?.value,
+            pickup_location_name: document.getElementById('log-set-pickup-loc')?.value?.trim(),
+            pickup_pincode: document.getElementById('log-set-pickup-pin')?.value?.trim(),
+            pickup_cutoff_ist: document.getElementById('log-set-cutoff')?.value?.trim(),
+            courier_selection_mode: document.getElementById('log-set-mode')?.value,
+            preferred_courier_ids: parseIds(document.getElementById('log-set-preferred')?.value),
+            blocked_courier_ids: parseIds(document.getElementById('log-set-blocked')?.value)
+        });
+        showToast('Store logistics settings saved cleanly');
+        refreshLogisticsWorkspaceFromAPI();
+    } catch (err) { showToast(err.message, 'error'); }
 });

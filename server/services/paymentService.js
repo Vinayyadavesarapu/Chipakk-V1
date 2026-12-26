@@ -649,7 +649,7 @@ const verifyPayment = async (params, firebaseUser, reqStoreId) => {
       `UPDATE orders
        SET payment_status = 'paid',
            payment_method = 'RAZORPAY',
-           fulfillment_status = CASE WHEN fulfillment_status IN ('pending', 'pending_payment') THEN 'processing' ELSE fulfillment_status END,
+           fulfillment_status = CASE WHEN LOWER(COALESCE(fulfillment_status, '')) IN ('pending', 'pending_payment', 'new', '') THEN 'PROCESSING' ELSE fulfillment_status END,
            updated_at = NOW()
        WHERE id = ?`,
       [order.id]
@@ -958,7 +958,7 @@ const handleWebhook = async (rawBody, signatureHeader) => {
         `UPDATE orders
          SET payment_status = 'paid',
              payment_method = 'RAZORPAY',
-             fulfillment_status = CASE WHEN fulfillment_status IN ('pending', 'pending_payment') THEN 'processing' ELSE fulfillment_status END,
+             fulfillment_status = CASE WHEN LOWER(COALESCE(fulfillment_status, '')) IN ('pending', 'pending_payment', 'new', '') THEN 'PROCESSING' ELSE fulfillment_status END,
              updated_at = NOW()
          WHERE id = ?`,
         [order.id]

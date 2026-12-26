@@ -9,7 +9,7 @@
  * 4. Custom Forge line items and customization snapshots (size edition, engraved nameplate).
  * 5. Single order lookup (getCustomerOrderById) resolves Custom Forge orders.
  * 6. Strict customer ownership enforcement (cross-customer order access returns null).
- * 7. Live tracking integration: manufacturing status when no AWB exists, Velocity query when AWB exists.
+ * 7. Live tracking integration: manufacturing status when no AWB exists, carrier tracking when AWB exists.
  * 8. Store 1 (CHIPAKK) isolation: CHIPAKK only retrieves regular Store 1 orders, zero Custom Forge leakage.
  */
 
@@ -112,7 +112,7 @@ test('3. Strict Customer Ownership: orders belonging to another customer are rej
 });
 
 // Test 4: Tracking payload formatting
-test('4. Tracking Payload Invariant: real status when no AWB vs Velocity when AWB exists', () => {
+test('4. Tracking Payload Invariant: real status when no AWB vs historical/carrier AWB preservation', () => {
   // Case A: No AWB yet (order in 3d_printing stage)
   const orderA = {
     id: 101,

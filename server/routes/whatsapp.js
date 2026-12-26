@@ -1,19 +1,23 @@
 const express = require('express');
 const {
   verifyWhatsAppWebhookHandler,
-  handleWhatsAppWebhookHandler
+  handleWhatsAppWebhookHandler,
+  verifyChipakkWhatsAppWebhookHandler,
+  handleChipakkWhatsAppWebhookHandler
 } = require('../controllers/whatsappController');
 
 const router = express.Router();
 
 /**
- * Public Meta WhatsApp Cloud API Webhook Routes — THE MARSHANS (Store ID 2) only.
+ * Public Meta WhatsApp Cloud API Webhook Routes (strict store-isolated verification & routing)
  * Base route: /api/whatsapp
  *
- * GET  /api/whatsapp/webhook  — Meta hub.mode / hub.verify_token / hub.challenge verification
- * POST /api/whatsapp/webhook  — Signed (X-Hub-Signature-256) status & message event receiver
+ * GET/POST /api/whatsapp/webhook         — THE MARSHANS (Store ID 2)
+ * GET/POST /api/whatsapp/chipakk/webhook — CHIPAKK (Store ID 1)
  */
 router.get('/webhook', verifyWhatsAppWebhookHandler);
 router.post('/webhook', handleWhatsAppWebhookHandler);
+router.get('/chipakk/webhook', verifyChipakkWhatsAppWebhookHandler);
+router.post('/chipakk/webhook', handleChipakkWhatsAppWebhookHandler);
 
 module.exports = router;

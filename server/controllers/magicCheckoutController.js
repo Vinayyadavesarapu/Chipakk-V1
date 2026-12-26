@@ -300,12 +300,24 @@ const magicShippingInfoHandler = async (req, res, next) => {
 
 /**
  * Inbound Shiprocket Tracking Webhook (x-api-key header verified)
- * POST /api/shiprocket/webhook
+ * POST /api/shiprocket/webhook         (Store 2: THE MARSHANS)
+ * POST /api/shiprocket/chipakk-webhook (Store 1: CHIPAKK)
  */
 const shiprocketWebhookHandler = async (req, res, next) => {
   try {
     const headerToken = req.headers['x-api-key'] || req.headers['x-shiprocket-signature'] || '';
-    const result = await magicCheckoutService.handleShiprocketWebhook(req.body || {}, String(headerToken));
+    const result = await magicCheckoutService.handleShiprocketWebhook(req.body || {}, String(headerToken), 2);
+    return res.status(200).json({ success: true, ...result });
+  } catch (err) {
+    if (err.statusCode) return res.status(err.statusCode).json({ success: false, error: err.message });
+    return next(err);
+  }
+};
+
+const chipakkShiprocketWebhookHandler = async (req, res, next) => {
+  try {
+    const headerToken = req.headers['x-api-key'] || req.headers['x-shiprocket-signature'] || '';
+    const result = await magicCheckoutService.handleShiprocketWebhook(req.body || {}, String(headerToken), 1);
     return res.status(200).json({ success: true, ...result });
   } catch (err) {
     if (err.statusCode) return res.status(err.statusCode).json({ success: false, error: err.message });
@@ -347,8 +359,8 @@ const trackGuestOrderHandler = async (req, res, next) => {
     const tokenHeader = req.headers['x-guest-order-token'] || guest_order_token || guestOrderToken || null;
     const order = await magicCheckoutService.trackStore2GuestOrder({
       orderNumber: order_number || orderNumber || '',
-      contact: contact || '',
-      guestOrderToken: tokenHeader
+      guestOrderToken: tokenHeader,
+      firebaseUser: req.user || null
     });
     if (!order) {
       return sendError(res, 'Order not found for Store 2 (THE MARSHANS). Check your order number.', 404);
@@ -472,5 +484,6 @@ module.exports = {
   magicGetPromotionsHandler,
   magicApplyPromotionHandler,
   magicShippingInfoHandler,
-  shiprocketWebhookHandler
+  shiprocketWebhookHandler,
+  chipakkShiprocketWebhookHandler
 };
