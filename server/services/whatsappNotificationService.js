@@ -133,6 +133,22 @@ const TRUSTED_TRACKING_DOMAINS = new Set([
   '17track.net'
 ]);
 
+const LATER_OR_TERMINAL_FULFILLMENT_FOR_CONFIRMATION = new Set([
+  'SHIPPED',
+  'IN_TRANSIT',
+  'IN TRANSIT',
+  'OUT_FOR_DELIVERY',
+  'OUT FOR DELIVERY',
+  'DELIVERED',
+  'CANCELLED',
+  'CANCELED',
+  'RETURNED',
+  'REFUNDED',
+  'RTO_DELIVERED',
+  'RTO DELIVERED',
+  'RTO INITIATED',
+  'RTO_INITIATED'
+]);
 const LATER_OR_TERMINAL_FULFILLMENT_FOR_SHIPPING = new Set([
   'OUT_FOR_DELIVERY',
   'OUT FOR DELIVERY',
@@ -292,6 +308,21 @@ function getConfig(storeId = 2) {
   const isFeedbackEnabled =
     process.env.MARSHANS_WHATSAPP_FEEDBACK_ENABLED === 'true' ||
     process.env.MARSHANS_WHATSAPP_FEEDBACK_ENABLED === true;
+  const eventFlags = {
+    [EVENT_TYPES.ORDER_CONFIRMATION]:
+      process.env.MARSHANS_WHATSAPP_ORDER_CONFIRMATION_ENABLED === 'true' ||
+      process.env.MARSHANS_WHATSAPP_ORDER_CONFIRMATION_ENABLED === true,
+    [EVENT_TYPES.SHIPPING_UPDATE]:
+      process.env.MARSHANS_WHATSAPP_SHIPPING_UPDATE_ENABLED === 'true' ||
+      process.env.MARSHANS_WHATSAPP_SHIPPING_UPDATE_ENABLED === true,
+    [EVENT_TYPES.OUT_FOR_DELIVERY]:
+      process.env.MARSHANS_WHATSAPP_OUT_FOR_DELIVERY_ENABLED === 'true' ||
+      process.env.MARSHANS_WHATSAPP_OUT_FOR_DELIVERY_ENABLED === true,
+    [EVENT_TYPES.ORDER_DELIVERED]:
+      process.env.MARSHANS_WHATSAPP_ORDER_DELIVERED_ENABLED === 'true' ||
+      process.env.MARSHANS_WHATSAPP_ORDER_DELIVERED_ENABLED === true,
+    [EVENT_TYPES.CUSTOMER_FEEDBACK]: isFeedbackEnabled
+  };
   const testModeEnabled =
     process.env.MARSHANS_WHATSAPP_TEST_MODE === 'true' ||
     process.env.MARSHANS_WHATSAPP_TEST_MODE === true;
@@ -311,24 +342,48 @@ function getConfig(storeId = 2) {
   };
 
   const hasCredentials = Boolean(phoneNumberId && accessToken);
-  const isSendingActive = isEnabled && isApproved && hasCredentials && graphApiVersionValid;
+  const baseSendingActive = isEnabled && isApproved && hasCredentials && graphApiVersionValid;
 
-  let activationState = 'ACTIVE';
+  let baseActivationState = 'ACTIVE';
   if (!isEnabled) {
-    activationState = 'DISABLED';
+    baseActivationState = 'DISABLED';
   } else if (!hasCredentials) {
-    activationState = 'CREDENTIALS_MISSING';
+    baseActivationState = 'CREDENTIALS_MISSING';
   } else if (!isApproved) {
-    activationState = 'PENDING_APPROVAL';
+    baseActivationState = 'PENDING_APPROVAL';
   } else if (!graphApiVersionValid) {
-    activationState = 'UNSUPPORTED_GRAPH_API_VERSION';
+    baseActivationState = 'UNSUPPORTED_GRAPH_API_VERSION';
   }
+
+  const eventActivation = {};
+  for (const ev of Object.values(EVENT_TYPES)) {
+    const evEnabled = Boolean(eventFlags[ev]);
+    const evSendingActive = baseSendingActive && evEnabled;
+    const evActivationState = baseActivationState !== 'ACTIVE'
+      ? baseActivationState
+      : (evEnabled ? 'ACTIVE' : 'EVENT_DISABLED');
+    eventActivation[ev] = {
+      enabled: evEnabled,
+      sending_active: evSendingActive,
+      activation_state: evActivationState
+    };
+  }
+
+  const anyEventSendingActive = Object.values(eventActivation).some((entry) => entry.sending_active);
+  const isSendingActive = baseSendingActive && anyEventSendingActive;
+  const activationState = baseActivationState !== 'ACTIVE'
+    ? baseActivationState
+    : (anyEventSendingActive ? 'ACTIVE' : 'NO_EVENTS_ENABLED');
 
   return {
     storeId: 2,
     storeName: storeMeta.storeName,
     isEnabled,
     isFeedbackEnabled,
+    eventFlags,
+    eventActivation,
+    baseSendingActive,
+    baseActivationState,
     testModeEnabled,
     testRecipientAllowlist,
     approvalStatus: rawApproval,
@@ -352,13 +407,17 @@ function getConfig(storeId = 2) {
 }
 
 /**
- * Checks if live outbound sending is active for Store 1 (CHIPAKK) or Store 2 (THE MARSHANS)
+ * Checks if live outbound sending is active for Store 1 (CHIPAKK) or Store 2 (THE MARSHANS).
+ * Optional eventType queries a specific Store 2 event activation switch alongside master gates.
  */
-function isSendingActive(storeId) {
+function isSendingActive(storeId, eventType = null) {
   const sId = parseInt(storeId, 10);
   if (!SUPPORTED_WHATSAPP_STORES.has(sId)) return false;
   const cfg = getConfig(sId);
-  return cfg.isSendingActive;
+  if (sId === 2 && eventType) {
+    return Boolean(cfg.eventActivation?.[eventType]?.sending_active);
+  }
+  return Boolean(cfg.isSendingActive);
 }
 
 let metaApiTransportOverride = null;
@@ -645,6 +704,9 @@ async function acquireNotificationSendClaim({
            updated_at = NOW()
          WHERE store_id = ? AND event_type = ? AND order_id = ? AND is_custom_forge = ?
            AND status IN ('scheduled', 'gated', 'skipped', 'failed_definite', 'rejected')
+           AND COALESCE(error_message, '') NOT LIKE 'EVENT_DISABLED:%'
+           AND COALESCE(error_message, '') NOT LIKE 'DISABLED:%'
+           AND COALESCE(error_message, '') NOT LIKE 'WhatsApp notifications are inactive%'
            AND meta_message_id IS NULL`,
         [
           recipientPhone, customerName, templateName, templateLanguage, templateStatus, payloadJson,
@@ -668,6 +730,9 @@ async function acquireNotificationSendClaim({
            updated_at = NOW()
          WHERE store_id = ? AND event_type = ? AND order_id = ? AND is_custom_forge = ?
            AND status IN ('scheduled', 'gated', 'skipped', 'failed_definite', 'rejected')
+           AND COALESCE(error_message, '') NOT LIKE 'EVENT_DISABLED:%'
+           AND COALESCE(error_message, '') NOT LIKE 'DISABLED:%'
+           AND COALESCE(error_message, '') NOT LIKE 'WhatsApp notifications are inactive%'
            AND meta_message_id IS NULL`,
         [
           recipientPhone, customerName, templateName, templateLanguage, templateStatus, payloadJson,
@@ -807,7 +872,7 @@ async function hasEventBeenRecorded(storeId, eventType, orderId, isCustomForge) 
 
   try {
     const [rows] = await pool.execute(
-      `SELECT id, status, meta_message_id, created_at
+      `SELECT id, status, meta_message_id, error_message, created_at
        FROM whatsapp_notification_logs
        WHERE store_id = ? AND event_type = ? AND order_id = ? AND is_custom_forge = ?
        LIMIT 1`,
@@ -1362,17 +1427,29 @@ async function checkStore2FulfillmentStageFreshness({
   orderId,
   isCustomForge = false
 }) {
-  if (eventType !== EVENT_TYPES.SHIPPING_UPDATE && eventType !== EVENT_TYPES.OUT_FOR_DELIVERY) {
+  if (
+    eventType !== EVENT_TYPES.ORDER_CONFIRMATION &&
+    eventType !== EVENT_TYPES.SHIPPING_UPDATE &&
+    eventType !== EVENT_TYPES.OUT_FOR_DELIVERY
+  ) {
     return { fresh: true };
   }
 
-  const disallowedSet = eventType === EVENT_TYPES.SHIPPING_UPDATE
-    ? LATER_OR_TERMINAL_FULFILLMENT_FOR_SHIPPING
-    : LATER_OR_TERMINAL_FULFILLMENT_FOR_OFD;
+  let disallowedSet;
+  if (eventType === EVENT_TYPES.ORDER_CONFIRMATION) {
+    disallowedSet = LATER_OR_TERMINAL_FULFILLMENT_FOR_CONFIRMATION;
+  } else if (eventType === EVENT_TYPES.SHIPPING_UPDATE) {
+    disallowedSet = LATER_OR_TERMINAL_FULFILLMENT_FOR_SHIPPING;
+  } else {
+    disallowedSet = LATER_OR_TERMINAL_FULFILLMENT_FOR_OFD;
+  }
 
   const inspectStageFields = (row) => {
     if (!row || typeof row !== 'object') return null;
-    for (const raw of [row.fulfillment_status, row.production_status, row.shiprocket_status]) {
+    const primaryStage = isCustomForge
+      ? (row.production_status ?? row.fulfillment_status)
+      : (row.fulfillment_status ?? row.production_status);
+    for (const raw of [primaryStage, row.shiprocket_status]) {
       if (raw === undefined || raw === null) continue;
       const norm = String(raw).trim().toUpperCase();
       if (norm && disallowedSet.has(norm)) {
@@ -1391,31 +1468,51 @@ async function checkStore2FulfillmentStageFreshness({
   if (memStale) return memStale;
 
   const numId = parseInt(orderId || order?.id, 10);
+  let resolvedCreatedAt = order?.created_at || null;
   if (!isNaN(numId) && numId > 0) {
     const table = isCustomForge ? 'custom_forge_orders' : 'orders';
     const statusCol = isCustomForge ? 'production_status' : 'fulfillment_status';
     let dbRow = null;
     try {
       const [rows] = await pool.execute(
-        `SELECT ${statusCol}, shiprocket_status FROM ${table} WHERE id = ? AND store_id = 2 LIMIT 1`,
+        `SELECT ${statusCol}, shiprocket_status, created_at FROM ${table} WHERE id = ? AND store_id = 2 LIMIT 1`,
         [numId]
       );
       if (Array.isArray(rows) && rows[0]) dbRow = rows[0];
     } catch (_) {
       const [rows] = await pool.execute(
-        `SELECT ${statusCol} FROM ${table} WHERE id = ? AND store_id = 2 LIMIT 1`,
+        `SELECT ${statusCol}, created_at FROM ${table} WHERE id = ? AND store_id = 2 LIMIT 1`,
         [numId]
       ).catch(() => [[]]);
       if (Array.isArray(rows) && rows[0]) dbRow = rows[0];
     }
     if (dbRow) {
+      if (!resolvedCreatedAt && dbRow.created_at) resolvedCreatedAt = dbRow.created_at;
       const dbStale = inspectStageFields(dbRow);
       if (dbStale) return dbStale;
     }
 
-    const laterEvents = eventType === EVENT_TYPES.SHIPPING_UPDATE
-      ? [EVENT_TYPES.OUT_FOR_DELIVERY, EVENT_TYPES.ORDER_DELIVERED]
-      : [EVENT_TYPES.ORDER_DELIVERED];
+    if (eventType === EVENT_TYPES.ORDER_CONFIRMATION && resolvedCreatedAt) {
+      const createdAtMs = new Date(resolvedCreatedAt).getTime();
+      const maxAgeHours = Math.max(1, parseInt(process.env.MARSHANS_WHATSAPP_CONFIRMATION_MAX_AGE_HOURS || '24', 10) || 24);
+      if (!isNaN(createdAtMs) && (Date.now() - createdAtMs) > maxAgeHours * 3600 * 1000) {
+        return {
+          fresh: false,
+          reason: 'HISTORICAL_ORDER_TOO_OLD',
+          stage: 'HISTORICAL_AGE_EXCEEDED',
+          message: `Order created over ${maxAgeHours}h ago; unlogged historical order confirmation will not replay automatically.`
+        };
+      }
+    }
+
+    let laterEvents;
+    if (eventType === EVENT_TYPES.ORDER_CONFIRMATION) {
+      laterEvents = [EVENT_TYPES.SHIPPING_UPDATE, EVENT_TYPES.OUT_FOR_DELIVERY, EVENT_TYPES.ORDER_DELIVERED];
+    } else if (eventType === EVENT_TYPES.SHIPPING_UPDATE) {
+      laterEvents = [EVENT_TYPES.OUT_FOR_DELIVERY, EVENT_TYPES.ORDER_DELIVERED];
+    } else {
+      laterEvents = [EVENT_TYPES.ORDER_DELIVERED];
+    }
 
     for (const laterEvent of laterEvents) {
       const existingLater = await hasEventBeenRecorded(2, laterEvent, numId, isCustomForge);
@@ -1591,7 +1688,7 @@ async function dispatchNotification({
     inFlightLocks.add(lockKey);
 
     try {
-      // 3. Fast DB pre-check: never retry accepted, sending, ambiguous, or webhook-failed messages
+      // 3. Fast DB pre-check: never retry accepted, sending, ambiguous, or pre-activation disabled rows
       const existing = await hasEventBeenRecorded(sId, eventType, numOrderId, isCustomForge);
       const existingStatus = existing ? String(existing.status || '').trim().toLowerCase() : '';
       if (existing) {
@@ -1605,6 +1702,22 @@ async function dispatchNotification({
             retry_allowed: false,
             delivery_confirmed: false,
             message: `Notification for ${eventType} on order ${orderNumber} has uncertain Meta acceptance status; automatic resend blocked.`
+          };
+        }
+        const existingErrUpper = String(existing.error_message || '').trim().toUpperCase();
+        if (
+          existingStatus === 'skipped' &&
+          (
+            existingErrUpper.startsWith('EVENT_DISABLED:') ||
+            existingErrUpper.startsWith('DISABLED:') ||
+            existingErrUpper.includes('WHATSAPP NOTIFICATIONS ARE INACTIVE')
+          )
+        ) {
+          return {
+            success: true,
+            status: 'skipped',
+            reason: 'HISTORICAL_EVENT_DISABLED',
+            message: `Notification for ${eventType} on order ${orderNumber} was skipped while event activation was disabled and will not replay automatically.`
           };
         }
         const alreadyHandled =
@@ -1711,9 +1824,16 @@ async function dispatchNotification({
         };
       }
 
-      // 5.5 Store 2 Shipping & Out-for-Delivery Fulfillment Freshness + Strict Tracking Validation
-      // Must fail closed BEFORE acquiring the send claim so later AWB assignment can still dispatch.
-      if (sId === 2 && (eventType === EVENT_TYPES.SHIPPING_UPDATE || eventType === EVENT_TYPES.OUT_FOR_DELIVERY)) {
+      // 5.5 Store 2 Fulfillment Stage Freshness (Confirmation / Shipping / Out-for-Delivery)
+      // + Strict Tracking Validation (Shipping / Out-for-Delivery only)
+      if (
+        sId === 2 &&
+        (
+          eventType === EVENT_TYPES.ORDER_CONFIRMATION ||
+          eventType === EVENT_TYPES.SHIPPING_UPDATE ||
+          eventType === EVENT_TYPES.OUT_FOR_DELIVERY
+        )
+      ) {
         const freshness = await checkStore2FulfillmentStageFreshness({
           eventType,
           order,
@@ -1721,6 +1841,7 @@ async function dispatchNotification({
           isCustomForge
         });
         if (!freshness.fresh) {
+          const skipReason = freshness.reason || 'FULFILLMENT_STAGE_STALE';
           console.warn(`[WhatsApp Service] Suppressed stale ${eventType} for order ${orderNumber} (store 2): ${freshness.message}`);
           await logNotificationRecord({
             storeId: sId,
@@ -1736,44 +1857,46 @@ async function dispatchNotification({
             payload: null,
             metaMessageId: null,
             status: 'skipped',
-            errorMessage: `FULFILLMENT_STAGE_STALE: ${freshness.stage || eventType}`
+            errorMessage: `${skipReason}: ${freshness.stage || eventType}`
           });
           return {
             success: true,
             status: 'skipped',
-            reason: 'FULFILLMENT_STAGE_STALE',
+            reason: skipReason,
             stage: freshness.stage || null,
             message: freshness.message
           };
         }
 
-        const trackingCheck = resolveStore2ValidatedTracking({ order, extraData });
-        if (!trackingCheck.valid) {
-          console.warn(`[WhatsApp Service] Skipped ${eventType} for order ${orderNumber} (store 2): TRACKING_NOT_AVAILABLE (${trackingCheck.reason})`);
-          await logNotificationRecord({
-            storeId: sId,
-            orderId: numOrderId,
-            orderNumber,
-            isCustomForge,
-            eventType,
-            recipientPhone,
-            customerName: resolveCustomerName(order),
-            templateName,
-            templateLanguage: cfg.languageCode,
-            templateStatus: cfg.approvalStatus,
-            payload: null,
-            metaMessageId: null,
-            status: 'skipped',
-            errorMessage: `TRACKING_NOT_AVAILABLE: ${trackingCheck.reason}`
-          });
-          return {
-            success: true,
-            status: 'skipped',
-            reason: 'TRACKING_NOT_AVAILABLE',
-            tracking_reason: trackingCheck.reason,
-            retry_allowed: true,
-            message: trackingCheck.message
-          };
+        if (eventType === EVENT_TYPES.SHIPPING_UPDATE || eventType === EVENT_TYPES.OUT_FOR_DELIVERY) {
+          const trackingCheck = resolveStore2ValidatedTracking({ order, extraData });
+          if (!trackingCheck.valid) {
+            console.warn(`[WhatsApp Service] Skipped ${eventType} for order ${orderNumber} (store 2): TRACKING_NOT_AVAILABLE (${trackingCheck.reason})`);
+            await logNotificationRecord({
+              storeId: sId,
+              orderId: numOrderId,
+              orderNumber,
+              isCustomForge,
+              eventType,
+              recipientPhone,
+              customerName: resolveCustomerName(order),
+              templateName,
+              templateLanguage: cfg.languageCode,
+              templateStatus: cfg.approvalStatus,
+              payload: null,
+              metaMessageId: null,
+              status: 'skipped',
+              errorMessage: `TRACKING_NOT_AVAILABLE: ${trackingCheck.reason}`
+            });
+            return {
+              success: true,
+              status: 'skipped',
+              reason: 'TRACKING_NOT_AVAILABLE',
+              tracking_reason: trackingCheck.reason,
+              retry_allowed: true,
+              message: trackingCheck.message
+            };
+          }
         }
       }
 
@@ -1786,12 +1909,30 @@ async function dispatchNotification({
         parameters
       });
 
-      // 6. Template Approval Gate / Master Toggle Gate
-      if (!cfg.isSendingActive) {
-        const logStatus = cfg.activationState === 'PENDING_APPROVAL' ? 'gated' : 'skipped';
-        const reasonMsg = cfg.activationState === 'PENDING_APPROVAL'
-          ? `Meta template '${templateName}' is in review (${cfg.approvalStatus}). Outbound delivery held.`
-          : `WhatsApp notifications are inactive (state: ${cfg.activationState}).`;
+      // 6. Template Approval Gate / Master Kill Switch / Per-Event Activation Gate
+      const eventActivationInfo = sId === 2 ? cfg.eventActivation?.[eventType] : null;
+      const isEventActive = sId === 2
+        ? Boolean(eventActivationInfo?.sending_active)
+        : Boolean(cfg.isSendingActive);
+      const effectiveActivationState = sId === 2
+        ? (eventActivationInfo?.activation_state || cfg.activationState)
+        : cfg.activationState;
+
+      if (!isEventActive) {
+        const logStatus = effectiveActivationState === 'PENDING_APPROVAL' ? 'gated' : 'skipped';
+        let reasonCode = effectiveActivationState;
+        let reasonMsg;
+        if (effectiveActivationState === 'PENDING_APPROVAL') {
+          reasonMsg = `Meta template '${templateName}' is in review (${cfg.approvalStatus}). Outbound delivery held.`;
+        } else if (effectiveActivationState === 'EVENT_DISABLED') {
+          reasonCode = 'EVENT_DISABLED';
+          reasonMsg = `EVENT_DISABLED: WhatsApp event '${eventType}' is disabled for store ${sId}.`;
+        } else if (effectiveActivationState === 'DISABLED') {
+          reasonCode = 'DISABLED';
+          reasonMsg = `DISABLED: WhatsApp notifications are inactive (state: ${effectiveActivationState}).`;
+        } else {
+          reasonMsg = `WhatsApp notifications are inactive (state: ${effectiveActivationState}).`;
+        }
         console.warn(`[WhatsApp Service] Withheld ${eventType} for order ${orderNumber} (store ${sId}): ${reasonMsg}`);
 
         await logNotificationRecord({
@@ -1813,10 +1954,11 @@ async function dispatchNotification({
         return {
           success: true,
           status: logStatus,
-          activation_state: cfg.activationState,
+          activation_state: effectiveActivationState,
           approval_status: cfg.approvalStatus,
           template_name: templateName,
-          reason: reasonMsg
+          reason: reasonCode,
+          message: reasonMsg
         };
       }
 
@@ -2324,6 +2466,8 @@ async function getWhatsAppStatus() {
         test_allowlist_configured: cfg.testRecipientAllowlist.length > 0,
         test_allowlist_count: cfg.testRecipientAllowlist.length,
         activation_state: cfg.activationState,
+        event_flags: cfg.eventFlags,
+        events: cfg.eventActivation,
         graph_api_version: cfg.graphApiVersion,
         graph_api_version_valid: cfg.graphApiVersionValid,
         storefront_url: cfg.storefrontUrl,
@@ -2335,6 +2479,8 @@ async function getWhatsAppStatus() {
     template_approval_status: cfg.approvalStatus,
     is_enabled: cfg.isEnabled,
     feedback_enabled: cfg.isFeedbackEnabled,
+    event_flags: cfg.eventFlags,
+    events: cfg.eventActivation,
     test_mode_enabled: cfg.testModeEnabled,
     test_allowlist_configured: cfg.testRecipientAllowlist.length > 0,
     test_allowlist_count: cfg.testRecipientAllowlist.length,
@@ -3132,7 +3278,8 @@ function describeReadiness(storeId = 2) {
     activation_state: cfg.activationState,
     ...(parseInt(storeId, 10) === 2 ? {
       feedback_enabled: Boolean(cfg.isFeedbackEnabled),
-      test_mode_enabled: Boolean(cfg.testModeEnabled)
+      test_mode_enabled: Boolean(cfg.testModeEnabled),
+      events: cfg.eventActivation
     } : {})
   };
 }

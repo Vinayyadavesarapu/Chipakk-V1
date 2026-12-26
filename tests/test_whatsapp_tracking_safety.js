@@ -190,7 +190,7 @@ function createMockDbHarness() {
       const row = state.notifLogs.find((r) => r.store_id === sId && r.event_type === ev && r.order_id === oId && r.is_custom_forge === cf);
       return [row ? [row] : []];
     }
-    if (q.includes('SELECT id, status, meta_message_id, created_at FROM whatsapp_notification_logs')) {
+    if (q.includes('SELECT id, status, meta_message_id') && q.includes('FROM whatsapp_notification_logs')) {
       const [sId, ev, oId, cf] = params;
       const row = state.notifLogs.find((r) => r.store_id === sId && r.event_type === ev && r.order_id === oId && r.is_custom_forge === cf);
       return [row ? [row] : []];
@@ -512,6 +512,10 @@ test('Store 2 WhatsApp Tracking Safety & Lifecycle Regression Suite', async (t) 
 
   const setupActiveStore2 = () => {
     process.env.MARSHANS_WHATSAPP_ENABLED = 'true';
+    process.env.MARSHANS_WHATSAPP_ORDER_CONFIRMATION_ENABLED = 'true';
+    process.env.MARSHANS_WHATSAPP_SHIPPING_UPDATE_ENABLED = 'true';
+    process.env.MARSHANS_WHATSAPP_OUT_FOR_DELIVERY_ENABLED = 'true';
+    process.env.MARSHANS_WHATSAPP_ORDER_DELIVERED_ENABLED = 'true';
     process.env.MARSHANS_WHATSAPP_TEMPLATE_APPROVAL_STATUS = 'APPROVED';
     process.env.MARSHANS_WHATSAPP_PHONE_NUMBER_ID = '1406196542585589';
     process.env.MARSHANS_WHATSAPP_ACCESS_TOKEN = 'test_token_only';

@@ -60,6 +60,10 @@ async function runTestSuite() {
       delete process.env.CHIPAKK_WHATSAPP_TEMPLATE_ORDER_CONFIRMATION;
 
       process.env.MARSHANS_WHATSAPP_ENABLED = 'true';
+      process.env.MARSHANS_WHATSAPP_ORDER_CONFIRMATION_ENABLED = 'true';
+      process.env.MARSHANS_WHATSAPP_SHIPPING_UPDATE_ENABLED = 'true';
+      process.env.MARSHANS_WHATSAPP_OUT_FOR_DELIVERY_ENABLED = 'true';
+      process.env.MARSHANS_WHATSAPP_ORDER_DELIVERED_ENABLED = 'true';
       process.env.MARSHANS_WHATSAPP_TEMPLATE_APPROVAL_STATUS = 'APPROVED';
       process.env.MARSHANS_WHATSAPP_PHONE_NUMBER_ID = 'test_phone_id';
       process.env.MARSHANS_WHATSAPP_ACCESS_TOKEN = 'test_access_token';
@@ -165,6 +169,7 @@ async function runTestSuite() {
 
     check('2.5 Template status APPROVED with valid credentials enables ACTIVE sending', () => {
       process.env.MARSHANS_WHATSAPP_ENABLED = 'true';
+      process.env.MARSHANS_WHATSAPP_ORDER_CONFIRMATION_ENABLED = 'true';
       process.env.MARSHANS_WHATSAPP_TEMPLATE_APPROVAL_STATUS = 'APPROVED';
       process.env.MARSHANS_WHATSAPP_PHONE_NUMBER_ID = '123456';
       process.env.MARSHANS_WHATSAPP_ACCESS_TOKEN = 'token_abc';
@@ -433,6 +438,10 @@ async function runTestSuite() {
     try {
       await asyncCheck('6.1 Shipping update dispatches in gated status when pending approval', async () => {
         process.env.MARSHANS_WHATSAPP_ENABLED = 'true';
+        process.env.MARSHANS_WHATSAPP_ORDER_CONFIRMATION_ENABLED = 'true';
+        process.env.MARSHANS_WHATSAPP_SHIPPING_UPDATE_ENABLED = 'true';
+        process.env.MARSHANS_WHATSAPP_OUT_FOR_DELIVERY_ENABLED = 'true';
+        process.env.MARSHANS_WHATSAPP_ORDER_DELIVERED_ENABLED = 'true';
         process.env.MARSHANS_WHATSAPP_TEMPLATE_APPROVAL_STATUS = 'PENDING';
         whatsappConsentService.clearConsentSchemaCache();
 
@@ -546,6 +555,10 @@ async function runTestSuite() {
 
     await asyncCheck('9.1 Mocked Meta transport sends 5-param confirmation for Store 2 Prepaid & COD (plus parses JSON shipping_address)', async () => {
       process.env.MARSHANS_WHATSAPP_ENABLED = 'true';
+      process.env.MARSHANS_WHATSAPP_ORDER_CONFIRMATION_ENABLED = 'true';
+      process.env.MARSHANS_WHATSAPP_SHIPPING_UPDATE_ENABLED = 'true';
+      process.env.MARSHANS_WHATSAPP_OUT_FOR_DELIVERY_ENABLED = 'true';
+      process.env.MARSHANS_WHATSAPP_ORDER_DELIVERED_ENABLED = 'true';
       process.env.MARSHANS_WHATSAPP_TEMPLATE_APPROVAL_STATUS = 'APPROVED';
       process.env.MARSHANS_WHATSAPP_PHONE_NUMBER_ID = 'mock_phone_id';
       process.env.MARSHANS_WHATSAPP_ACCESS_TOKEN = 'mock_access_token';
@@ -724,6 +737,10 @@ async function runTestSuite() {
 
     await asyncCheck('9.1b Store 2 Direct Prepaid, Direct COD & Magic Checkout hydrate customer_phone/items and prevent read duplicates', async () => {
       process.env.MARSHANS_WHATSAPP_ENABLED = 'true';
+      process.env.MARSHANS_WHATSAPP_ORDER_CONFIRMATION_ENABLED = 'true';
+      process.env.MARSHANS_WHATSAPP_SHIPPING_UPDATE_ENABLED = 'true';
+      process.env.MARSHANS_WHATSAPP_OUT_FOR_DELIVERY_ENABLED = 'true';
+      process.env.MARSHANS_WHATSAPP_ORDER_DELIVERED_ENABLED = 'true';
       process.env.MARSHANS_WHATSAPP_TEMPLATE_APPROVAL_STATUS = 'APPROVED';
       process.env.MARSHANS_WHATSAPP_PHONE_NUMBER_ID = 'mock_phone_id';
       process.env.MARSHANS_WHATSAPP_ACCESS_TOKEN = 'mock_access_token';
@@ -969,6 +986,7 @@ async function runTestSuite() {
 
     check('9.3 describeReadiness returns safe booleans only without secrets', () => {
       process.env.MARSHANS_WHATSAPP_ENABLED = 'true';
+      process.env.MARSHANS_WHATSAPP_ORDER_CONFIRMATION_ENABLED = 'true';
       process.env.MARSHANS_WHATSAPP_TEMPLATE_APPROVAL_STATUS = 'APPROVED';
       process.env.MARSHANS_WHATSAPP_PHONE_NUMBER_ID = 'secret_phone_123';
       process.env.MARSHANS_WHATSAPP_ACCESS_TOKEN = 'secret_token_999';
