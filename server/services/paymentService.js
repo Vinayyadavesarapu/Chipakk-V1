@@ -1280,18 +1280,135 @@ const handleWebhook = async (rawBody, signatureHeader) => {
  * Safely enforces paid-only preconditions, prevents COD Razorpay refunds, prevents duplicate refunds,
  * cancels unshipped Store 2 Shiprocket orders, and writes audit + status history records.
  */
+const parseStrictRefundAmountPaise = (rawValue) => {
+  if (rawValue === null || rawValue === undefined || typeof rawValue === 'boolean' || typeof rawValue === 'object') {
+    throw Object.assign(new Error('Invalid refund amount_paise: must be a positive integer.'), { status: 400, statusCode: 400 });
+  }
+  let parsed;
+  if (typeof rawValue === 'number') {
+    if (!Number.isFinite(rawValue) || !Number.isInteger(rawValue)) {
+      throw Object.assign(new Error('Invalid refund amount_paise: fractional or non-finite values are not allowed.'), { status: 400, statusCode: 400 });
+    }
+    parsed = rawValue;
+  } else if (typeof rawValue === 'string') {
+    const trimmed = rawValue.trim();
+    if (!trimmed || !/^\d+$/.test(trimmed)) {
+      throw Object.assign(new Error('Invalid refund amount_paise: must be a positive whole-integer paise amount.'), { status: 400, statusCode: 400 });
+    }
+    parsed = Number(trimmed);
+  } else {
+    throw Object.assign(new Error('Invalid refund amount_paise: must be a positive integer.'), { status: 400, statusCode: 400 });
+  }
+
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+    throw Object.assign(new Error('Invalid refund amount_paise: must be greater than 0.'), { status: 400, statusCode: 400 });
+  }
+  return parsed;
+};
+
+const parseStrictRefundAmountRupeesToPaise = (rawValue) => {
+  if (rawValue === null || rawValue === undefined || typeof rawValue === 'boolean' || typeof rawValue === 'object') {
+    throw Object.assign(new Error('Invalid refund amount_rupees: must be a positive decimal amount with at most 2 decimal places.'), { status: 400, statusCode: 400 });
+  }
+  let strVal;
+  if (typeof rawValue === 'number') {
+    if (!Number.isFinite(rawValue) || rawValue <= 0) {
+      throw Object.assign(new Error('Invalid refund amount_rupees: must be a finite positive number.'), { status: 400, statusCode: 400 });
+    }
+    strVal = String(rawValue);
+  } else if (typeof rawValue === 'string') {
+    strVal = rawValue.trim();
+  } else {
+    throw Object.assign(new Error('Invalid refund amount_rupees: must be a positive amount.'), { status: 400, statusCode: 400 });
+  }
+
+  if (!strVal || !/^\d+(?:\.\d{1,2})?$/.test(strVal)) {
+    throw Object.assign(
+      new Error('Invalid refund amount_rupees: provide a positive rupee amount with at most 2 decimal places (no rounding or non-numeric characters).'),
+      { status: 400, statusCode: 400 }
+    );
+  }
+
+  const [wholePart, fracPart = ''] = strVal.split('.');
+  const paddedFrac = (fracPart + '00').slice(0, 2);
+  const paise = Number(wholePart) * 100 + Number(paddedFrac);
+
+  if (!Number.isSafeInteger(paise) || paise <= 0) {
+    throw Object.assign(new Error('Invalid refund amount_rupees: must be greater than 0.'), { status: 400, statusCode: 400 });
+  }
+  return paise;
+};
+
+const parseStrictRefundIdempotencyKey = (rawKey) => {
+  if (rawKey === undefined) return undefined;
+  if (rawKey === null || typeof rawKey !== 'string') {
+    throw Object.assign(new Error('Invalid idempotency_key: must be a non-empty string.'), { status: 400, statusCode: 400 });
+  }
+  const trimmed = rawKey.trim();
+  if (!trimmed || trimmed.length > 100) {
+    throw Object.assign(new Error('Invalid idempotency_key: must be 1 to 100 non-whitespace characters.'), { status: 400, statusCode: 400 });
+  }
+  return trimmed;
+};
+
+const parseStrictRefundRequest = ({ body = {}, headers = {} } = {}) => {
+  if (body !== undefined && body !== null && (typeof body !== 'object' || Array.isArray(body))) {
+    throw Object.assign(new Error('Invalid refund request payload.'), { status: 400, statusCode: 400 });
+  }
+  const safeBody = body || {};
+  const safeHeaders = headers || {};
+
+  const hasPaise = safeBody.amount_paise !== undefined;
+  const hasRupees = safeBody.amount_rupees !== undefined;
+  if (hasPaise && hasRupees) {
+    throw Object.assign(new Error('Provide either amount_paise or amount_rupees, not both.'), { status: 400, statusCode: 400 });
+  }
+
+  let amountPaise = undefined;
+  if (hasPaise) {
+    amountPaise = parseStrictRefundAmountPaise(safeBody.amount_paise);
+  } else if (hasRupees) {
+    amountPaise = parseStrictRefundAmountRupeesToPaise(safeBody.amount_rupees);
+  }
+
+  const headerKeyRaw = safeHeaders['idempotency-key'] !== undefined
+    ? safeHeaders['idempotency-key']
+    : safeHeaders['x-idempotency-key'];
+  const bodyKeyRaw = safeBody.idempotency_key;
+
+  const parsedHeaderKey = headerKeyRaw !== undefined ? parseStrictRefundIdempotencyKey(headerKeyRaw) : undefined;
+  const parsedBodyKey = bodyKeyRaw !== undefined ? parseStrictRefundIdempotencyKey(bodyKeyRaw) : undefined;
+  if (parsedHeaderKey !== undefined && parsedBodyKey !== undefined && parsedHeaderKey !== parsedBodyKey) {
+    throw Object.assign(new Error('Conflicting idempotency keys between header and request body.'), { status: 400, statusCode: 400 });
+  }
+
+  const idempotencyKey = parsedHeaderKey !== undefined ? parsedHeaderKey : parsedBodyKey;
+  return {
+    amountPaise,
+    ...(idempotencyKey !== undefined ? { idempotencyKey } : {})
+  };
+};
+
 const processOrderRefund = async ({
   orderId,
   isCustomForge = false,
-  amountPaise = null,
+  amountPaise = undefined,
   reason = 'Customer order refund',
   adminUser = null,
-  storeId = 2
+  storeId = 2,
+  idempotencyKey = undefined
 } = {}) => {
   const sId = parseInt(storeId, 10) || 1;
   if (sId !== 1 && sId !== 2) {
     throw Object.assign(new Error('Refunds are supported for Store 1 and Store 2 only.'), { status: 403, statusCode: 403 });
   }
+
+  const validatedAmountPaise = amountPaise !== undefined
+    ? parseStrictRefundAmountPaise(amountPaise)
+    : undefined;
+  const validatedIdempotencyKey = idempotencyKey !== undefined
+    ? parseStrictRefundIdempotencyKey(idempotencyKey)
+    : undefined;
 
   const cleanId = String(orderId || '').trim();
   const numId = parseInt(cleanId, 10);
@@ -1324,10 +1441,26 @@ const processOrderRefund = async ({
     throw Object.assign(new Error('Cash on Delivery orders cannot be refunded through Razorpay.'), { status: 400, statusCode: 400 });
   }
   if (String(ord.payment_status || '').toLowerCase() === 'refunded') {
-    throw Object.assign(new Error('This order has already been refunded.'), { status: 400, statusCode: 400 });
+    throw Object.assign(
+      new Error('This order has already been refunded. Please check and reconcile any further refund details manually in the Razorpay Dashboard.'),
+      { status: 400, statusCode: 400 }
+    );
   }
   if (String(ord.payment_status || '').toLowerCase() !== 'paid') {
     throw Object.assign(new Error('Only paid prepaid orders can be refunded.'), { status: 400, statusCode: 400 });
+  }
+
+  const hasRecordedRefund = Boolean(
+    (ord.refund_id && String(ord.refund_id).trim()) ||
+    Number(ord.refund_amount || 0) > 0 ||
+    (ord.refund_status && String(ord.refund_status).trim()) ||
+    ord.refunded_at
+  );
+  if (hasRecordedRefund) {
+    throw Object.assign(
+      new Error('An existing refund is already recorded for this order. Repeat admin refunds are temporarily disabled; please reconcile or issue additional refunds manually in the Razorpay Dashboard.'),
+      { status: 409, statusCode: 409 }
+    );
   }
 
   // Locate captured gateway_payment_id
@@ -1355,9 +1488,20 @@ const processOrderRefund = async ({
   }
 
   const maxRefundPaise = sId === 2 ? (parseInt(ord.total_price, 10) || 0) : ((parseInt(ord.total_price, 10) || 0) * 100);
-  const reqRefundPaise = (amountPaise !== null && amountPaise !== undefined && Number(amountPaise) > 0)
-    ? Math.min(Math.round(Number(amountPaise)), maxRefundPaise)
-    : maxRefundPaise;
+  if (maxRefundPaise <= 0) {
+    throw Object.assign(new Error('Order refundable total must be greater than 0.'), { status: 400, statusCode: 400 });
+  }
+
+  let reqRefundPaise = maxRefundPaise;
+  if (validatedAmountPaise !== undefined) {
+    if (validatedAmountPaise > maxRefundPaise) {
+      throw Object.assign(
+        new Error(`Requested refund amount (${validatedAmountPaise} paise) exceeds order total (${maxRefundPaise} paise).`),
+        { status: 400, statusCode: 400 }
+      );
+    }
+    reqRefundPaise = validatedAmountPaise;
+  }
 
   const refundResult = await razorpayService.createRefund({
     paymentId: gatewayPaymentId,
@@ -1365,7 +1509,8 @@ const processOrderRefund = async ({
     notes: {
       order_number: ord.order_number,
       reason: String(reason || 'Admin refund').slice(0, 200),
-      admin_uid: adminUser?.uid || 'admin'
+      admin_uid: adminUser?.uid || 'admin',
+      ...(validatedIdempotencyKey ? { idempotency_key: validatedIdempotencyKey } : {})
     },
     storeId: sId
   });
@@ -1392,7 +1537,7 @@ const processOrderRefund = async ({
            updated_at = NOW()
        WHERE id = ?`,
       isFullRefund
-        ? [isFullRefund ? 'refunded' : 'paid', cancelVal, refundResult.refund_id, refundResult.amount, refundResult.status || 'processed', ord.id]
+        ? ['refunded', cancelVal, refundResult.refund_id, refundResult.amount, refundResult.status || 'processed', ord.id]
         : ['paid', refundResult.refund_id, refundResult.amount, refundResult.status || 'processed', ord.id]
     );
   } else {
@@ -1455,11 +1600,13 @@ const processOrderRefund = async ({
     refunded: true,
     order_id: ord.id,
     order_number: ord.order_number,
+    is_custom_forge: targetTable === 'custom_forge_orders',
     payment_status: isFullRefund ? 'refunded' : 'paid',
     refund_id: refundResult.refund_id,
     refund_amount_paise: refundResult.amount,
     refund_amount_rupees: Math.round(refundResult.amount / 100),
-    refund_status: refundResult.status
+    refund_status: refundResult.status,
+    ...(validatedIdempotencyKey ? { idempotency_key: validatedIdempotencyKey } : {})
   };
 };
 
@@ -1607,6 +1754,10 @@ module.exports = {
   verifyPayment,
   handleWebhook,
   processOrderRefund,
+  parseStrictRefundAmountPaise,
+  parseStrictRefundAmountRupeesToPaise,
+  parseStrictRefundIdempotencyKey,
+  parseStrictRefundRequest,
   getPaymentStatus,
   promoteCouponReservation,
   releaseCouponReservation,

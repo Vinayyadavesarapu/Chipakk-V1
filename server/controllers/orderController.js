@@ -838,15 +838,13 @@ const adminShiprocketPickupLocationsHandler = async (req, res, next) => {
 const adminOrderRefundHandler = async (req, res, next) => {
   try {
     const storeId = parseInt(req.storeId, 10) || 1;
-    const { amount_rupees, amount_paise, reason, is_custom_forge } = req.body || {};
+    const { reason, is_custom_forge } = req.body || {};
     const paymentService = require('../services/paymentService');
 
-    let finalAmountPaise = null;
-    if (amount_paise !== undefined && amount_paise !== null && amount_paise !== '') {
-      finalAmountPaise = Math.round(Number(amount_paise));
-    } else if (amount_rupees !== undefined && amount_rupees !== null && amount_rupees !== '') {
-      finalAmountPaise = Math.round(Number(amount_rupees) * 100);
-    }
+    const { amountPaise, idempotencyKey } = paymentService.parseStrictRefundRequest({
+      body: req.body || {},
+      headers: req.headers || {}
+    });
 
     const rawId = String(req.params.id || '').trim();
     const isCf = storeId === 2 && (rawId.startsWith('CF-') || Boolean(is_custom_forge));
@@ -854,7 +852,8 @@ const adminOrderRefundHandler = async (req, res, next) => {
     const result = await paymentService.processOrderRefund({
       orderId: rawId,
       isCustomForge: isCf,
-      amountPaise: finalAmountPaise,
+      ...(amountPaise !== undefined ? { amountPaise } : {}),
+      ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
       reason: reason || 'Admin initiated refund',
       adminUser: req.user || req.admin || { email: 'Admin' },
       storeId
@@ -873,15 +872,16 @@ const adminOrderRefundHandler = async (req, res, next) => {
           refund_amount_paise: result.refund_amount_paise,
           refund_status: result.refund_status,
           old_status: 'paid',
-          new_status: 'refunded'
+          new_status: result.payment_status || 'refunded'
         }
       ).catch((err) => console.error('[Audit Log Error]', err.message));
     }
 
     return sendSuccess(res, result, 'Razorpay refund initiated successfully');
   } catch (error) {
-    if (error.statusCode) {
-      return sendError(res, error.message, error.statusCode);
+    const errStatus = error.statusCode || (Number.isInteger(error.status) && error.status >= 400 && error.status < 600 ? error.status : null);
+    if (errStatus) {
+      return sendError(res, error.message, errStatus);
     }
     return next(error);
   }
