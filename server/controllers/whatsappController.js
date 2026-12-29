@@ -169,8 +169,12 @@ const handleWhatsAppWebhookHandler = async (req, res) => {
       timestamp: new Date().toISOString()
     });
   } catch (error) {
-    console.error('[WhatsApp Webhook] Unexpected handler error:', error.message);
-    return sendError(res, 'Failed to process WhatsApp webhook event', 500);
+    const statusCode = Number(error?.statusCode) || 500;
+    console.error('[WhatsApp Webhook] Handler error:', error.message);
+    return sendError(res, error.message || 'Failed to process WhatsApp webhook event', statusCode, {
+      code: error.code || 'WHATSAPP_WEBHOOK_ERROR',
+      retryable: Boolean(error.retryable || statusCode >= 500)
+    });
   }
 };
 
@@ -214,8 +218,12 @@ const handleChipakkWhatsAppWebhookHandler = async (req, res) => {
       timestamp: new Date().toISOString()
     });
   } catch (error) {
-    console.error('[CHIPAKK WhatsApp Webhook] Unexpected handler error:', error.message);
-    return sendError(res, 'Failed to process WhatsApp webhook event', 500);
+    const statusCode = Number(error?.statusCode) || 500;
+    console.error('[CHIPAKK WhatsApp Webhook] Handler error:', error.message);
+    return sendError(res, error.message || 'Failed to process WhatsApp webhook event', statusCode, {
+      code: error.code || 'WHATSAPP_WEBHOOK_ERROR',
+      retryable: Boolean(error.retryable || statusCode >= 500)
+    });
   }
 };
 

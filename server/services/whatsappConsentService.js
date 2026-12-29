@@ -549,113 +549,151 @@ async function recordOptOut({
     return { ok: false, reason: 'INVALID_PHONE' };
   }
 
-  const schema = await checkConsentTablesAvailable(conn);
-  if (!schema.available) {
-    return { ok: false, reason: 'CONSENT_TABLES_UNAVAILABLE' };
-  }
+  const runOptOutWork = async (dbConn) => {
+    const schema = await checkConsentTablesAvailable(dbConn);
+    if (!schema.available) {
+      return { ok: false, reason: 'CONSENT_TABLES_UNAVAILABLE' };
+    }
 
-  const authSource = resolveAuthoritativeSource(source);
-  const now = new Date();
-  let effectiveTs = eventTimestamp instanceof Date && !Number.isNaN(eventTimestamp.getTime())
-    ? eventTimestamp
-    : now;
-  // Never allow skewed future Meta clock to outrank future real checkouts
-  if (effectiveTs.getTime() > now.getTime() + 60000) {
-    effectiveTs = now;
-  }
-  const expiresAt = getRetentionExpiryDate(now);
+    const authSource = resolveAuthoritativeSource(source);
+    const now = new Date();
+    let effectiveTs = eventTimestamp instanceof Date && !Number.isNaN(eventTimestamp.getTime())
+      ? eventTimestamp
+      : now;
+    // Never allow skewed future Meta clock to outrank future real checkouts
+    if (effectiveTs.getTime() > now.getTime() + 60000) {
+      effectiveTs = now;
+    }
+    const expiresAt = getRetentionExpiryDate(now);
 
-  // Deduplicate inbound Meta wamid
-  if (inboundMessageId) {
-    const [existingWamid] = await conn.execute(
-      'SELECT id FROM whatsapp_consent_events WHERE inbound_message_id = ? LIMIT 1',
-      [String(inboundMessageId).trim()]
+    // Deduplicate inbound Meta wamid
+    if (inboundMessageId) {
+      const [existingWamid] = await dbConn.execute(
+        'SELECT id FROM whatsapp_consent_events WHERE inbound_message_id = ? LIMIT 1',
+        [String(inboundMessageId).trim()]
+      );
+      if (existingWamid && existingWamid.length > 0) {
+        return { ok: true, outcome: 'duplicate', phone: cleanPhone };
+      }
+    }
+
+    let eventId = null;
+    try {
+      const [insRes] = await dbConn.execute(
+        `INSERT INTO whatsapp_consent_events (
+          store_id, phone_normalized, customer_id, order_id, is_custom_forge,
+          scope, consent_status, consent_source, inbound_message_id, retention_expires_at, created_at
+        ) VALUES (${sId}, ?, ?, ?, ?, 'all', 'withdrawn', ?, ?, ?, ?)`,
+        [
+          cleanPhone,
+          customerId || null,
+          orderId || null,
+          isCustomForge ? 1 : 0,
+          authSource,
+          inboundMessageId ? String(inboundMessageId).trim() : null,
+          expiresAt,
+          effectiveTs
+        ]
+      );
+      eventId = insRes?.insertId || null;
+    } catch (insErr) {
+      if (insErr && (insErr.code === 'ER_DUP_ENTRY' || String(insErr.message || '').includes('Duplicate'))) {
+        return { ok: true, outcome: 'duplicate', phone: cleanPhone };
+      }
+      throw insErr;
+    }
+
+    // Prevent delayed STOP webhooks from overwriting a newer explicit opt-in decision
+    const [prefRows] = await dbConn.execute(
+      `SELECT id, opted_out, last_event_timestamp FROM whatsapp_phone_preferences WHERE store_id = ${sId} AND phone_normalized = ? LIMIT 1`,
+      [cleanPhone]
     );
-    if (existingWamid && existingWamid.length > 0) {
-      return { ok: true, outcome: 'duplicate', phone: cleanPhone };
+
+    if (prefRows && prefRows.length > 0 && prefRows[0].last_event_timestamp) {
+      const lastTs = new Date(prefRows[0].last_event_timestamp).getTime();
+      if (Number.isFinite(lastTs) && effectiveTs.getTime() < lastTs) {
+        return { ok: true, outcome: 'ignored_stale_replay', phone: cleanPhone, event_id: eventId };
+      }
+    }
+
+    await dbConn.execute(
+      `INSERT INTO whatsapp_phone_preferences (
+        store_id, phone_normalized, opted_out, opted_out_at, opt_out_source,
+        last_event_timestamp, last_consent_event_id
+      ) VALUES (${sId}, ?, 1, ?, ?, ?, ?)
+      ON DUPLICATE KEY UPDATE
+        opted_out = IF(last_event_timestamp IS NULL OR last_event_timestamp <= VALUES(last_event_timestamp), 1, opted_out),
+        opted_out_at = IF(last_event_timestamp IS NULL OR last_event_timestamp <= VALUES(last_event_timestamp), VALUES(opted_out_at), opted_out_at),
+        opt_out_source = IF(last_event_timestamp IS NULL OR last_event_timestamp <= VALUES(last_event_timestamp), VALUES(opt_out_source), opt_out_source),
+        last_event_timestamp = IF(last_event_timestamp IS NULL OR last_event_timestamp <= VALUES(last_event_timestamp), VALUES(last_event_timestamp), last_event_timestamp),
+        last_consent_event_id = IF(last_event_timestamp IS NULL OR last_event_timestamp <= VALUES(last_event_timestamp), VALUES(last_consent_event_id), last_consent_event_id),
+        updated_at = NOW()`,
+      [cleanPhone, effectiveTs, authSource, effectiveTs, eventId]
+    );
+
+    // Cancel only pending scheduled feedback rows created <= effectiveTs AND belonging to orders consented <= effectiveTs
+    try {
+      await dbConn.execute(
+        `UPDATE whatsapp_notification_logs
+         SET status = 'skipped', error_message = 'CUSTOMER_OPTED_OUT', updated_at = NOW()
+         WHERE store_id = ${sId} AND event_type = 'customer_feedback' AND status = 'scheduled'
+           AND recipient_phone = ? AND created_at <= ?
+           AND NOT EXISTS (
+             SELECT 1 FROM orders o
+             WHERE o.id = whatsapp_notification_logs.order_id
+               AND whatsapp_notification_logs.is_custom_forge = 0
+               AND o.store_id = ${sId}
+               AND o.whatsapp_consent_at > ?
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM custom_forge_orders cfo
+             WHERE cfo.id = whatsapp_notification_logs.order_id
+               AND whatsapp_notification_logs.is_custom_forge = 1
+               AND cfo.store_id = ${sId}
+               AND cfo.whatsapp_consent_at > ?
+           )`,
+        [cleanPhone, effectiveTs, effectiveTs, effectiveTs]
+      );
+    } catch (_) {}
+
+    return { ok: true, outcome: 'opted_out', phone: cleanPhone, event_id: eventId };
+  };
+
+  if (conn === pool && typeof pool.getConnection === 'function') {
+    let connection = null;
+    try {
+      connection = await pool.getConnection();
+    } catch (connErr) {
+      const code = connErr?.code || connErr?.errors?.[0]?.code || '';
+      if (process.env.NODE_ENV !== 'production' && ['ECONNREFUSED', 'ER_ACCESS_DENIED_ERROR', 'ENOTFOUND'].includes(code)) {
+        return runOptOutWork(pool);
+      }
+      throw connErr;
+    }
+
+    if (!connection || typeof connection.beginTransaction !== 'function') {
+      if (connection && typeof connection.release === 'function') connection.release();
+      return runOptOutWork(pool);
+    }
+
+    try {
+      await connection.beginTransaction();
+      const txRes = await runOptOutWork(connection);
+      if (!txRes.ok) {
+        await connection.rollback().catch(() => {});
+      } else {
+        await connection.commit();
+      }
+      return txRes;
+    } catch (txErr) {
+      await connection.rollback().catch(() => {});
+      throw txErr;
+    } finally {
+      if (connection) connection.release();
     }
   }
 
-  let eventId = null;
-  try {
-    const [insRes] = await conn.execute(
-      `INSERT INTO whatsapp_consent_events (
-        store_id, phone_normalized, customer_id, order_id, is_custom_forge,
-        scope, consent_status, consent_source, inbound_message_id, retention_expires_at, created_at
-      ) VALUES (${sId}, ?, ?, ?, ?, 'all', 'withdrawn', ?, ?, ?, ?)`,
-      [
-        cleanPhone,
-        customerId || null,
-        orderId || null,
-        isCustomForge ? 1 : 0,
-        authSource,
-        inboundMessageId ? String(inboundMessageId).trim() : null,
-        expiresAt,
-        effectiveTs
-      ]
-    );
-    eventId = insRes?.insertId || null;
-  } catch (insErr) {
-    if (insErr && (insErr.code === 'ER_DUP_ENTRY' || String(insErr.message || '').includes('Duplicate'))) {
-      return { ok: true, outcome: 'duplicate', phone: cleanPhone };
-    }
-    throw insErr;
-  }
-
-  // Prevent delayed STOP webhooks from overwriting a newer explicit opt-in decision
-  const [prefRows] = await conn.execute(
-    `SELECT id, opted_out, last_event_timestamp FROM whatsapp_phone_preferences WHERE store_id = ${sId} AND phone_normalized = ? LIMIT 1`,
-    [cleanPhone]
-  );
-
-  if (prefRows && prefRows.length > 0 && prefRows[0].last_event_timestamp) {
-    const lastTs = new Date(prefRows[0].last_event_timestamp).getTime();
-    if (Number.isFinite(lastTs) && effectiveTs.getTime() < lastTs) {
-      return { ok: true, outcome: 'ignored_stale_replay', phone: cleanPhone, event_id: eventId };
-    }
-  }
-
-  await conn.execute(
-    `INSERT INTO whatsapp_phone_preferences (
-      store_id, phone_normalized, opted_out, opted_out_at, opt_out_source,
-      last_event_timestamp, last_consent_event_id
-    ) VALUES (${sId}, ?, 1, ?, ?, ?, ?)
-    ON DUPLICATE KEY UPDATE
-      opted_out = IF(last_event_timestamp IS NULL OR last_event_timestamp <= VALUES(last_event_timestamp), 1, opted_out),
-      opted_out_at = IF(last_event_timestamp IS NULL OR last_event_timestamp <= VALUES(last_event_timestamp), VALUES(opted_out_at), opted_out_at),
-      opt_out_source = IF(last_event_timestamp IS NULL OR last_event_timestamp <= VALUES(last_event_timestamp), VALUES(opt_out_source), opt_out_source),
-      last_event_timestamp = IF(last_event_timestamp IS NULL OR last_event_timestamp <= VALUES(last_event_timestamp), VALUES(last_event_timestamp), last_event_timestamp),
-      last_consent_event_id = IF(last_event_timestamp IS NULL OR last_event_timestamp <= VALUES(last_event_timestamp), VALUES(last_consent_event_id), last_consent_event_id),
-      updated_at = NOW()`,
-    [cleanPhone, effectiveTs, authSource, effectiveTs, eventId]
-  );
-
-  // Cancel only pending scheduled feedback rows created <= effectiveTs AND belonging to orders consented <= effectiveTs
-  try {
-    await conn.execute(
-      `UPDATE whatsapp_notification_logs
-       SET status = 'skipped', error_message = 'CUSTOMER_OPTED_OUT', updated_at = NOW()
-       WHERE store_id = ${sId} AND event_type = 'customer_feedback' AND status = 'scheduled'
-         AND recipient_phone = ? AND created_at <= ?
-         AND NOT EXISTS (
-           SELECT 1 FROM orders o
-           WHERE o.id = whatsapp_notification_logs.order_id
-             AND whatsapp_notification_logs.is_custom_forge = 0
-             AND o.store_id = ${sId}
-             AND o.whatsapp_consent_at > ?
-         )
-         AND NOT EXISTS (
-           SELECT 1 FROM custom_forge_orders cfo
-           WHERE cfo.id = whatsapp_notification_logs.order_id
-             AND whatsapp_notification_logs.is_custom_forge = 1
-             AND cfo.store_id = ${sId}
-             AND cfo.whatsapp_consent_at > ?
-         )`,
-      [cleanPhone, effectiveTs, effectiveTs, effectiveTs]
-    );
-  } catch (_) {}
-
-  return { ok: true, outcome: 'opted_out', phone: cleanPhone, event_id: eventId };
+  return runOptOutWork(conn);
 }
 
 /**

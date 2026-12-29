@@ -59,8 +59,93 @@ const processedWebhookEvents = new Map();
 
 // Durable cross-worker pre-send claim lease duration (seconds)
 const CLAIM_LEASE_SECONDS = 30;
+function getMaxDefiniteRetryAttempts() {
+  return Math.min(
+    5,
+    Math.max(1, parseInt(process.env.MARSHANS_WHATSAPP_MAX_RETRY_ATTEMPTS || '3', 10) || 3)
+  );
+}
 
-// Valid status transitions (failed may follow queued/sent/delivered/acceptance_uncertain/sending, never overwrite read)
+const COD_PAYMENT_METHODS = new Set(['COD', 'CASH ON DELIVERY', 'CASH_ON_DELIVERY']);
+function isCodPaymentMethod(paymentMethod) {
+  return COD_PAYMENT_METHODS.has(String(paymentMethod || '').trim().toUpperCase());
+}
+
+const ACCEPTED_RETAIL_COD_STAGES = new Set([
+  'CONFIRMED',
+  'ORDER CONFIRMED',
+  'PROCESSING',
+  'PREPARING',
+  'QUALITY CHECK',
+  'QUALITY_CHECK',
+  'READY',
+  'READY_TO_SHIP',
+  'PACKED'
+]);
+const ACCEPTED_CF_COD_STAGES = new Set([
+  'ORDER_PLACED',
+  '3D_PRINTING',
+  'POST_PROCESSING',
+  'NAMEPLATE_FABRICATION',
+  'QUALITY_CHECK',
+  'READY_TO_SHIP'
+]);
+const DISALLOWED_CONFIRMATION_STAGES = new Set([
+  'FAILED',
+  'PAYMENT_FAILED',
+  'CANCELLED',
+  'CANCELED',
+  'RETURNED',
+  'REFUNDED',
+  'EXPIRED',
+  'ABANDONED',
+  'SHIPPED',
+  'IN_TRANSIT',
+  'IN TRANSIT',
+  'OUT_FOR_DELIVERY',
+  'OUT FOR DELIVERY',
+  'DELIVERED',
+  'RTO_INITIATED',
+  'RTO INITIATED',
+  'RTO_DELIVERED',
+  'RTO DELIVERED'
+]);
+const SHIPPED_PRIMARY_STAGES = new Set(['SHIPPED', 'IN_TRANSIT', 'IN TRANSIT']);
+const OFD_DISALLOWED_PRIMARY_STAGES = new Set([
+  'NEW',
+  'PENDING',
+  'PENDING_PAYMENT',
+  'PAYMENT_PENDING',
+  'DRAFT',
+  'CONFIRMED',
+  'ORDER CONFIRMED',
+  'PROCESSING',
+  'PREPARING',
+  'QUALITY CHECK',
+  'QUALITY_CHECK',
+  'ORDER_PLACED',
+  '3D_PRINTING',
+  'POST_PROCESSING',
+  'NAMEPLATE_FABRICATION',
+  'READY',
+  'READY_TO_SHIP',
+  'PACKED',
+  'AWB_ASSIGNED',
+  'LABEL_GENERATED',
+  'PICKUP_SCHEDULED',
+  'DELIVERED',
+  'CANCELLED',
+  'CANCELED',
+  'RETURNED',
+  'REFUNDED',
+  'RTO_INITIATED',
+  'RTO INITIATED',
+  'RTO_DELIVERED',
+  'RTO DELIVERED',
+  'FAILED'
+]);
+
+// Valid status transitions (failed may follow queued/sent/acceptance_uncertain/sending, never overwrite delivered/read)
 const STATUS_RANK = {
   scheduled: 0,
   gated: 0,
@@ -98,6 +183,17 @@ const TRACKING_ORDER_ID_PATTERN = /^(?:CF-MRSH-|MRSH-\d{4}|CF-\d{4}|CHP-\d{4}|OR
 
 // Later or terminal fulfillment stages for stale Store 2 shipping / out-for-delivery guards
 // Unexported process-local set marking ONLY synthetic QA objects created inside dispatchInternalQaTestMessage.
+const carrierSuppliedOfdPayloads = new WeakSet();
+
+/**
+ * Marks an OFD extraData payload object as having originated from a verified carrier webhook or persisted carrier record.
+ */
+function markCarrierOfdPayload(extraData) {
+  if (extraData && typeof extraData === 'object') {
+    carrierSuppliedOfdPayloads.add(extraData);
+  }
+  return extraData;
+}
 // Never forgeable via JSON payloads or customer/admin HTTP requests.
 const internalQaSyntheticOrders = new WeakSet();
 
@@ -806,21 +902,22 @@ function clearNotificationSchemaCache() {
   qaClaimColsExist = false;
 }
 
-async function checkTableExists() {
-  if (tableChecked) return tableExists;
+async function checkTableExists({ throwOnError = false } = {}) {
+  if (tableChecked && tableExists) return true;
   try {
     const [rows] = await pool.execute(
       "SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'whatsapp_notification_logs' LIMIT 1"
     );
     tableExists = Array.isArray(rows) && rows.some((r) => String(r.TABLE_NAME || '').toLowerCase() === 'whatsapp_notification_logs');
     if (tableExists) tableChecked = true;
-  } catch (_) {
-    tableExists = false;
+    return tableExists;
+  } catch (err) {
+    if (throwOnError) throw err;
+    return false;
   }
-  return tableExists;
 }
 
-async function checkClaimColumnsExist() {
+async function checkClaimColumnsExist({ throwOnError = false } = {}) {
   if (claimColsChecked && claimColsExist) return true;
   try {
     const [rows] = await pool.execute(
@@ -829,13 +926,14 @@ async function checkClaimColumnsExist() {
     const names = new Set((rows || []).map((r) => String(r.COLUMN_NAME || '').toLowerCase()));
     claimColsExist = names.has('claim_token') && names.has('correlation_id') && names.has('lease_expires_at');
     if (claimColsExist) claimColsChecked = true;
-  } catch (_) {
-    claimColsExist = false;
+    return claimColsExist;
+  } catch (err) {
+    if (throwOnError) throw err;
+    return false;
   }
-  return claimColsExist;
 }
 
-async function checkQaClaimColumnsExist() {
+async function checkQaClaimColumnsExist({ throwOnError = false } = {}) {
   if (qaClaimColsChecked && qaClaimColsExist) return true;
   try {
     const [rows] = await pool.execute(
@@ -844,10 +942,20 @@ async function checkQaClaimColumnsExist() {
     const names = new Set((rows || []).map((r) => String(r.COLUMN_NAME || '').toLowerCase()));
     qaClaimColsExist = names.has('claim_token') && names.has('correlation_id') && names.has('lease_expires_at');
     if (qaClaimColsExist) qaClaimColsChecked = true;
-  } catch (_) {
-    qaClaimColsExist = false;
+    return qaClaimColsExist;
+  } catch (err) {
+    if (throwOnError) throw err;
+    return false;
   }
-  return qaClaimColsExist;
+}
+
+async function checkSpecificTableExists(tableName) {
+  const [rows] = await pool.execute(
+    'SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? LIMIT 1',
+    [tableName]
+  );
+  const target = String(tableName || '').toLowerCase();
+  return Array.isArray(rows) && rows.some((r) => String(r?.TABLE_NAME || '').toLowerCase() === target);
 }
 
 /**
@@ -879,22 +987,22 @@ async function acquireNotificationSendClaim({
 }) {
   const claimToken = crypto.randomBytes(16).toString('hex');
   const correlationId = buildCorrelationId(storeId, eventType, orderId, isCustomForge);
-  const hasTable = await checkTableExists();
-  if (!hasTable) {
-    return {
-      claimed: true,
-      fallbackNoTable: true,
-      hasClaimCols: false,
-      claimToken,
-      correlationId
-    };
-  }
-
-  const hasClaimCols = await checkClaimColumnsExist();
   const payloadJson = payload ? JSON.stringify(payload) : null;
   const isCfFlag = isCustomForge ? 1 : 0;
 
   try {
+    const hasTable = await checkTableExists({ throwOnError: true });
+    if (!hasTable) {
+      return {
+        claimed: false,
+        reason: 'NOTIFICATION_JOURNAL_UNAVAILABLE',
+        existingStatus: 'error',
+        error: 'Notification journal table (whatsapp_notification_logs) is unavailable; refusing unguarded send.'
+      };
+    }
+
+    const hasClaimCols = await checkClaimColumnsExist({ throwOnError: true });
+
     // 1. Atomic initial insert race: at most ONE worker can create the unique (store_id, event_type, order_id, is_custom_forge) row
     let insertRes;
     if (hasClaimCols) {
@@ -930,8 +1038,10 @@ async function acquireNotificationSendClaim({
       return { claimed: true, hasClaimCols, claimToken, correlationId };
     }
 
-    // 2. Row already exists (e.g. 'scheduled' feedback, 'gated', 'skipped', or 'failed_definite').
+    // 2. Row already exists (e.g. 'scheduled' feedback, 'gated', 'skipped', or bounded 'failed_definite').
     // Atomically transition ONLY claimable non-accepted states with meta_message_id IS NULL into 'sending'.
+    const maxRetryAttempts = getMaxDefiniteRetryAttempts();
+
     let updRes;
     if (hasClaimCols) {
       [updRes] = await pool.execute(
@@ -951,17 +1061,21 @@ async function acquireNotificationSendClaim({
            attempts = attempts + 1,
            updated_at = NOW()
          WHERE store_id = ? AND event_type = ? AND order_id = ? AND is_custom_forge = ?
-           AND status IN ('scheduled', 'gated', 'skipped', 'failed_definite', 'rejected')
+           AND (
+             status IN ('scheduled', 'gated', 'skipped')
+             OR (status IN ('failed_definite', 'rejected') AND COALESCE(attempts, 0) < ?)
+           )
            AND COALESCE(error_message, '') NOT LIKE 'EVENT_DISABLED:%'
            AND COALESCE(error_message, '') NOT LIKE 'DISABLED:%'
            AND COALESCE(error_message, '') NOT LIKE 'HISTORICAL_BEFORE_ACTIVATION_CUTOFF:%'
-           AND COALESCE(error_message, '') NOT LIKE 'ACTIVATION_CUTOFF_%'
+           AND COALESCE(error_message, '') NOT LIKE 'ACTIVATION_CUTOFF_MISSING:%'
+           AND COALESCE(error_message, '') NOT LIKE 'ACTIVATION_CUTOFF_INVALID:%'
            AND COALESCE(error_message, '') NOT LIKE 'WhatsApp notifications are inactive%'
            AND meta_message_id IS NULL`,
         [
           recipientPhone, customerName, templateName, templateLanguage, templateStatus, payloadJson,
           claimToken, correlationId, CLAIM_LEASE_SECONDS,
-          storeId, eventType, orderId, isCfFlag
+          storeId, eventType, orderId, isCfFlag, maxRetryAttempts
         ]
       );
     } else {
@@ -979,16 +1093,20 @@ async function acquireNotificationSendClaim({
            attempts = attempts + 1,
            updated_at = NOW()
          WHERE store_id = ? AND event_type = ? AND order_id = ? AND is_custom_forge = ?
-           AND status IN ('scheduled', 'gated', 'skipped', 'failed_definite', 'rejected')
+           AND (
+             status IN ('scheduled', 'gated', 'skipped')
+             OR (status IN ('failed_definite', 'rejected') AND COALESCE(attempts, 0) < ?)
+           )
            AND COALESCE(error_message, '') NOT LIKE 'EVENT_DISABLED:%'
            AND COALESCE(error_message, '') NOT LIKE 'DISABLED:%'
            AND COALESCE(error_message, '') NOT LIKE 'HISTORICAL_BEFORE_ACTIVATION_CUTOFF:%'
-           AND COALESCE(error_message, '') NOT LIKE 'ACTIVATION_CUTOFF_%'
+           AND COALESCE(error_message, '') NOT LIKE 'ACTIVATION_CUTOFF_MISSING:%'
+           AND COALESCE(error_message, '') NOT LIKE 'ACTIVATION_CUTOFF_INVALID:%'
            AND COALESCE(error_message, '') NOT LIKE 'WhatsApp notifications are inactive%'
            AND meta_message_id IS NULL`,
         [
           recipientPhone, customerName, templateName, templateLanguage, templateStatus, payloadJson,
-          storeId, eventType, orderId, isCfFlag
+          storeId, eventType, orderId, isCfFlag, maxRetryAttempts
         ]
       );
     }
@@ -1000,11 +1118,11 @@ async function acquireNotificationSendClaim({
     // 3. Could not claim — inspect authoritative row state cleanly
     const [existingRows] = await pool.execute(
       hasClaimCols
-        ? `SELECT id, status, meta_message_id, correlation_id, lease_expires_at
+        ? `SELECT id, status, meta_message_id, correlation_id, lease_expires_at, attempts
            FROM whatsapp_notification_logs
            WHERE store_id = ? AND event_type = ? AND order_id = ? AND is_custom_forge = ?
            LIMIT 1`
-        : `SELECT id, status, meta_message_id, created_at
+        : `SELECT id, status, meta_message_id, created_at, attempts
            FROM whatsapp_notification_logs
            WHERE store_id = ? AND event_type = ? AND order_id = ? AND is_custom_forge = ?
            LIMIT 1`,
@@ -1018,7 +1136,6 @@ async function acquireNotificationSendClaim({
         ? new Date(existing.lease_expires_at).getTime() <= Date.now()
         : false;
       if (leaseExpired) {
-        // Worker crashed or lease elapsed without conclusive outcome -> mark acceptance_uncertain and NEVER auto-resend
         await pool.execute(
           `UPDATE whatsapp_notification_logs
            SET status = 'acceptance_uncertain',
@@ -1037,6 +1154,10 @@ async function acquireNotificationSendClaim({
       return { claimed: false, reason: 'ACCEPTANCE_UNCERTAIN_DO_NOT_RESEND', existingStatus, existing };
     }
 
+    if ((existingStatus === 'failed_definite' || existingStatus === 'rejected') && Number(existing?.attempts || 0) >= maxRetryAttempts) {
+      return { claimed: false, reason: 'CLAIM_RETRY_EXHAUSTED', existingStatus, existing };
+    }
+
     if (['queued', 'accepted', 'sent', 'delivered', 'read'].includes(existingStatus) || existing?.meta_message_id) {
       return { claimed: false, reason: 'ALREADY_SENT', existingStatus, existing };
     }
@@ -1046,6 +1167,94 @@ async function acquireNotificationSendClaim({
     console.warn('[WhatsApp Service] Claim acquisition failed, failing closed:', err.message);
     return { claimed: false, reason: 'CLAIM_DB_ERROR', existingStatus: 'error', error: err.message };
   }
+}
+
+/**
+ * Refreshes recipient_phone, customer_name, and payload in whatsapp_notification_logs
+ * under the still-exclusive active claim BEFORE calling Meta transport.
+ */
+async function syncClaimedNotificationPayload({
+  storeId,
+  orderId,
+  isCustomForge,
+  eventType,
+  claimToken,
+  hasClaimCols,
+  recipientPhone,
+  customerName,
+  payload
+}) {
+  const hasTable = await checkTableExists({ throwOnError: true });
+  if (!hasTable) {
+    return { ok: false, lostClaim: true, reason: 'NOTIFICATION_JOURNAL_UNAVAILABLE' };
+  }
+
+  const isCfFlag = isCustomForge ? 1 : 0;
+  const payloadJson = JSON.stringify(payload || null);
+  const [updRes] = hasClaimCols && claimToken
+    ? await pool.execute(
+        `UPDATE whatsapp_notification_logs
+         SET
+           recipient_phone = ?,
+           customer_name = ?,
+           payload = ?,
+           updated_at = NOW()
+         WHERE store_id = ? AND event_type = ? AND order_id = ? AND is_custom_forge = ?
+           AND status = 'sending' AND claim_token = ?
+           AND (lease_expires_at IS NULL OR lease_expires_at > NOW())`,
+        [recipientPhone, customerName, payloadJson, storeId, eventType, orderId, isCfFlag, claimToken]
+      )
+    : await pool.execute(
+        `UPDATE whatsapp_notification_logs
+         SET
+           recipient_phone = ?,
+           customer_name = ?,
+           payload = ?,
+           updated_at = NOW()
+         WHERE store_id = ? AND event_type = ? AND order_id = ? AND is_custom_forge = ?
+           AND status = 'sending'`,
+        [recipientPhone, customerName, payloadJson, storeId, eventType, orderId, isCfFlag]
+      );
+
+  if (Number(updRes?.affectedRows || 0) === 1) {
+    return { ok: true };
+  }
+
+  const [verifyRows] = await pool.execute(
+    hasClaimCols && claimToken
+      ? `SELECT id, status, recipient_phone, customer_name, payload, claim_token, lease_expires_at
+         FROM whatsapp_notification_logs
+         WHERE store_id = ? AND event_type = ? AND order_id = ? AND is_custom_forge = ?
+         LIMIT 1`
+      : `SELECT id, status, recipient_phone, customer_name, payload
+         FROM whatsapp_notification_logs
+         WHERE store_id = ? AND event_type = ? AND order_id = ? AND is_custom_forge = ?
+         LIMIT 1`,
+    [storeId, eventType, orderId, isCfFlag]
+  );
+
+  const cur = verifyRows?.[0] || null;
+  if (!cur || String(cur.status || '').trim().toLowerCase() !== 'sending') {
+    return { ok: false, lostClaim: true, existingStatus: cur?.status || null, reason: 'PRE_SEND_CLAIM_LOST' };
+  }
+  if (hasClaimCols && claimToken) {
+    if (String(cur.claim_token || '') !== String(claimToken)) {
+      return { ok: false, lostClaim: true, existingStatus: cur.status, reason: 'PRE_SEND_CLAIM_LOST' };
+    }
+    if (cur.lease_expires_at && new Date(cur.lease_expires_at).getTime() <= Date.now()) {
+      return { ok: false, lostClaim: true, existingStatus: cur.status, reason: 'PRE_SEND_CLAIM_LEASE_EXPIRED' };
+    }
+  }
+
+  const dbPayloadStr = typeof cur.payload === 'string' ? cur.payload : JSON.stringify(cur.payload ?? null);
+  const matches = String(cur.recipient_phone || '') === String(recipientPhone || '') &&
+    String(cur.customer_name || '') === String(customerName || '') &&
+    dbPayloadStr === payloadJson;
+  if (matches) {
+    return { ok: true };
+  }
+
+  return { ok: false, lostClaim: false, reason: 'POST_CLAIM_JOURNAL_SYNC_MISMATCH' };
 }
 
 /**
@@ -1118,13 +1327,13 @@ async function finalizeNotificationSendClaim({
 /**
  * Checks if an event has already been recorded/sent for this order
  */
-async function hasEventBeenRecorded(storeId, eventType, orderId, isCustomForge) {
-  const hasTable = await checkTableExists();
+async function hasEventBeenRecorded(storeId, eventType, orderId, isCustomForge, { throwOnError = false } = {}) {
+  const hasTable = await checkTableExists({ throwOnError });
   if (!hasTable) return false;
 
   try {
     const [rows] = await pool.execute(
-      `SELECT id, status, meta_message_id, error_message, created_at
+      `SELECT id, status, meta_message_id, error_message, attempts, created_at
        FROM whatsapp_notification_logs
        WHERE store_id = ? AND event_type = ? AND order_id = ? AND is_custom_forge = ?
        LIMIT 1`,
@@ -1132,6 +1341,7 @@ async function hasEventBeenRecorded(storeId, eventType, orderId, isCustomForge) 
     );
     return rows && rows.length > 0 ? rows[0] : false;
   } catch (err) {
+    if (throwOnError) throw err;
     console.warn('[WhatsApp Service] Check recorded event error:', err.message);
     return false;
   }
@@ -1262,7 +1472,7 @@ function buildTemplateBodyParameters(eventType, order, isCustomForge = false, ex
       case EVENT_TYPES.ORDER_CONFIRMATION: {
         const orderTotal = formatOrderTotalRupees(order, isCustomForge, sId);
         const paymentMethod = formatPaymentMethod(order.payment_method, sId);
-        const isCod = String(order.payment_method || '').trim().toUpperCase() === 'COD' && String(order.payment_status || '').toLowerCase() !== 'paid';
+        const isCod = isCodPaymentMethod(order.payment_method) && String(order.payment_status || '').toLowerCase() !== 'paid';
         const paymentStatus = isCod ? 'Cash on Delivery' : 'Paid (CHIPAKK)';
         return [
           { type: 'text', text: customerName },
@@ -1310,11 +1520,11 @@ function buildTemplateBodyParameters(eventType, order, isCustomForge = false, ex
         ];
       }
       case EVENT_TYPES.ORDER_DELIVERED: {
-        const deliveryDate = extraData.delivery_date || new Date().toLocaleDateString('en-IN', {
-          day: 'numeric',
-          month: 'short',
-          year: 'numeric'
-        });
+        const deliveryDateRaw = extraData.delivery_date || order?.delivered_at || null;
+        const deliveryDate = formatDeliveryDateValue(deliveryDateRaw);
+        if (!deliveryDate) {
+          throw new Error('DELIVERY_DATE_UNAVAILABLE: Authoritative delivery date is missing.');
+        }
         return [
           { type: 'text', text: customerName },
           { type: 'text', text: orderNumber },
@@ -1349,7 +1559,7 @@ function buildTemplateBodyParameters(eventType, order, isCustomForge = false, ex
     case EVENT_TYPES.ORDER_CONFIRMATION: {
       const productSummary = resolveOrderProductSummary(order, isCustomForge, sId);
       const orderTotal = sanitizeTemplateParam(formatOrderTotalRupees(order, isCustomForge, sId), '₹0', 60);
-      const isCod = String(order?.payment_method || '').trim().toUpperCase() === 'COD' && String(order?.payment_status || '').toLowerCase() !== 'paid';
+      const isCod = isCodPaymentMethod(order?.payment_method) && String(order?.payment_status || '').toLowerCase() !== 'paid';
       const paymentStatus = isCod ? 'Cash on Delivery' : 'Paid';
       return [
         { type: 'text', text: customerName },
@@ -1397,12 +1607,13 @@ function buildTemplateBodyParameters(eventType, order, isCustomForge = false, ex
         trackingNo = sanitizeTemplateParam(tracking.trackingNo, tracking.trackingNo, 80);
         trackingUrl = sanitizeTemplateParam(tracking.trackingUrl, tracking.trackingUrl, 240);
       }
+      const expectedDeliveryRaw = resolveOutForDeliveryEta({ order, extraData });
+      if (!expectedDeliveryRaw && !internalQaSyntheticOrders.has(order)) {
+        throw new Error('OFD_ETA_MISSING: Authoritative courier expected delivery ETA is missing.');
+      }
       const expectedDelivery = sanitizeTemplateParam(
-        extraData.expected_delivery ||
-          order?.pickup_scheduled_date ||
-          order?.etd ||
-          new Date().toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' }),
-        'Today',
+        expectedDeliveryRaw || 'Today (QA)',
+        'Today (QA)',
         80
       );
       return [
@@ -1417,20 +1628,16 @@ function buildTemplateBodyParameters(eventType, order, isCustomForge = false, ex
 
     case EVENT_TYPES.ORDER_DELIVERED: {
       const productSummary = resolveOrderProductSummary(order, isCustomForge, sId);
-      const deliveryDate = sanitizeTemplateParam(
-        extraData.delivery_date || new Date().toLocaleDateString('en-IN', {
-          day: 'numeric',
-          month: 'short',
-          year: 'numeric'
-        }),
-        'Today',
-        80
-      );
+      const deliveryDateRaw = extraData.delivery_date || order?.delivered_at || null;
+      const deliveryDate = formatDeliveryDateValue(deliveryDateRaw);
+      if (!deliveryDate && !internalQaSyntheticOrders.has(order)) {
+        throw new Error('DELIVERY_DATE_UNAVAILABLE: Authoritative delivery date is missing.');
+      }
       return [
         { type: 'text', text: customerName },
         { type: 'text', text: orderNumber },
         { type: 'text', text: productSummary },
-        { type: 'text', text: deliveryDate }
+        { type: 'text', text: sanitizeTemplateParam(deliveryDate || 'Today (QA)', 'Today (QA)', 80) }
       ];
     }
 
@@ -1628,7 +1835,7 @@ function validateStore2TrackingUrl(rawUrl, { cleanOrderNumber = '', cleanAwb = '
 }
 
 /**
- * Resolves and strictly validates Store 2 tracking identifier + URL from trusted shipment data.
+ * Resolves and strictly validates tracking identifier + URL from trusted shipment data.
  * Never falls back to order_number or account-orders links.
  */
 function resolveStore2ValidatedTracking({ order = null, extraData = {} } = {}) {
@@ -1693,95 +1900,698 @@ function resolveStore2ValidatedTracking({ order = null, extraData = {} } = {}) {
 }
 
 /**
- * Prevents stale Store 2 shipping / out-for-delivery WhatsApp notifications when an order
- * has already progressed to a later fulfillment stage (or terminal state).
+ * Formats a verified completion timestamp cleanly in Asia/Kolkata without ever fabricating current Date().
+ */
+function formatDeliveryDateValue(rawDate) {
+  if (rawDate === undefined || rawDate === null || rawDate === '' || typeof rawDate === 'boolean') {
+    return null;
+  }
+  if (rawDate instanceof Date) {
+    if (Number.isNaN(rawDate.getTime())) return null;
+    return rawDate.toLocaleDateString('en-IN', {
+      day: 'numeric',
+      month: 'short',
+      year: 'numeric',
+      timeZone: 'Asia/Kolkata'
+    });
+  }
+  if (typeof rawDate === 'number') {
+    if (!Number.isFinite(rawDate) || rawDate <= 0) return null;
+    const ms = rawDate < 1e12 ? rawDate * 1000 : rawDate;
+    return new Date(ms).toLocaleDateString('en-IN', {
+      day: 'numeric',
+      month: 'short',
+      year: 'numeric',
+      timeZone: 'Asia/Kolkata'
+    });
+  }
+  const str = String(rawDate).trim();
+  if (!str) return null;
+  const lower = str.toLowerCase();
+  if (TRACKING_PLACEHOLDER_VALUES.has(lower) || lower === 'today') return null;
+  if (/^\d{10}$/.test(str)) {
+    return new Date(Number(str) * 1000).toLocaleDateString('en-IN', {
+      day: 'numeric',
+      month: 'short',
+      year: 'numeric',
+      timeZone: 'Asia/Kolkata'
+    });
+  }
+  const parsed = new Date(str);
+  if (!Number.isNaN(parsed.getTime())) {
+    return parsed.toLocaleDateString('en-IN', {
+      day: 'numeric',
+      month: 'short',
+      year: 'numeric',
+      timeZone: 'Asia/Kolkata'
+    });
+  }
+  return null;
+}
+
+/**
+ * Resolves authoritative carrier OFD ETA strictly from persisted DB carrier fields or carrier-authenticated webhook payloads.
+ * Rejects unverified caller hints, pickup_scheduled_date, placeholders, and 'Today'.
+ */
+function resolveOutForDeliveryEta({ order = null, matchedParcel = null, extraData = {} } = {}) {
+  const isCarrierMarked = Boolean(extraData && carrierSuppliedOfdPayloads.has(extraData));
+  const pickupDate = order?.pickup_scheduled_date ? String(order.pickup_scheduled_date).trim() : '';
+  const hasExplicitPersistedEtd = Boolean(
+    (matchedParcel?.etd && String(matchedParcel.etd).trim()) ||
+    (order?.etd && String(order.etd).trim()) ||
+    (isCarrierMarked && extraData?.etd && String(extraData.etd).trim())
+  );
+  const candidates = [
+    matchedParcel?.etd,
+    order?.etd,
+    ...(isCarrierMarked ? [extraData?.etd, extraData?.expected_delivery] : [])
+  ];
+  for (const raw of candidates) {
+    if (raw === undefined || raw === null) continue;
+    const str = String(raw).trim();
+    if (!str) continue;
+    const lower = str.toLowerCase();
+    if (TRACKING_PLACEHOLDER_VALUES.has(lower) || lower === 'today') continue;
+    if (pickupDate && str === pickupDate && !hasExplicitPersistedEtd) continue;
+    return str;
+  }
+  return null;
+}
+
+/**
+ * Looks up persisted carrier ETD from shiprocket_webhook_events if absent on order/parcel rows.
+ */
+async function lookupPersistedCarrierOfdEta({ storeId, orderNumber, awbCode }) {
+  try {
+    const hasWhTable = await checkSpecificTableExists('shiprocket_webhook_events');
+    if (!hasWhTable) return null;
+    const sId = parseInt(storeId, 10) === 1 ? 1 : 2;
+    const cleanOrd = String(orderNumber || '').trim();
+    const cleanAwb = String(awbCode || '').trim();
+    if (!cleanOrd && !cleanAwb) return null;
+    const [rows] = await pool.execute(
+      `SELECT payload_json FROM shiprocket_webhook_events
+       WHERE store_id = ? AND (awb_code = ? OR channel_order_id = ?)
+       ORDER BY id DESC LIMIT 10`,
+      [sId, cleanAwb || '__NONE__', cleanOrd || '__NONE__']
+    );
+    for (const r of rows || []) {
+      const payload = typeof r.payload_json === 'string'
+        ? (() => { try { return JSON.parse(r.payload_json); } catch (_) { return null; } })()
+        : (r.payload_json && typeof r.payload_json === 'object' ? r.payload_json : null);
+      const etd = payload?.etd || payload?.data?.etd || null;
+      if (etd && String(etd).trim()) {
+        const lower = String(etd).trim().toLowerCase();
+        if (!TRACKING_PLACEHOLDER_VALUES.has(lower) && lower !== 'today') {
+          return String(etd).trim();
+        }
+      }
+    }
+    return null;
+  } catch (err) {
+    if (err?.code === 'ER_NO_SUCH_TABLE') return null;
+    throw err;
+  }
+}
+
+/**
+ * Resolves an authoritative actual delivery completion timestamp from carrier event, parcel/order delivered_at,
+ * or append-only delivery status history rows. Never falls back to generic updated_at or current time.
+ */
+async function resolveAuthoritativeDeliveryTimestamp({
+  storeId,
+  authOrder,
+  numOrderId,
+  isCustomForge = false,
+  extraData = {},
+  shipmentsInfo = null
+}) {
+  if (extraData?.delivery_date) return extraData.delivery_date;
+
+  if (shipmentsInfo?.activeParcels?.length > 0) {
+    const tsList = shipmentsInfo.activeParcels
+      .map((p) => p?.delivered_at)
+      .filter(Boolean)
+      .map((d) => ({ raw: d, ms: parseOrderTimestampMs(d) }))
+      .filter((x) => x.ms !== null)
+      .sort((a, b) => b.ms - a.ms);
+    if (tsList[0]) return tsList[0].raw;
+  }
+
+  if (authOrder?.delivered_at) return authOrder.delivered_at;
+
+  const sId = parseInt(storeId, 10) === 1 ? 1 : 2;
+  if (!isNaN(numOrderId) && numOrderId > 0) {
+    try {
+      const histSql = isCustomForge
+        ? `SELECT created_at FROM custom_forge_order_status_history
+           WHERE order_id = ? AND UPPER(new_status) = 'DELIVERED'
+           ORDER BY created_at DESC, id DESC LIMIT 1`
+        : `SELECT created_at FROM order_status_history
+           WHERE order_id = ? AND UPPER(status) = 'DELIVERED'
+           ORDER BY created_at DESC, id DESC LIMIT 1`;
+      const [histRows] = await pool.execute(histSql, [numOrderId]);
+      if (histRows?.[0]?.created_at) return histRows[0].created_at;
+    } catch (histErr) {
+      if (histErr?.code !== 'ER_NO_SUCH_TABLE') throw histErr;
+    }
+
+    try {
+      const hasWhTable = await checkSpecificTableExists('shiprocket_webhook_events');
+      if (hasWhTable) {
+        const cleanOrd = String(authOrder?.order_number || '').trim();
+        const cleanAwb = String(authOrder?.awb_code || authOrder?.tracking_no || '').trim();
+        const [whRows] = await pool.execute(
+          `SELECT event_timestamp, payload_json, received_at FROM shiprocket_webhook_events
+           WHERE store_id = ? AND (channel_order_id = ? OR awb_code = ?)
+             AND UPPER(COALESCE(current_status, '')) LIKE '%DELIVERED%'
+           ORDER BY id DESC LIMIT 1`,
+          [sId, cleanOrd || '__NONE__', cleanAwb || '__NONE__']
+        );
+        if (whRows?.[0]) {
+          const p = typeof whRows[0].payload_json === 'string'
+            ? (() => { try { return JSON.parse(whRows[0].payload_json); } catch (_) { return null; } })()
+            : whRows[0].payload_json;
+          const ts = p?.current_timestamp || p?.delivered_date || p?.delivered_at || p?.timestamp || whRows[0].event_timestamp || whRows[0].received_at;
+          if (ts) return ts;
+        }
+      }
+    } catch (whErr) {
+      if (whErr?.code !== 'ER_NO_SUCH_TABLE') throw whErr;
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Loads the authoritative DB order row strictly scoped by (id, store_id).
+ * Never silently falls back to caller-provided snapshots on DB error or missing/cross-store rows.
+ */
+async function loadAuthoritativeOrderForDispatch({ storeId, order, orderId, isCustomForge = false }) {
+  if (internalQaSyntheticOrders.has(order)) {
+    return { found: true, synthetic: true, order };
+  }
+  const sId = parseInt(storeId, 10) === 1 ? 1 : 2;
+  const numId = parseInt(orderId || order?.id, 10);
+  if (isNaN(numId) || numId <= 0) {
+    return {
+      found: false,
+      reason: 'ORDER_ID_MISSING',
+      message: 'Valid numeric order ID is required for authoritative WhatsApp verification.'
+    };
+  }
+
+  const table = isCustomForge ? 'custom_forge_orders' : 'orders';
+  try {
+    const [rows] = await pool.execute(
+      `SELECT *, UNIX_TIMESTAMP(created_at) AS created_at_epoch_sec FROM ${table} WHERE store_id = ? AND id = ? LIMIT 1`,
+      [sId, numId]
+    );
+    if (!Array.isArray(rows) || !rows[0]) {
+      return {
+        found: false,
+        reason: 'ORDER_NOT_FOUND_OR_STORE_MISMATCH',
+        message: `Order ${numId} was not found under Store ${sId}.`
+      };
+    }
+    const dbRow = rows[0];
+    const itemsFallback = !dbRow.items && Array.isArray(order?.items) ? order.items : dbRow.items;
+    const mergedOrder = {
+      ...dbRow,
+      items: itemsFallback,
+      store_id: sId
+    };
+    return { found: true, synthetic: false, order: mergedOrder };
+  } catch (err) {
+    return {
+      found: false,
+      error: true,
+      reason: 'AUTHORITATIVE_ORDER_LOOKUP_FAILED',
+      message: `Authoritative order lookup failed for ${table}#${numId}: ${err.message}`
+    };
+  }
+}
+
+/**
+ * Verifies authoritative payment capture (for prepaid) or confirmed order acceptance (for COD) before confirmation dispatch.
+ */
+async function verifyConfirmationOrderEligibility({ storeId, authOrder, isCustomForge = false }) {
+  const sId = parseInt(storeId, 10) === 1 ? 1 : 2;
+  if (!authOrder || typeof authOrder !== 'object') {
+    return { eligible: false, reason: 'ORDER_DATA_MISSING', message: 'Authoritative order record missing.' };
+  }
+
+  const primaryStage = String(
+    isCustomForge
+      ? (authOrder.production_status ?? authOrder.fulfillment_status ?? '')
+      : (authOrder.fulfillment_status ?? authOrder.production_status ?? '')
+  ).trim().toUpperCase();
+  if (DISALLOWED_CONFIRMATION_STAGES.has(primaryStage)) {
+    return {
+      eligible: false,
+      reason: 'FULFILLMENT_STAGE_STALE',
+      stage: primaryStage,
+      message: `Order is already in stage '${primaryStage}'; confirmation withheld.`
+    };
+  }
+
+  const paymentStatus = String(authOrder.payment_status || '').trim().toLowerCase();
+  const isCod = isCodPaymentMethod(authOrder.payment_method);
+
+  if (!isCod) {
+    if (paymentStatus !== 'paid') {
+      return {
+        eligible: false,
+        reason: 'PAYMENT_NOT_PAID',
+        message: `Prepaid order payment status is '${paymentStatus || 'unknown'}'; confirmation withheld.`
+      };
+    }
+    if (internalQaSyntheticOrders.has(authOrder)) {
+      return { eligible: true, mode: 'qa_synthetic' };
+    }
+    const payTable = isCustomForge ? 'custom_forge_payments' : 'payments';
+    try {
+      const [payRows] = await pool.execute(
+        `SELECT id, order_id, status, gateway_payment_id, amount FROM ${payTable} WHERE order_id = ? ORDER BY id DESC LIMIT 10`,
+        [authOrder.id]
+      );
+      const list = Array.isArray(payRows) ? payRows : [];
+      const captured = list.some(
+        (p) =>
+          String(p?.status || '').trim().toLowerCase() === 'captured' &&
+          String(p?.gateway_payment_id || '').trim() !== '' &&
+          Number(p?.amount || 0) > 0
+      );
+      if (!captured) {
+        return {
+          eligible: false,
+          reason: 'PAYMENT_NOT_CAPTURED',
+          message: `No verified captured payment record found in ${payTable} for order ${authOrder.order_number || authOrder.id}.`
+        };
+      }
+      return { eligible: true, mode: 'prepaid_captured' };
+    } catch (payErr) {
+      return {
+        eligible: false,
+        error: true,
+        reason: 'PAYMENT_VERIFICATION_UNAVAILABLE',
+        message: `Authoritative payment verification failed: ${payErr.message}`
+      };
+    }
+  }
+
+  // COD confirmation gate: payment may stay pending/due, but order MUST be genuinely accepted/confirmed COD
+  if (['failed', 'cancelled', 'canceled', 'refunded', 'expired', 'void', 'abandoned'].includes(paymentStatus)) {
+    return {
+      eligible: false,
+      reason: 'PAYMENT_NOT_PAID',
+      message: `COD order has ineligible payment status '${paymentStatus}'.`
+    };
+  }
+  if (sId === 2 && String(process.env.MARSHANS_COD_ENABLED || '').trim().toLowerCase() === 'false') {
+    return { eligible: false, reason: 'COD_NOT_CONFIRMED', message: 'Store 2 COD is disabled.' };
+  }
+  if (isCustomForge && sId === 2 && String(process.env.MARSHANS_COD_CUSTOM_FORGE_ALLOWED || '').trim().toLowerCase() === 'false') {
+    return { eligible: false, reason: 'COD_NOT_CONFIRMED', message: 'Custom Forge COD is disabled.' };
+  }
+  if (authOrder.cod_confirmed === 0 || authOrder.cod_confirmed === false || String(authOrder.cod_status || '').trim().toLowerCase() === 'unconfirmed') {
+    return { eligible: false, reason: 'COD_NOT_CONFIRMED', message: 'COD order is not confirmed.' };
+  }
+
+  if (isCustomForge) {
+    if (!ACCEPTED_CF_COD_STAGES.has(primaryStage)) {
+      return {
+        eligible: false,
+        reason: 'COD_NOT_CONFIRMED',
+        stage: primaryStage || 'EMPTY',
+        message: `Custom Forge COD order stage '${primaryStage || 'blank'}' is not confirmed.`
+      };
+    }
+    if (primaryStage === 'ORDER_PLACED' && !internalQaSyntheticOrders.has(authOrder)) {
+      try {
+        if (await checkSpecificTableExists('custom_forge_order_status_history')) {
+          const [histRows] = await pool.execute(
+            `SELECT id, new_status, note FROM custom_forge_order_status_history
+             WHERE order_id = ?
+               AND (UPPER(COALESCE(note, '')) LIKE '%COD%'
+                    OR UPPER(COALESCE(note, '')) LIKE '%ORDER_ACKNOWLEDGED%'
+                    OR LOWER(COALESCE(new_status, '')) <> 'order_placed')
+             LIMIT 1`,
+            [authOrder.id]
+          );
+          if (!Array.isArray(histRows) || histRows.length === 0) {
+            return {
+              eligible: false,
+              reason: 'COD_NOT_CONFIRMED',
+              stage: primaryStage,
+              message: `Custom Forge COD order ${authOrder.order_number || authOrder.id} lacks COD acceptance confirmation.`
+            };
+          }
+        }
+      } catch (histErr) {
+        return {
+          eligible: false,
+          error: true,
+          reason: 'PAYMENT_VERIFICATION_UNAVAILABLE',
+          message: `Failed checking Custom Forge COD acceptance history: ${histErr.message}`
+        };
+      }
+    }
+    return { eligible: true, mode: 'cod_confirmed' };
+  }
+
+  if (!ACCEPTED_RETAIL_COD_STAGES.has(primaryStage)) {
+    return {
+      eligible: false,
+      reason: 'COD_NOT_CONFIRMED',
+      stage: primaryStage || 'EMPTY',
+      message: `COD order stage '${primaryStage || 'blank'}' is unconfirmed/pending; confirmation withheld.`
+    };
+  }
+  return { eligible: true, mode: 'cod_confirmed' };
+}
+
+/**
+ * Loads owned fulfillment_shipments rows if Migration 027 table is present (fails closed on SQL errors).
+ */
+async function loadAuthoritativeShipmentsForOrder({ storeId, orderId, isCustomForge = false }) {
+  const hasTable = await checkSpecificTableExists('fulfillment_shipments');
+  if (!hasTable) {
+    return { hasTable: false, rows: [], activeParcels: [] };
+  }
+  const sId = parseInt(storeId, 10) === 1 ? 1 : 2;
+  const numId = parseInt(orderId, 10);
+  const [rows] = await pool.execute(
+    `SELECT * FROM fulfillment_shipments
+     WHERE store_id = ? AND order_id = ? AND is_custom_forge = ?
+     ORDER BY parcel_index ASC, id ASC`,
+    [sId, numId, isCustomForge ? 1 : 0]
+  );
+  const list = Array.isArray(rows) ? rows : [];
+  const activeParcels = list.filter(
+    (p) => !['CANCELLED', 'CANCELED', 'RTO_DELIVERED'].includes(String(p?.shipment_status || '').trim().toUpperCase())
+  );
+  return { hasTable: true, rows: list, activeParcels };
+}
+
+/**
+ * Verifies the candidate tracking/AWB is not already bound to another order, Custom Forge order, or store.
+ * Must run on BOTH Migration 027 unified owned-parcel paths (idx_fs_awb is non-unique) and legacy paths.
+ */
+async function checkAwbCollisionAcrossOrders({
+  trackingNo,
+  storeId,
+  orderId,
+  isCustomForge = false,
+  hasShipmentsTable = false
+}) {
+  const cleanAwb = String(trackingNo || '').trim();
+  if (!cleanAwb) {
+    return {
+      ok: false,
+      reason: 'TRACKING_NO_MISSING',
+      message: 'Tracking/AWB number is empty.'
+    };
+  }
+  const sId = parseInt(storeId, 10) === 1 ? 1 : 2;
+  const numOrderId = parseInt(orderId, 10) || 0;
+  const isCfFlag = isCustomForge ? 1 : 0;
+
+  try {
+    if (hasShipmentsTable) {
+      const [fsOther] = await pool.execute(
+        `SELECT store_id, order_id, is_custom_forge FROM fulfillment_shipments
+         WHERE awb_code = ? AND NOT (store_id = ? AND order_id = ? AND is_custom_forge = ?)
+         LIMIT 1`,
+        [cleanAwb, sId, numOrderId, isCfFlag]
+      );
+      if (Array.isArray(fsOther) && fsOther.length > 0) {
+        return {
+          ok: false,
+          reason: 'CROSS_ORDER_OR_STORE_AWB_CONFLICT',
+          message: `AWB '${cleanAwb}' is already bound to another order/store shipment in fulfillment_shipments.`
+        };
+      }
+    }
+
+    const [ordOther] = await pool.execute(
+      isCfFlag === 0
+        ? `SELECT store_id, id FROM orders WHERE (awb_code = ? OR tracking_no = ?) AND NOT (store_id = ? AND id = ?) LIMIT 1`
+        : `SELECT store_id, id FROM orders WHERE (awb_code = ? OR tracking_no = ?) LIMIT 1`,
+      isCfFlag === 0 ? [cleanAwb, cleanAwb, sId, numOrderId] : [cleanAwb, cleanAwb]
+    );
+    if (Array.isArray(ordOther) && ordOther.length > 0) {
+      return {
+        ok: false,
+        reason: 'CROSS_ORDER_OR_STORE_AWB_CONFLICT',
+        message: `AWB '${cleanAwb}' collides with another retail order record.`
+      };
+    }
+
+    try {
+      const [cfOther] = await pool.execute(
+        isCfFlag === 1
+          ? `SELECT store_id, id FROM custom_forge_orders WHERE (awb_code = ? OR tracking_no = ?) AND NOT (store_id = ? AND id = ?) LIMIT 1`
+          : `SELECT store_id, id FROM custom_forge_orders WHERE (awb_code = ? OR tracking_no = ?) LIMIT 1`,
+        isCfFlag === 1 ? [cleanAwb, cleanAwb, sId, numOrderId] : [cleanAwb, cleanAwb]
+      );
+      if (Array.isArray(cfOther) && cfOther.length > 0) {
+        return {
+          ok: false,
+          reason: 'CROSS_ORDER_OR_STORE_AWB_CONFLICT',
+          message: `AWB '${cleanAwb}' collides with another Custom Forge order record.`
+        };
+      }
+    } catch (cfErr) {
+      if (cfErr?.code !== 'ER_NO_SUCH_TABLE') throw cfErr;
+    }
+
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      reason: 'AWB_COLLISION_VERIFICATION_FAILED',
+      message: `Failed verifying AWB uniqueness across orders: ${err.message}`
+    };
+  }
+}
+
+/**
+ * Resolves and validates authoritative shipment tracking & courier identity before SHIPPING_UPDATE or OUT_FOR_DELIVERY.
+ */
+async function resolveAndVerifyDispatchTracking({
+  storeId,
+  order,
+  isCustomForge = false,
+  eventType,
+  extraData = {},
+  shipmentsInfo = { hasTable: false, rows: [], activeParcels: [] }
+}) {
+  const sId = parseInt(storeId, 10) === 1 ? 1 : 2;
+  const safeOrder = order && typeof order === 'object' ? order : {};
+  const safeExtra = extraData && typeof extraData === 'object' ? extraData : {};
+  const cleanOrderNumber = String(safeOrder.order_number || '').trim();
+
+  const callerRawAwb = [safeExtra.tracking_no, safeExtra.awb_code, safeExtra.awb]
+    .find((v) => v !== undefined && v !== null && String(v).trim() !== '');
+  const callerShipId = safeExtra.shipment_id ?? safeExtra.shiprocket_shipment_id ?? null;
+
+  // When Migration 027 parcels exist for this order, shipment ownership + parcel state are authoritative
+  if (shipmentsInfo.rows && shipmentsInfo.rows.length > 0) {
+    const eligibleParcelStates = eventType === EVENT_TYPES.OUT_FOR_DELIVERY
+      ? new Set(['OUT_FOR_DELIVERY'])
+      : new Set(['SHIPPED', 'IN_TRANSIT', 'IN TRANSIT']);
+
+    const stageParcels = shipmentsInfo.activeParcels.filter((p) =>
+      eligibleParcelStates.has(String(p?.shipment_status || '').trim().toUpperCase())
+    );
+    if (stageParcels.length === 0) {
+      return {
+        valid: false,
+        reason: 'FULFILLMENT_STAGE_STALE',
+        message: `No active owned parcel is currently in ${eventType === EVENT_TYPES.OUT_FOR_DELIVERY ? 'OUT_FOR_DELIVERY' : 'SHIPPED'} stage.`
+      };
+    }
+
+    let matchedParcel = null;
+    if (callerRawAwb !== undefined || callerShipId !== null) {
+      const callerAwbStr = callerRawAwb !== undefined ? String(callerRawAwb).trim() : null;
+      if (callerAwbStr !== null) {
+        const awbSyntax = isValidStore2TrackingIdentifier(callerAwbStr, safeOrder);
+        if (!awbSyntax.valid) return awbSyntax;
+      }
+      const candidates = stageParcels.filter((p) => {
+        const awbOk = !callerAwbStr || String(p?.awb_code || '').trim() === callerAwbStr;
+        const sidOk = !callerShipId || String(p?.shiprocket_shipment_id || '').trim() === String(callerShipId).trim();
+        return awbOk && sidOk;
+      });
+      if (candidates.length !== 1) {
+        return {
+          valid: false,
+          reason: candidates.length === 0 ? 'SHIPMENT_IDENTITY_MISMATCH' : 'AMBIGUOUS_SHIPMENT_PARCELS',
+          message: candidates.length === 0
+            ? 'Caller AWB or shipment ID does not match any active owned parcel in the required stage.'
+            : 'Multiple eligible parcels matched; ambiguous shipment target blocked.'
+        };
+      }
+      matchedParcel = candidates[0];
+    } else if (stageParcels.length === 1) {
+      matchedParcel = stageParcels[0];
+    } else {
+      return {
+        valid: false,
+        reason: 'AMBIGUOUS_SHIPMENT_PARCELS',
+        message: `Order ${cleanOrderNumber} has ${stageParcels.length} eligible parcels; specific parcel AWB or shipment_id is required.`
+      };
+    }
+
+    const parcelAwbCheck = isValidStore2TrackingIdentifier(matchedParcel.awb_code, safeOrder);
+    if (!parcelAwbCheck.valid) return parcelAwbCheck;
+
+    const authCourier = String(matchedParcel.courier_name || safeOrder.courier_name || safeOrder.courier || '').trim();
+    const callerCourier = safeExtra.courier ? String(safeExtra.courier).trim() : '';
+    if (authCourier && callerCourier && authCourier.toLowerCase() !== callerCourier.toLowerCase()) {
+      return {
+        valid: false,
+        reason: 'SHIPMENT_COURIER_CONFLICT',
+        message: `Caller courier '${callerCourier}' conflicts with persisted courier '${authCourier}'.`
+      };
+    }
+
+    const trackingUrlCheck = resolveStore2ValidatedTracking({
+      order: { ...safeOrder, awb_code: parcelAwbCheck.trackingNo, tracking_no: parcelAwbCheck.trackingNo },
+      extraData: { ...safeExtra, tracking_no: parcelAwbCheck.trackingNo }
+    });
+    if (!trackingUrlCheck.valid) return trackingUrlCheck;
+
+    const collisionCheck = await checkAwbCollisionAcrossOrders({
+      trackingNo: trackingUrlCheck.trackingNo,
+      storeId: sId,
+      orderId: safeOrder.id,
+      isCustomForge,
+      hasShipmentsTable: shipmentsInfo.hasTable
+    });
+    if (!collisionCheck.ok) return collisionCheck;
+
+    return {
+      valid: true,
+      trackingNo: trackingUrlCheck.trackingNo,
+      trackingUrl: trackingUrlCheck.trackingUrl,
+      courier: authCourier || callerCourier || 'Shiprocket Partner Courier',
+      matchedParcel
+    };
+  }
+
+  // Legacy path (no fulfillment_shipments rows for this order): require persisted order tracking linkage
+  const persistedAwb = [safeOrder.awb_code, safeOrder.tracking_no]
+    .find((v) => v !== undefined && v !== null && String(v).trim() !== '');
+  if (!persistedAwb) {
+    return {
+      valid: false,
+      reason: 'LEGACY_TRACKING_NOT_PERSISTED',
+      message: `Order ${cleanOrderNumber} has no persisted tracking/AWB in database.`
+    };
+  }
+  const persistedCheck = isValidStore2TrackingIdentifier(persistedAwb, safeOrder);
+  if (!persistedCheck.valid) return persistedCheck;
+
+  if (callerRawAwb !== undefined) {
+    const callerCheck = isValidStore2TrackingIdentifier(callerRawAwb, safeOrder);
+    if (!callerCheck.valid) return callerCheck;
+    if (callerCheck.trackingNo !== persistedCheck.trackingNo) {
+      return {
+        valid: false,
+        reason: 'CONFLICTING_TRACKING_NO',
+        message: `Caller tracking '${callerCheck.trackingNo}' conflicts with persisted order tracking '${persistedCheck.trackingNo}'.`
+      };
+    }
+  }
+
+  const persistedCourier = String(safeOrder.courier_name || safeOrder.courier || '').trim();
+  const callerCourier = safeExtra.courier ? String(safeExtra.courier).trim() : '';
+  if (persistedCourier && callerCourier && persistedCourier.toLowerCase() !== callerCourier.toLowerCase()) {
+    return {
+      valid: false,
+      reason: 'SHIPMENT_COURIER_CONFLICT',
+      message: `Caller courier '${callerCourier}' conflicts with persisted courier '${persistedCourier}'.`
+    };
+  }
+
+  const collisionCheck = await checkAwbCollisionAcrossOrders({
+    trackingNo: persistedCheck.trackingNo,
+    storeId: sId,
+    orderId: safeOrder.id,
+    isCustomForge,
+    hasShipmentsTable: shipmentsInfo.hasTable
+  });
+  if (!collisionCheck.ok) return collisionCheck;
+
+  const legacyTracking = resolveStore2ValidatedTracking({
+    order: safeOrder,
+    extraData: { ...safeExtra, tracking_no: persistedCheck.trackingNo }
+  });
+  if (!legacyTracking.valid) return legacyTracking;
+
+  return {
+    valid: true,
+    trackingNo: legacyTracking.trackingNo,
+    trackingUrl: legacyTracking.trackingUrl,
+    courier: persistedCourier || callerCourier || 'Shiprocket Partner Courier',
+    matchedParcel: null
+  };
+}
+
+/**
+ * Verifies authoritative persisted stage & multi-parcel completeness across ALL 4 transactional events.
+ * Never infers SHIPPED from AWB/pickup_scheduled and never allows DELIVERED when active parcels remain incomplete.
  */
 async function checkStore2FulfillmentStageFreshness({
   eventType,
   order,
   orderId,
   storeId = 2,
-  isCustomForge = false
+  isCustomForge = false,
+  shipmentsInfo = null
 }) {
   const sId = parseInt(storeId, 10) === 1 ? 1 : 2;
   if (
     eventType !== EVENT_TYPES.ORDER_CONFIRMATION &&
     eventType !== EVENT_TYPES.SHIPPING_UPDATE &&
-    eventType !== EVENT_TYPES.OUT_FOR_DELIVERY
+    eventType !== EVENT_TYPES.OUT_FOR_DELIVERY &&
+    eventType !== EVENT_TYPES.ORDER_DELIVERED
   ) {
     return { fresh: true };
   }
 
-  let disallowedSet;
-  if (eventType === EVENT_TYPES.ORDER_CONFIRMATION) {
-    disallowedSet = LATER_OR_TERMINAL_FULFILLMENT_FOR_CONFIRMATION;
-  } else if (eventType === EVENT_TYPES.SHIPPING_UPDATE) {
-    disallowedSet = LATER_OR_TERMINAL_FULFILLMENT_FOR_SHIPPING;
-  } else {
-    disallowedSet = LATER_OR_TERMINAL_FULFILLMENT_FOR_OFD;
-  }
+  const primaryStage = String(
+    isCustomForge
+      ? (order?.production_status ?? order?.fulfillment_status ?? '')
+      : (order?.fulfillment_status ?? order?.production_status ?? '')
+  ).trim().toUpperCase();
+  const srStatus = String(order?.shiprocket_status || '').trim().toUpperCase();
 
-  const inspectStageFields = (row) => {
-    if (!row || typeof row !== 'object') return null;
-    const primaryStage = isCustomForge
-      ? (row.production_status ?? row.fulfillment_status)
-      : (row.fulfillment_status ?? row.production_status);
-    for (const raw of [primaryStage, row.shiprocket_status]) {
-      if (raw === undefined || raw === null) continue;
-      const norm = String(raw).trim().toUpperCase();
-      if (norm && disallowedSet.has(norm)) {
+  if (eventType === EVENT_TYPES.ORDER_CONFIRMATION) {
+    for (const raw of [primaryStage, srStatus]) {
+      if (raw && LATER_OR_TERMINAL_FULFILLMENT_FOR_CONFIRMATION.has(raw)) {
         return {
           fresh: false,
           reason: 'FULFILLMENT_STAGE_STALE',
-          stage: norm,
-          message: `Order has already progressed to stage '${norm}'; ${eventType} notification suppressed.`
+          stage: raw,
+          message: `Order has already progressed to stage '${raw}'; ${eventType} notification suppressed.`
         };
       }
     }
-    return null;
-  };
-
-  const memStale = inspectStageFields(order);
-  if (memStale) return memStale;
-
-  const numId = parseInt(orderId || order?.id, 10);
-  let resolvedCreatedAt = order?.created_at || null;
-  let resolvedCreatedAtEpochSec = null;
-  if (!isNaN(numId) && numId > 0) {
-    const table = isCustomForge ? 'custom_forge_orders' : 'orders';
-    const statusCol = isCustomForge ? 'production_status' : 'fulfillment_status';
-    let dbRow = null;
-    try {
-      const [rows] = await pool.execute(
-        `SELECT ${statusCol}, shiprocket_status, created_at, UNIX_TIMESTAMP(created_at) AS created_at_epoch_sec FROM ${table} WHERE id = ? AND store_id = ${sId} LIMIT 1`,
-        [numId]
-      );
-      if (Array.isArray(rows) && rows[0]) dbRow = rows[0];
-    } catch (_) {
-      const [rows] = await pool.execute(
-        `SELECT ${statusCol}, created_at, UNIX_TIMESTAMP(created_at) AS created_at_epoch_sec FROM ${table} WHERE id = ? AND store_id = ${sId} LIMIT 1`,
-        [numId]
-      ).catch(() => [[]]);
-      if (Array.isArray(rows) && rows[0]) dbRow = rows[0];
-    }
-    if (dbRow) {
-      if (dbRow.created_at_epoch_sec !== undefined && dbRow.created_at_epoch_sec !== null && Number.isFinite(Number(dbRow.created_at_epoch_sec)) && Number(dbRow.created_at_epoch_sec) > 0) {
-        resolvedCreatedAtEpochSec = Number(dbRow.created_at_epoch_sec);
-      }
-      if (!resolvedCreatedAt && dbRow.created_at) resolvedCreatedAt = dbRow.created_at;
-      const dbStale = inspectStageFields(dbRow);
-      if (dbStale) return dbStale;
-    }
-
-    if (eventType === EVENT_TYPES.ORDER_CONFIRMATION && (resolvedCreatedAtEpochSec !== null || resolvedCreatedAt)) {
-      const createdAtMs = resolvedCreatedAtEpochSec !== null
-        ? resolvedCreatedAtEpochSec * 1000
-        : new Date(resolvedCreatedAt).getTime();
+    const createdAtEpochSec = Number(order?.created_at_epoch_sec);
+    const createdAtMs = Number.isFinite(createdAtEpochSec) && createdAtEpochSec > 0
+      ? createdAtEpochSec * 1000
+      : parseOrderTimestampMs(order?.created_at);
+    if (createdAtMs !== null) {
       const maxAgeHoursEnv = sId === 1
         ? process.env.CHIPAKK_WHATSAPP_CONFIRMATION_MAX_AGE_HOURS
         : process.env.MARSHANS_WHATSAPP_CONFIRMATION_MAX_AGE_HOURS;
       const maxAgeHours = Math.max(1, parseInt(maxAgeHoursEnv || '24', 10) || 24);
-      if (!isNaN(createdAtMs) && (Date.now() - createdAtMs) > maxAgeHours * 3600 * 1000) {
+      if ((Date.now() - createdAtMs) > maxAgeHours * 3600 * 1000) {
         return {
           fresh: false,
           reason: 'HISTORICAL_ORDER_TOO_OLD',
@@ -1790,18 +2600,118 @@ async function checkStore2FulfillmentStageFreshness({
         };
       }
     }
+  } else if (eventType === EVENT_TYPES.SHIPPING_UPDATE) {
+    if (!SHIPPED_PRIMARY_STAGES.has(primaryStage)) {
+      return {
+        fresh: false,
+        reason: LATER_OR_TERMINAL_FULFILLMENT_FOR_SHIPPING.has(primaryStage) ? 'FULFILLMENT_STAGE_STALE' : 'FULFILLMENT_STAGE_NOT_SHIPPED',
+        stage: primaryStage || 'EMPTY',
+        message: `Order stage '${primaryStage || 'blank'}' is not SHIPPED; shipping_update withheld.`
+      };
+    }
+    if (srStatus && !SHIPPED_PRIMARY_STAGES.has(srStatus)) {
+      return {
+        fresh: false,
+        reason: LATER_OR_TERMINAL_FULFILLMENT_FOR_SHIPPING.has(srStatus) ? 'FULFILLMENT_STAGE_STALE' : 'FULFILLMENT_STAGE_NOT_SHIPPED',
+        stage: srStatus,
+        message: `Order shiprocket_status '${srStatus}' is not SHIPPED/IN_TRANSIT; shipping_update withheld.`
+      };
+    }
+    if (shipmentsInfo?.rows?.length > 0) {
+      const anyShippedParcel = shipmentsInfo.activeParcels.some((p) =>
+        SHIPPED_PRIMARY_STAGES.has(String(p?.shipment_status || '').trim().toUpperCase())
+      );
+      if (!anyShippedParcel) {
+        return {
+          fresh: false,
+          reason: 'FULFILLMENT_STAGE_NOT_SHIPPED',
+          stage: primaryStage,
+          message: 'No active parcel is actually in SHIPPED/IN_TRANSIT stage yet.'
+        };
+      }
+    }
+  } else if (eventType === EVENT_TYPES.OUT_FOR_DELIVERY) {
+    if (OFD_DISALLOWED_PRIMARY_STAGES.has(primaryStage) || !primaryStage) {
+      return {
+        fresh: false,
+        reason: LATER_OR_TERMINAL_FULFILLMENT_FOR_OFD.has(primaryStage) ? 'FULFILLMENT_STAGE_STALE' : 'FULFILLMENT_STAGE_NOT_OFD',
+        stage: primaryStage || 'EMPTY',
+        message: `Order stage '${primaryStage || 'blank'}' is ineligible for OUT_FOR_DELIVERY.`
+      };
+    }
+    if (srStatus && LATER_OR_TERMINAL_FULFILLMENT_FOR_OFD.has(srStatus)) {
+      return {
+        fresh: false,
+        reason: 'FULFILLMENT_STAGE_STALE',
+        stage: srStatus,
+        message: `Order shiprocket_status '${srStatus}' already passed OUT_FOR_DELIVERY.`
+      };
+    }
+    const parcelOfd = Boolean(
+      shipmentsInfo?.activeParcels?.some((p) => String(p?.shipment_status || '').trim().toUpperCase() === 'OUT_FOR_DELIVERY')
+    );
+    const hasOfdSignal = primaryStage === 'OUT_FOR_DELIVERY' || primaryStage === 'OUT FOR DELIVERY' || srStatus === 'OUT_FOR_DELIVERY' || parcelOfd;
+    if (!hasOfdSignal || (shipmentsInfo?.rows?.length > 0 && !parcelOfd)) {
+      return {
+        fresh: false,
+        reason: 'FULFILLMENT_STAGE_NOT_OFD',
+        stage: srStatus || primaryStage,
+        message: 'Order/parcel is not authoritatively in OUT_FOR_DELIVERY stage.'
+      };
+    }
+  } else if (eventType === EVENT_TYPES.ORDER_DELIVERED) {
+    if (primaryStage !== 'DELIVERED') {
+      return {
+        fresh: false,
+        reason: 'FULFILLMENT_STAGE_NOT_DELIVERED',
+        stage: primaryStage || 'EMPTY',
+        message: `Order stage '${primaryStage || 'blank'}' is not DELIVERED; order_delivered withheld.`
+      };
+    }
+    if (srStatus && srStatus !== 'DELIVERED') {
+      return {
+        fresh: false,
+        reason: 'FULFILLMENT_STAGE_NOT_DELIVERED',
+        stage: srStatus,
+        message: `Order shiprocket_status '${srStatus}' is not DELIVERED; order_delivered withheld.`
+      };
+    }
+    if (shipmentsInfo?.rows?.length > 0) {
+      if (shipmentsInfo.activeParcels.length === 0) {
+        return {
+          fresh: false,
+          reason: 'NO_ACTIVE_DELIVERED_PARCELS',
+          stage: primaryStage,
+          message: 'All parcels for this order are cancelled/RTO; order_delivered withheld.'
+        };
+      }
+      const allActiveDelivered = shipmentsInfo.activeParcels.every(
+        (p) => String(p?.shipment_status || '').trim().toUpperCase() === 'DELIVERED'
+      );
+      if (!allActiveDelivered) {
+        return {
+          fresh: false,
+          reason: 'PARTIAL_PARCEL_DELIVERY_NOT_COMPLETE',
+          stage: 'PARTIAL_DELIVERY',
+          message: 'Not all non-cancelled active parcels are DELIVERED yet; order_delivered withheld.'
+        };
+      }
+    }
+  }
 
-    let laterEvents;
+  const numId = parseInt(orderId || order?.id, 10);
+  if (!isNaN(numId) && numId > 0) {
+    let laterEvents = [];
     if (eventType === EVENT_TYPES.ORDER_CONFIRMATION) {
       laterEvents = [EVENT_TYPES.SHIPPING_UPDATE, EVENT_TYPES.OUT_FOR_DELIVERY, EVENT_TYPES.ORDER_DELIVERED];
     } else if (eventType === EVENT_TYPES.SHIPPING_UPDATE) {
       laterEvents = [EVENT_TYPES.OUT_FOR_DELIVERY, EVENT_TYPES.ORDER_DELIVERED];
-    } else {
+    } else if (eventType === EVENT_TYPES.OUT_FOR_DELIVERY) {
       laterEvents = [EVENT_TYPES.ORDER_DELIVERED];
     }
 
     for (const laterEvent of laterEvents) {
-      const existingLater = await hasEventBeenRecorded(sId, laterEvent, numId, isCustomForge);
+      const existingLater = await hasEventBeenRecorded(sId, laterEvent, numId, isCustomForge, { throwOnError: true });
       const laterStatus = existingLater ? String(existingLater.status || '').trim().toLowerCase() : '';
       if (existingLater && (
         laterStatus === 'sending' ||
@@ -1842,8 +2752,8 @@ function parseOrderTimestampMs(rawTimestamp) {
 }
 
 /**
- * Enforces the strict Store 2 UTC activation cutoff across all automated transactional and feedback events.
- * Resolves authoritative order created_at (DB preferred when available, failing closed if missing/invalid).
+ * Enforces the strict UTC activation cutoff across all automated transactional and feedback events.
+ * Fails closed on authoritative DB lookup errors; NEVER falls back to caller-provided order.created_at.
  */
 async function checkStore2ActivationCutoff({
   eventType,
@@ -1861,8 +2771,8 @@ async function checkStore2ActivationCutoff({
       cutoffAtIso: null,
       orderCreatedAtIso: null,
       message: reason === 'ACTIVATION_CUTOFF_INVALID'
-        ? `${reason}: Store 2 WhatsApp activation cutoff timestamp is malformed; strict UTC ISO-8601 (YYYY-MM-DDTHH:MM:SSZ) is required.`
-        : `${reason}: MARSHANS_WHATSAPP_ACTIVATION_CUTOFF_AT is not configured; automated dispatch failed closed.`
+        ? `${reason}: Store WhatsApp activation cutoff timestamp is malformed; strict UTC ISO-8601 (YYYY-MM-DDTHH:MM:SSZ) is required.`
+        : `${reason}: Activation cutoff is not configured; automated dispatch failed closed.`
     };
   }
 
@@ -1870,7 +2780,9 @@ async function checkStore2ActivationCutoff({
   let resolvedEpochMs = null;
   const numId = parseInt(orderId || order?.id, 10);
   const cutoffStoreId = parseInt(cfg?.storeId, 10) === 1 ? 1 : 2;
-  if (!isNaN(numId) && numId > 0) {
+  const isSyntheticQa = internalQaSyntheticOrders.has(order);
+
+  if (!isSyntheticQa && !isNaN(numId) && numId > 0) {
     const table = cutoffStoreId === 2 && isCustomForge ? 'custom_forge_orders' : 'orders';
     try {
       const [rows] = await pool.execute(
@@ -1885,12 +2797,26 @@ async function checkStore2ActivationCutoff({
         if (rows[0].created_at !== undefined && rows[0].created_at !== null) {
           resolvedCreatedAt = rows[0].created_at;
         }
+      } else {
+        return {
+          allowed: false,
+          reason: 'ORDER_NOT_FOUND_OR_STORE_MISMATCH',
+          cutoffAtIso: evCutoff.iso,
+          orderCreatedAtIso: null,
+          message: `ORDER_NOT_FOUND_OR_STORE_MISMATCH: Order ${numId} not found in Store ${cutoffStoreId} for cutoff ${evCutoff.iso}.`
+        };
       }
-    } catch (_) {
-      // Fallback to in-memory created_at only if valid; still fails closed below when missing.
+    } catch (lookupErr) {
+      return {
+        allowed: false,
+        lookupError: true,
+        reason: 'ACTIVATION_CUTOFF_LOOKUP_FAILED',
+        cutoffAtIso: evCutoff.iso,
+        orderCreatedAtIso: null,
+        message: `ACTIVATION_CUTOFF_LOOKUP_FAILED: ${lookupErr.message}`
+      };
     }
-  }
-  if (resolvedEpochMs === null && (resolvedCreatedAt === null || resolvedCreatedAt === undefined)) {
+  } else if (isSyntheticQa) {
     resolvedCreatedAt = order?.created_at ?? null;
   }
 
@@ -1901,7 +2827,7 @@ async function checkStore2ActivationCutoff({
       reason: 'ORDER_CREATED_AT_UNAVAILABLE',
       cutoffAtIso: evCutoff.iso,
       orderCreatedAtIso: null,
-      message: `ORDER_CREATED_AT_UNAVAILABLE: Order ${order?.order_number || numId || ''} lacks a verifiable creation timestamp for cutoff ${evCutoff.iso}.`
+      message: `ORDER_CREATED_AT_UNAVAILABLE: Order ${order?.order_number || numId || ''} lacks a verifiable authoritative creation timestamp for cutoff ${evCutoff.iso}.`
     };
   }
 
@@ -1912,7 +2838,7 @@ async function checkStore2ActivationCutoff({
       reason: 'HISTORICAL_BEFORE_ACTIVATION_CUTOFF',
       cutoffAtIso: evCutoff.iso,
       orderCreatedAtIso,
-      message: `HISTORICAL_BEFORE_ACTIVATION_CUTOFF: Order created at ${orderCreatedAtIso} prior to Store 2 WhatsApp cutoff ${evCutoff.iso}.`
+      message: `HISTORICAL_BEFORE_ACTIVATION_CUTOFF: Order created at ${orderCreatedAtIso} prior to Store ${cutoffStoreId} WhatsApp cutoff ${evCutoff.iso}.`
     };
   }
 
@@ -2032,26 +2958,27 @@ async function dispatchNotification({
       };
     }
 
-    if (!order) {
+    const resolvedOrder = order && typeof order === 'object' ? order : (orderId ? { id: orderId, store_id: sId } : null);
+    if (!resolvedOrder) {
       return {
         success: false,
         status: 'skipped',
         reason: 'ORDER_DATA_MISSING',
-        message: 'Order data is required to dispatch WhatsApp notification.'
+        message: 'Order data or orderId is required to dispatch WhatsApp notification.'
       };
     }
 
-    if (order.store_id !== undefined && order.store_id !== null && parseInt(order.store_id, 10) !== sId) {
+    if (resolvedOrder.store_id !== undefined && resolvedOrder.store_id !== null && parseInt(resolvedOrder.store_id, 10) !== sId) {
       return {
         success: true,
         status: 'skipped',
         reason: 'STORE_ISOLATION_MISMATCH',
-        message: `Order store (${order.store_id}) does not match dispatch target store (${sId}).`
+        message: `Order store (${resolvedOrder.store_id}) does not match dispatch target store (${sId}).`
       };
     }
 
     // Fail closed if customer explicitly opted out in memory before resolving phone
-    if (order.whatsapp_opt_in === false || order.whatsapp_opt_out === true || order.whatsapp_opt_out === 1) {
+    if (resolvedOrder.whatsapp_opt_in === false || resolvedOrder.whatsapp_opt_out === true || resolvedOrder.whatsapp_opt_out === 1) {
       return {
         success: true,
         status: 'skipped',
@@ -2060,8 +2987,8 @@ async function dispatchNotification({
       };
     }
 
-    const numOrderId = parseInt(orderId || order.id, 10);
-    const orderNumber = String(order.order_number || '');
+    const numOrderId = parseInt(orderId || resolvedOrder.id, 10);
+    const orderNumber = String(resolvedOrder.order_number || '');
 
     // 2. In-flight lock deduplication
     const lockKey = getLockKey(sId, eventType, numOrderId, isCustomForge);
@@ -2076,8 +3003,49 @@ async function dispatchNotification({
     inFlightLocks.add(lockKey);
 
     try {
+      // 2.5 Authoritative DB Order Hydration & Ownership Check (no caller snapshot spoofing)
+      const authOrderRes = await loadAuthoritativeOrderForDispatch({
+        storeId: sId,
+        order,
+        orderId: numOrderId,
+        isCustomForge
+      });
+      if (authOrderRes.error) {
+        return {
+          success: false,
+          status: 'error',
+          reason: authOrderRes.reason,
+          retry_allowed: true,
+          accepted_by_meta: false,
+          delivery_confirmed: false,
+          message: authOrderRes.message
+        };
+      }
+      if (!authOrderRes.found) {
+        return {
+          success: false,
+          status: 'skipped',
+          reason: authOrderRes.reason,
+          accepted_by_meta: false,
+          delivery_confirmed: false,
+          message: authOrderRes.message
+        };
+      }
+
+      const authOrder = authOrderRes.order;
+      const authOrderNumber = String(authOrder.order_number || orderNumber || '');
+
+      if (authOrder.whatsapp_opt_in === false || authOrder.whatsapp_opt_out === true || authOrder.whatsapp_opt_out === 1) {
+        return {
+          success: true,
+          status: 'skipped',
+          reason: 'CUSTOMER_OPTED_OUT',
+          message: 'Customer opted out of WhatsApp order notifications.'
+        };
+      }
+
       // 3. Fast DB pre-check: never retry accepted, sending, ambiguous, or pre-activation disabled rows
-      const existing = await hasEventBeenRecorded(sId, eventType, numOrderId, isCustomForge);
+      const existing = await hasEventBeenRecorded(sId, eventType, numOrderId, isCustomForge, { throwOnError: true });
       const existingStatus = existing ? String(existing.status || '').trim().toLowerCase() : '';
       if (existing) {
         if (existingStatus === 'acceptance_uncertain') {
@@ -2089,7 +3057,7 @@ async function dispatchNotification({
             definite_rejection: false,
             retry_allowed: false,
             delivery_confirmed: false,
-            message: `Notification for ${eventType} on order ${orderNumber} has uncertain Meta acceptance status; automatic resend blocked.`
+            message: `Notification for ${eventType} on order ${authOrderNumber} has uncertain Meta acceptance status; automatic resend blocked.`
           };
         }
         const existingErrUpper = String(existing.error_message || '').trim().toUpperCase();
@@ -2105,7 +3073,7 @@ async function dispatchNotification({
             success: true,
             status: 'skipped',
             reason: 'HISTORICAL_EVENT_DISABLED',
-            message: `Notification for ${eventType} on order ${orderNumber} was skipped while event activation was disabled and will not replay automatically.`
+            message: `Notification for ${eventType} on order ${authOrderNumber} was skipped while event activation was disabled and will not replay automatically.`
           };
         }
         if (existingStatus === 'skipped' && existingErrUpper.startsWith('HISTORICAL_BEFORE_ACTIVATION_CUTOFF:')) {
@@ -2113,7 +3081,19 @@ async function dispatchNotification({
             success: true,
             status: 'skipped',
             reason: 'HISTORICAL_BEFORE_ACTIVATION_CUTOFF',
-            message: `Notification for ${eventType} on order ${orderNumber} was blocked by the Store 2 activation cutoff and will not replay automatically.`
+            message: `Notification for ${eventType} on order ${authOrderNumber} was blocked by the Store ${sId} activation cutoff and will not replay automatically.`
+          };
+        }
+        const maxRetryAttempts = getMaxDefiniteRetryAttempts();
+        if ((existingStatus === 'failed_definite' || existingStatus === 'rejected') && Number(existing.attempts || 0) >= maxRetryAttempts) {
+          return {
+            success: false,
+            status: 'failed_definite',
+            reason: 'CLAIM_RETRY_EXHAUSTED',
+            definite_rejection: true,
+            retry_allowed: false,
+            delivery_confirmed: false,
+            message: `Notification for ${eventType} on order ${authOrderNumber} reached max definite-failure retries (${maxRetryAttempts}).`
           };
         }
         const alreadyHandled =
@@ -2126,29 +3106,47 @@ async function dispatchNotification({
             prior_status: existingStatus,
             delivery_confirmed: existingStatus === 'delivered' || existingStatus === 'read',
             meta_message_id: existing.meta_message_id,
-            message: `Notification for ${eventType} on order ${orderNumber} was already claimed/accepted (status: ${existingStatus}).`
+            message: `Notification for ${eventType} on order ${authOrderNumber} was already claimed/accepted (status: ${existingStatus}).`
           };
         }
       }
 
-      // 4. Resolve customer recipient phone number
-      const parsedAddr = parseShippingAddress(order.shipping_address);
-      const candidatePhone = order.customer_phone ||
+      // 3.5 Confirmation Eligibility (captured prepaid payment OR confirmed accepted COD only)
+      if (eventType === EVENT_TYPES.ORDER_CONFIRMATION) {
+        const confElig = await verifyConfirmationOrderEligibility({
+          storeId: sId,
+          authOrder,
+          isCustomForge
+        });
+        if (!confElig.eligible) {
+          return {
+            success: !confElig.error,
+            status: confElig.error ? 'error' : 'skipped',
+            reason: confElig.reason,
+            retry_allowed: Boolean(confElig.error),
+            message: confElig.message
+          };
+        }
+      }
+
+      // 4. Resolve customer recipient phone number from authoritative DB record
+      const parsedAddr = parseShippingAddress(authOrder.shipping_address);
+      const candidatePhone = authOrder.customer_phone ||
         (parsedAddr && (parsedAddr.phone || parsedAddr.phoneNumber)) ||
         null;
 
       const storeCfgForPhoneSkip = getConfig(sId);
       const recipientPhone = resolveWhatsAppRecipientPhone(candidatePhone);
       if (!recipientPhone) {
-        console.warn(`[WhatsApp Service] Skipped ${eventType} for order ${orderNumber} (store ${sId}): PHONE_NUMBER_INVALID_OR_MISSING`);
+        console.warn(`[WhatsApp Service] Skipped ${eventType} for order ${authOrderNumber} (store ${sId}): PHONE_NUMBER_INVALID_OR_MISSING`);
         await logNotificationRecord({
           storeId: sId,
           orderId: numOrderId,
-          orderNumber,
+          orderNumber: authOrderNumber,
           isCustomForge,
           eventType,
           recipientPhone: candidatePhone ? 'INVALID' : 'UNKNOWN',
-          customerName: resolveCustomerName(order),
+          customerName: resolveCustomerName(authOrder),
           templateName: storeCfgForPhoneSkip.templates[eventType] || 'unknown',
           templateLanguage: storeCfgForPhoneSkip.languageCode,
           templateStatus: storeCfgForPhoneSkip.approvalStatus,
@@ -2166,7 +3164,7 @@ async function dispatchNotification({
 
       // 4.5 Fail-Closed Explicit Consent Verification (Store 1 & Store 2 isolated)
       const consentCheck = await whatsappConsentService.checkStore2DispatchConsent({
-        order,
+        order: authOrder,
         orderId: numOrderId,
         isCustomForge,
         storeId: sId,
@@ -2174,7 +3172,7 @@ async function dispatchNotification({
         recipientPhone
       });
       if (!consentCheck.allowed) {
-        console.warn(`[WhatsApp Service] Blocked ${eventType} for order ${orderNumber} (store ${sId}): ${consentCheck.reason}`);
+        console.warn(`[WhatsApp Service] Blocked ${eventType} for order ${authOrderNumber} (store ${sId}): ${consentCheck.reason}`);
         return {
           success: true,
           status: 'skipped',
@@ -2190,11 +3188,11 @@ async function dispatchNotification({
         await logNotificationRecord({
           storeId: sId,
           orderId: numOrderId,
-          orderNumber,
+          orderNumber: authOrderNumber,
           isCustomForge,
           eventType,
           recipientPhone,
-          customerName: resolveCustomerName(order),
+          customerName: resolveCustomerName(authOrder),
           templateName: 'UNCONFIGURED',
           templateLanguage: cfg.languageCode,
           templateStatus: cfg.approvalStatus,
@@ -2216,11 +3214,11 @@ async function dispatchNotification({
           await logNotificationRecord({
             storeId: sId,
             orderId: numOrderId,
-            orderNumber,
+            orderNumber: authOrderNumber,
             isCustomForge,
             eventType,
             recipientPhone,
-            customerName: resolveCustomerName(order),
+            customerName: resolveCustomerName(authOrder),
             templateName,
             templateLanguage: cfg.languageCode,
             templateStatus: cfg.approvalStatus,
@@ -2246,31 +3244,51 @@ async function dispatchNotification({
         };
       }
 
-      // 5.5 Fulfillment Stage Freshness (Confirmation / Shipping / Out-for-Delivery)
-      // + Strict Tracking Validation (Shipping / Out-for-Delivery only)
+      // 5.5 Authoritative Fulfillment Stage & Owned Shipment Verification (all 4 transactional events)
+      const isCarrierMarkedInput = Boolean(extraData && carrierSuppliedOfdPayloads.has(extraData));
+      const rawCallerExtraData = { ...(extraData && typeof extraData === 'object' ? extraData : {}) };
+      if (isCarrierMarkedInput) carrierSuppliedOfdPayloads.add(rawCallerExtraData);
+      let verifiedExtraData = { ...rawCallerExtraData };
+      if (isCarrierMarkedInput) carrierSuppliedOfdPayloads.add(verifiedExtraData);
       if (
         eventType === EVENT_TYPES.ORDER_CONFIRMATION ||
         eventType === EVENT_TYPES.SHIPPING_UPDATE ||
-        eventType === EVENT_TYPES.OUT_FOR_DELIVERY
+        eventType === EVENT_TYPES.OUT_FOR_DELIVERY ||
+        eventType === EVENT_TYPES.ORDER_DELIVERED
       ) {
+        let shipmentsInfo = { hasTable: false, rows: [], activeParcels: [] };
+        if (
+          !authOrderRes.synthetic &&
+          !isNaN(numOrderId) &&
+          numOrderId > 0 &&
+          eventType !== EVENT_TYPES.ORDER_CONFIRMATION
+        ) {
+          shipmentsInfo = await loadAuthoritativeShipmentsForOrder({
+            storeId: sId,
+            orderId: numOrderId,
+            isCustomForge
+          });
+        }
+
         const freshness = await checkStore2FulfillmentStageFreshness({
           eventType,
-          order,
+          order: authOrder,
           orderId: numOrderId,
           storeId: sId,
-          isCustomForge
+          isCustomForge,
+          shipmentsInfo
         });
         if (!freshness.fresh) {
           const skipReason = freshness.reason || 'FULFILLMENT_STAGE_STALE';
-          console.warn(`[WhatsApp Service] Suppressed stale ${eventType} for order ${orderNumber} (store 2): ${freshness.message}`);
+          console.warn(`[WhatsApp Service] Suppressed ${eventType} for order ${authOrderNumber} (store ${sId}): ${freshness.message}`);
           await logNotificationRecord({
             storeId: sId,
             orderId: numOrderId,
-            orderNumber,
+            orderNumber: authOrderNumber,
             isCustomForge,
             eventType,
             recipientPhone,
-            customerName: resolveCustomerName(order),
+            customerName: resolveCustomerName(authOrder),
             templateName,
             templateLanguage: cfg.languageCode,
             templateStatus: cfg.approvalStatus,
@@ -2289,17 +3307,24 @@ async function dispatchNotification({
         }
 
         if (eventType === EVENT_TYPES.SHIPPING_UPDATE || eventType === EVENT_TYPES.OUT_FOR_DELIVERY) {
-          const trackingCheck = resolveStore2ValidatedTracking({ order, extraData });
+          const trackingCheck = await resolveAndVerifyDispatchTracking({
+            storeId: sId,
+            order: authOrder,
+            isCustomForge,
+            eventType,
+            extraData: verifiedExtraData,
+            shipmentsInfo
+          });
           if (!trackingCheck.valid) {
-            console.warn(`[WhatsApp Service] Skipped ${eventType} for order ${orderNumber} (store 2): TRACKING_NOT_AVAILABLE (${trackingCheck.reason})`);
+            console.warn(`[WhatsApp Service] Skipped ${eventType} for order ${authOrderNumber} (store ${sId}): TRACKING_NOT_AVAILABLE (${trackingCheck.reason})`);
             await logNotificationRecord({
               storeId: sId,
               orderId: numOrderId,
-              orderNumber,
+              orderNumber: authOrderNumber,
               isCustomForge,
               eventType,
               recipientPhone,
-              customerName: resolveCustomerName(order),
+              customerName: resolveCustomerName(authOrder),
               templateName,
               templateLanguage: cfg.languageCode,
               templateStatus: cfg.approvalStatus,
@@ -2317,11 +3342,102 @@ async function dispatchNotification({
               message: trackingCheck.message
             };
           }
+          verifiedExtraData = {
+            ...verifiedExtraData,
+            tracking_no: trackingCheck.trackingNo,
+            tracking_url: trackingCheck.trackingUrl,
+            courier: trackingCheck.courier,
+            etd: trackingCheck.matchedParcel?.etd || authOrder.etd || (isCarrierMarkedInput ? verifiedExtraData.etd : null)
+          };
+          if (isCarrierMarkedInput) carrierSuppliedOfdPayloads.add(verifiedExtraData);
+
+          if (eventType === EVENT_TYPES.OUT_FOR_DELIVERY) {
+            let ofdEta = resolveOutForDeliveryEta({
+              order: authOrder,
+              matchedParcel: trackingCheck.matchedParcel,
+              extraData: verifiedExtraData
+            });
+            if (!ofdEta && !authOrderRes.synthetic) {
+              ofdEta = await lookupPersistedCarrierOfdEta({
+                storeId: sId,
+                orderNumber: authOrderNumber,
+                awbCode: trackingCheck.trackingNo
+              });
+            }
+            if (!ofdEta && !authOrderRes.synthetic) {
+              const etaMsg = 'Authoritative courier expected delivery ETA is missing; OFD notification withheld for later valid event.';
+              await logNotificationRecord({
+                storeId: sId,
+                orderId: numOrderId,
+                orderNumber: authOrderNumber,
+                isCustomForge,
+                eventType,
+                recipientPhone,
+                customerName: resolveCustomerName(authOrder),
+                templateName,
+                templateLanguage: cfg.languageCode,
+                templateStatus: cfg.approvalStatus,
+                payload: null,
+                metaMessageId: null,
+                status: 'skipped',
+                errorMessage: 'OFD_ETA_MISSING'
+              });
+              return {
+                success: true,
+                status: 'skipped',
+                reason: 'OFD_ETA_MISSING',
+                retry_allowed: true,
+                message: etaMsg
+              };
+            }
+            if (ofdEta) {
+              verifiedExtraData.expected_delivery = ofdEta;
+              carrierSuppliedOfdPayloads.add(verifiedExtraData);
+            }
+          }
+        }
+
+        if (eventType === EVENT_TYPES.ORDER_DELIVERED) {
+          const rawDelivTs = await resolveAuthoritativeDeliveryTimestamp({
+            storeId: sId,
+            authOrder,
+            numOrderId,
+            isCustomForge,
+            extraData: verifiedExtraData,
+            shipmentsInfo
+          });
+          const resolvedDelivDate = formatDeliveryDateValue(rawDelivTs);
+          if (!resolvedDelivDate && !authOrderRes.synthetic) {
+            await logNotificationRecord({
+              storeId: sId,
+              orderId: numOrderId,
+              orderNumber: authOrderNumber,
+              isCustomForge,
+              eventType,
+              recipientPhone,
+              customerName: resolveCustomerName(authOrder),
+              templateName,
+              templateLanguage: cfg.languageCode,
+              templateStatus: cfg.approvalStatus,
+              payload: null,
+              metaMessageId: null,
+              status: 'skipped',
+              errorMessage: 'DELIVERY_DATE_UNAVAILABLE'
+            });
+            return {
+              success: true,
+              status: 'skipped',
+              reason: 'DELIVERY_DATE_UNAVAILABLE',
+              retry_allowed: true,
+              message: 'Authoritative delivery completion timestamp is unavailable.'
+            };
+          }
+          if (resolvedDelivDate) verifiedExtraData.delivery_date = resolvedDelivDate;
         }
       }
 
-      const customerName = resolveCustomerName(order);
-      const parameters = buildTemplateBodyParameters(eventType, order, isCustomForge, extraData, sId);
+      const customerName = resolveCustomerName(authOrder);
+      const parameters = buildTemplateBodyParameters(eventType, authOrder, isCustomForge, verifiedExtraData, sId);
       const metaPayload = buildMetaMessagePayload({
         recipientPhone,
         templateName,
@@ -2384,17 +3500,17 @@ async function dispatchNotification({
       // 6.2 Strict UTC Activation Cutoff Enforcement (all 5 automated events, Store 1 & Store 2)
       const cutoffCheck = await checkStore2ActivationCutoff({
         eventType,
-        order,
+        order: authOrder,
         orderId: numOrderId,
         isCustomForge,
         cfg
       });
       if (!cutoffCheck.allowed) {
-        console.warn(`[WhatsApp Service] Blocked ${eventType} for order ${orderNumber} (store ${sId}): ${cutoffCheck.message}`);
+        console.warn(`[WhatsApp Service] Blocked ${eventType} for order ${authOrderNumber} (store ${sId}): ${cutoffCheck.message}`);
         await logNotificationRecord({
           storeId: sId,
           orderId: numOrderId,
-          orderNumber,
+          orderNumber: authOrderNumber,
           isCustomForge,
           eventType,
           recipientPhone,
@@ -2408,9 +3524,10 @@ async function dispatchNotification({
           errorMessage: cutoffCheck.message
         });
         return {
-          success: true,
-          status: 'skipped',
+          success: !cutoffCheck.lookupError,
+          status: cutoffCheck.lookupError ? 'error' : 'skipped',
           reason: cutoffCheck.reason,
+          retry_allowed: Boolean(cutoffCheck.lookupError),
           activation_cutoff_at: cutoffCheck.cutoffAtIso,
           order_created_at: cutoffCheck.orderCreatedAtIso,
           message: cutoffCheck.message
@@ -2421,7 +3538,7 @@ async function dispatchNotification({
       const claim = await acquireNotificationSendClaim({
         storeId: sId,
         orderId: numOrderId,
-        orderNumber,
+        orderNumber: authOrderNumber,
         isCustomForge,
         eventType,
         recipientPhone,
@@ -2443,7 +3560,7 @@ async function dispatchNotification({
             definite_rejection: false,
             retry_allowed: false,
             delivery_confirmed: false,
-            message: `Notification for ${eventType} on order ${orderNumber} has ambiguous/expired claim; automatic resend blocked.`
+            message: `Notification for ${eventType} on order ${authOrderNumber} has ambiguous/expired claim; automatic resend blocked.`
           };
         }
         if (['queued', 'accepted', 'sent', 'delivered', 'read'].includes(claimStatus) || claim.existing?.meta_message_id) {
@@ -2453,7 +3570,29 @@ async function dispatchNotification({
             prior_status: claimStatus,
             delivery_confirmed: claimStatus === 'delivered' || claimStatus === 'read',
             meta_message_id: claim.existing?.meta_message_id || null,
-            message: `Notification for ${eventType} on order ${orderNumber} was already claimed/sent.`
+            message: `Notification for ${eventType} on order ${authOrderNumber} was already claimed/sent.`
+          };
+        }
+        if (claimStatus === 'error') {
+          return {
+            success: false,
+            status: 'error',
+            reason: claim.reason || 'NOTIFICATION_JOURNAL_UNAVAILABLE',
+            accepted_by_meta: false,
+            retry_allowed: true,
+            delivery_confirmed: false,
+            message: claim.error || `Notification journal unavailable (${claim.reason || 'CLAIM_DB_ERROR'}).`
+          };
+        }
+        if (claim.reason === 'CLAIM_RETRY_EXHAUSTED') {
+          return {
+            success: false,
+            status: 'failed_definite',
+            reason: 'CLAIM_RETRY_EXHAUSTED',
+            definite_rejection: true,
+            retry_allowed: false,
+            delivery_confirmed: false,
+            message: `Notification for ${eventType} on order ${authOrderNumber} exceeded bounded retry limit.`
           };
         }
         return {
@@ -2465,25 +3604,16 @@ async function dispatchNotification({
       }
 
       // Attach correlation ID onto outbound payload for ambiguous-acceptance webhook recovery
-      const outboundPayload = buildMetaMessagePayload({
-        recipientPhone,
+      let finalRecipientPhone = recipientPhone;
+      let outboundPayload = buildMetaMessagePayload({
+        recipientPhone: finalRecipientPhone,
         templateName,
         languageCode: cfg.languageCode,
         parameters,
         bizOpaqueCallbackData: claim.correlationId
       });
 
-      // 6.7 Just-In-Time (Pre-Send) Consent Re-check AFTER acquiring claim (immediately before Meta call)
-      const preSendConsent = await whatsappConsentService.checkStore2DispatchConsent({
-        order,
-        orderId: numOrderId,
-        isCustomForge,
-        storeId: sId,
-        eventType,
-        recipientPhone
-      });
-      if (!preSendConsent.allowed) {
-        console.warn(`[WhatsApp Service] Pre-send opt-out aborted ${eventType} for order ${orderNumber}: ${preSendConsent.reason}`);
+      const releasePreSendClaim = async (errMsg) => {
         await finalizeNotificationSendClaim({
           storeId: sId,
           orderId: numOrderId,
@@ -2492,13 +3622,263 @@ async function dispatchNotification({
           claimToken: claim.claimToken,
           hasClaimCols: claim.hasClaimCols,
           newStatus: 'skipped',
-          errorMessage: preSendConsent.reason
+          errorMessage: errMsg
         });
+      };
+
+      // 6.7 Post-Claim Just-In-Time (Pre-Send) Authoritative Revalidation & Payload Rebuild BEFORE Meta transport
+      try {
+        let jitOrder = authOrder;
+        const baseJitExtraData = authOrderRes.synthetic ? verifiedExtraData : rawCallerExtraData;
+        let jitExtraData = { ...baseJitExtraData };
+        if (carrierSuppliedOfdPayloads.has(baseJitExtraData)) carrierSuppliedOfdPayloads.add(jitExtraData);
+
+        if (!authOrderRes.synthetic && (
+          eventType === EVENT_TYPES.ORDER_CONFIRMATION ||
+          eventType === EVENT_TYPES.SHIPPING_UPDATE ||
+          eventType === EVENT_TYPES.OUT_FOR_DELIVERY ||
+          eventType === EVENT_TYPES.ORDER_DELIVERED
+        )) {
+          const jitOrderRes = await loadAuthoritativeOrderForDispatch({
+            storeId: sId,
+            order: resolvedOrder,
+            orderId: numOrderId,
+            isCustomForge
+          });
+          if (jitOrderRes.error || !jitOrderRes.found) {
+            await releasePreSendClaim(`POST_CLAIM_${jitOrderRes.reason || 'ORDER_NOT_FOUND'}`);
+            return {
+              success: !jitOrderRes.error,
+              status: jitOrderRes.error ? 'error' : 'skipped',
+              reason: jitOrderRes.reason,
+              retry_allowed: Boolean(jitOrderRes.error),
+              message: jitOrderRes.message
+            };
+          }
+          jitOrder = jitOrderRes.order;
+
+          if (jitOrder.whatsapp_opt_in === false || jitOrder.whatsapp_opt_out === true || jitOrder.whatsapp_opt_out === 1) {
+            await releasePreSendClaim('CUSTOMER_OPTED_OUT');
+            return { success: true, status: 'skipped', reason: 'CUSTOMER_OPTED_OUT', message: 'Customer opted out before send.' };
+          }
+
+          const jitAddr = parseShippingAddress(jitOrder.shipping_address);
+          const jitCandPhone = jitOrder.customer_phone || (jitAddr && (jitAddr.phone || jitAddr.phoneNumber)) || null;
+          const jitPhone = resolveWhatsAppRecipientPhone(jitCandPhone);
+          if (!jitPhone) {
+            await releasePreSendClaim('PHONE_NUMBER_INVALID_OR_MISSING');
+            return { success: true, status: 'skipped', reason: 'PHONE_NUMBER_INVALID_OR_MISSING', message: 'Order phone became invalid/missing.' };
+          }
+          finalRecipientPhone = jitPhone;
+
+          let jitShipments = { hasTable: false, rows: [], activeParcels: [] };
+          if (!isNaN(numOrderId) && numOrderId > 0 && eventType !== EVENT_TYPES.ORDER_CONFIRMATION) {
+            jitShipments = await loadAuthoritativeShipmentsForOrder({
+              storeId: sId,
+              orderId: numOrderId,
+              isCustomForge
+            });
+          }
+
+          const jitFresh = await checkStore2FulfillmentStageFreshness({
+            eventType,
+            order: jitOrder,
+            orderId: numOrderId,
+            storeId: sId,
+            isCustomForge,
+            shipmentsInfo: jitShipments
+          });
+          if (!jitFresh.fresh) {
+            await releasePreSendClaim(`${jitFresh.reason || 'FULFILLMENT_STAGE_STALE'}: ${jitFresh.stage || eventType}`);
+            return {
+              success: true,
+              status: 'skipped',
+              reason: jitFresh.reason || 'FULFILLMENT_STAGE_STALE',
+              stage: jitFresh.stage || null,
+              message: jitFresh.message
+            };
+          }
+
+          if (eventType === EVENT_TYPES.ORDER_CONFIRMATION) {
+            const jitConf = await verifyConfirmationOrderEligibility({
+              storeId: sId,
+              authOrder: jitOrder,
+              isCustomForge
+            });
+            if (!jitConf.eligible) {
+              await releasePreSendClaim(jitConf.reason);
+              return {
+                success: !jitConf.error,
+                status: jitConf.error ? 'error' : 'skipped',
+                reason: jitConf.reason,
+                retry_allowed: Boolean(jitConf.error),
+                message: jitConf.message
+              };
+            }
+          }
+
+          const jitCutoff = await checkStore2ActivationCutoff({
+            eventType,
+            order: jitOrder,
+            orderId: numOrderId,
+            isCustomForge,
+            cfg
+          });
+          if (!jitCutoff.allowed) {
+            await releasePreSendClaim(jitCutoff.message);
+            return {
+              success: !jitCutoff.lookupError,
+              status: jitCutoff.lookupError ? 'error' : 'skipped',
+              reason: jitCutoff.reason,
+              retry_allowed: Boolean(jitCutoff.lookupError),
+              message: jitCutoff.message
+            };
+          }
+
+          if (eventType === EVENT_TYPES.SHIPPING_UPDATE || eventType === EVENT_TYPES.OUT_FOR_DELIVERY) {
+            const jitTrack = await resolveAndVerifyDispatchTracking({
+              storeId: sId,
+              order: jitOrder,
+              isCustomForge,
+              eventType,
+              extraData: jitExtraData,
+              shipmentsInfo: jitShipments
+            });
+            if (!jitTrack.valid) {
+              await releasePreSendClaim(`TRACKING_NOT_AVAILABLE: ${jitTrack.reason}`);
+              return {
+                success: true,
+                status: 'skipped',
+                reason: 'TRACKING_NOT_AVAILABLE',
+                tracking_reason: jitTrack.reason,
+                retry_allowed: true,
+                message: jitTrack.message
+              };
+            }
+            jitExtraData = {
+              ...jitExtraData,
+              tracking_no: jitTrack.trackingNo,
+              tracking_url: jitTrack.trackingUrl,
+              courier: jitTrack.courier,
+              etd: jitTrack.matchedParcel?.etd || jitOrder.etd || (isCarrierMarkedInput ? jitExtraData.etd : null)
+            };
+            if (isCarrierMarkedInput) carrierSuppliedOfdPayloads.add(jitExtraData);
+
+            if (eventType === EVENT_TYPES.OUT_FOR_DELIVERY) {
+              let jitEta = resolveOutForDeliveryEta({
+                order: jitOrder,
+                matchedParcel: jitTrack.matchedParcel,
+                extraData: jitExtraData
+              });
+              if (!jitEta) {
+                jitEta = await lookupPersistedCarrierOfdEta({
+                  storeId: sId,
+                  orderNumber: String(jitOrder.order_number || authOrderNumber),
+                  awbCode: jitTrack.trackingNo
+                });
+              }
+              if (!jitEta) {
+                await releasePreSendClaim('OFD_ETA_MISSING');
+                return {
+                  success: true,
+                  status: 'skipped',
+                  reason: 'OFD_ETA_MISSING',
+                  retry_allowed: true,
+                  message: 'Authoritative carrier OFD ETA unavailable during post-claim revalidation.'
+                };
+              }
+              jitExtraData.expected_delivery = jitEta;
+              carrierSuppliedOfdPayloads.add(jitExtraData);
+            }
+          }
+
+          if (eventType === EVENT_TYPES.ORDER_DELIVERED) {
+            const jitDelivTs = await resolveAuthoritativeDeliveryTimestamp({
+              storeId: sId,
+              authOrder: jitOrder,
+              numOrderId,
+              isCustomForge,
+              extraData: jitExtraData,
+              shipmentsInfo: jitShipments
+            });
+            const jitDelivDate = formatDeliveryDateValue(jitDelivTs);
+            if (!jitDelivDate) {
+              await releasePreSendClaim('DELIVERY_DATE_UNAVAILABLE');
+              return {
+                success: true,
+                status: 'skipped',
+                reason: 'DELIVERY_DATE_UNAVAILABLE',
+                retry_allowed: true,
+                message: 'Authoritative delivery timestamp unavailable during post-claim revalidation.'
+              };
+            }
+            jitExtraData.delivery_date = jitDelivDate;
+          }
+        }
+
+        const preSendConsent = await whatsappConsentService.checkStore2DispatchConsent({
+          order: jitOrder,
+          orderId: numOrderId,
+          isCustomForge,
+          storeId: sId,
+          eventType,
+          recipientPhone: finalRecipientPhone
+        });
+        if (!preSendConsent.allowed) {
+          console.warn(`[WhatsApp Service] Pre-send opt-out aborted ${eventType} for order ${orderNumber}: ${preSendConsent.reason}`);
+          await releasePreSendClaim(preSendConsent.reason);
+          return {
+            success: true,
+            status: 'skipped',
+            reason: preSendConsent.reason,
+            message: `WhatsApp notification aborted by pre-send consent re-check (${preSendConsent.reason}).`
+          };
+        }
+
+        const jitCustomerName = resolveCustomerName(jitOrder);
+        const jitParameters = buildTemplateBodyParameters(eventType, jitOrder, isCustomForge, jitExtraData, sId);
+        outboundPayload = buildMetaMessagePayload({
+          recipientPhone: finalRecipientPhone,
+          templateName,
+          languageCode: cfg.languageCode,
+          parameters: jitParameters,
+          bizOpaqueCallbackData: claim.correlationId
+        });
+
+        const syncRes = await syncClaimedNotificationPayload({
+          storeId: sId,
+          orderId: numOrderId,
+          isCustomForge,
+          eventType,
+          claimToken: claim.claimToken,
+          hasClaimCols: claim.hasClaimCols,
+          recipientPhone: finalRecipientPhone,
+          customerName: jitCustomerName,
+          payload: outboundPayload
+        });
+        if (!syncRes.ok) {
+          if (!syncRes.lostClaim) {
+            await releasePreSendClaim(syncRes.reason || 'POST_CLAIM_JOURNAL_SYNC_FAILED');
+          }
+          return {
+            success: false,
+            status: 'error',
+            reason: syncRes.reason || 'POST_CLAIM_JOURNAL_SYNC_FAILED',
+            accepted_by_meta: false,
+            retry_allowed: !syncRes.lostClaim,
+            delivery_confirmed: false,
+            message: `Pre-send journal sync blocked transport (${syncRes.reason || 'POST_CLAIM_JOURNAL_SYNC_FAILED'}).`
+          };
+        }
+      } catch (jitErr) {
+        await releasePreSendClaim(`POST_CLAIM_REVALIDATION_FAILED: ${jitErr.message}`);
         return {
-          success: true,
-          status: 'skipped',
-          reason: preSendConsent.reason,
-          message: `WhatsApp notification aborted by pre-send consent re-check (${preSendConsent.reason}).`
+          success: false,
+          status: 'error',
+          reason: 'POST_CLAIM_REVALIDATION_FAILED',
+          accepted_by_meta: false,
+          retry_allowed: true,
+          message: `Post-claim revalidation failed cleanly before transport: ${jitErr.message}`
         };
       }
 
@@ -2538,12 +3918,12 @@ async function dispatchNotification({
           delivery_confirmed: false,
           meta_message_id: metaMessageId,
           correlation_id: claim.correlationId,
-          recipient: recipientPhone,
+          recipient: finalRecipientPhone,
           template_name: templateName,
           graph_api_version: cfg.graphApiVersion
         };
       } catch (sendErr) {
-        const maskedPhone = `${recipientPhone.slice(0, 4)}****${recipientPhone.slice(-2)}`;
+        const maskedPhone = `${finalRecipientPhone.slice(0, 4)}****${finalRecipientPhone.slice(-2)}`;
         const isDefiniteRejection = Boolean(
           sendErr &&
           sendErr.isDefiniteRejection === true &&
@@ -2611,27 +3991,11 @@ async function notifyOrderConfirmation({ order, orderId, storeId = 2, isCustomFo
       return { success: true, status: 'skipped', reason: 'STORE_ISOLATION_EXCLUDED' };
     }
 
-    if (!order) return { success: false, status: 'skipped', reason: 'ORDER_DATA_MISSING' };
-
-    const paymentStatus = String(order.payment_status || '').trim().toLowerCase();
-    const paymentMethod = String(order.payment_method || '').trim().toUpperCase();
-    const isConfirmedStore2Cod =
-      sId === 2 &&
-      (paymentMethod === 'COD' || paymentMethod === 'CASH ON DELIVERY' || paymentMethod === 'CASH_ON_DELIVERY') &&
-      !['failed', 'cancelled', 'canceled', 'refunded', 'expired'].includes(paymentStatus);
-
-    if (paymentStatus !== 'paid' && !isConfirmedStore2Cod) {
-      return {
-        success: true,
-        status: 'skipped',
-        reason: 'PAYMENT_NOT_PAID',
-        message: `Order payment status is '${paymentStatus}'. Confirmation message withheld until verified payment.`
-      };
-    }
+    if (!order && !orderId) return { success: false, status: 'skipped', reason: 'ORDER_DATA_MISSING' };
 
     return dispatchNotification({
-      order,
-      orderId,
+      order: order || { id: orderId, store_id: sId },
+      orderId: orderId || order?.id,
       storeId: sId,
       isCustomForge,
       eventType: EVENT_TYPES.ORDER_CONFIRMATION
@@ -3143,18 +4507,22 @@ async function processWebhookStatusItem(statusItem, accountMeta = {}) {
   }
 
   const fingerprint = `status:${sId}:${accountMeta.wabaId || ''}:${accountMeta.phoneNumberId || ''}:${wamid}:${incomingStatus}:${eventTs}`;
-  if (!rememberWebhookEvent(fingerprint)) {
+  if (processedWebhookEvents.has(fingerprint)) {
     return { outcome: 'duplicate', meta_message_id: wamid, status: incomingStatus };
   }
 
-  const hasTable = await checkTableExists();
-  if (!hasTable) {
-    return { outcome: 'processed_no_table', meta_message_id: wamid, status: incomingStatus };
-  }
-
   try {
-    const hasClaimCols = await checkClaimColumnsExist();
-    const hasQaClaimCols = await checkQaClaimColumnsExist();
+    const hasTable = await checkTableExists({ throwOnError: true });
+    if (!hasTable) {
+      const noTblErr = new Error('Notification status ledger unavailable; retryable transient failure.');
+      noTblErr.statusCode = 503;
+      noTblErr.retryable = true;
+      noTblErr.code = 'WHATSAPP_WEBHOOK_TRANSIENT_FAILURE';
+      throw noTblErr;
+    }
+
+    const hasClaimCols = await checkClaimColumnsExist({ throwOnError: true });
+    const hasQaClaimCols = await checkQaClaimColumnsExist({ throwOnError: true });
     const wnlCols = hasClaimCols
       ? 'id, store_id, status, error_message, sent_at, meta_message_id, correlation_id'
       : 'id, store_id, status, error_message, sent_at, meta_message_id, NULL AS correlation_id';
@@ -3187,7 +4555,7 @@ async function processWebhookStatusItem(statusItem, accountMeta = {}) {
         const [qaRows] = await pool.execute(
           `SELECT ${qaCols}
            FROM whatsapp_qa_test_logs
-           WHERE meta_message_id = ? AND store_id = 2
+           WHERE meta_message_id = ? AND store_id = ${sId}
            LIMIT 1`,
           [wamid]
         );
@@ -3198,7 +4566,7 @@ async function processWebhookStatusItem(statusItem, accountMeta = {}) {
           const [qaCorrRows] = await pool.execute(
             `SELECT ${qaCols}
              FROM whatsapp_qa_test_logs
-             WHERE correlation_id = ? AND store_id = 2
+             WHERE correlation_id = ? AND store_id = ${sId}
              LIMIT 1`,
             [opaqueCorrelationId]
           );
@@ -3207,93 +4575,143 @@ async function processWebhookStatusItem(statusItem, accountMeta = {}) {
             targetTable = 'whatsapp_qa_test_logs';
           }
         }
-      } catch (_) {}
+      } catch (qaErr) {
+        if (qaErr?.code !== 'ER_NO_SUCH_TABLE') throw qaErr;
+      }
     }
 
     if (!rows || rows.length === 0) {
       return { outcome: 'unmatched_message', meta_message_id: wamid, status: incomingStatus };
     }
 
-    const existing = rows[0];
-    const existingWamid = typeof existing.meta_message_id === 'string' ? existing.meta_message_id.trim() : '';
-    const existingCorrId = typeof existing.correlation_id === 'string' ? existing.correlation_id.trim() : '';
-
-    // Reject conflicting meta_message_id or correlation_id rather than updating the wrong record
-    if (existingWamid && existingWamid !== wamid) {
-      return { outcome: 'mismatched_message_id', meta_message_id: wamid, status: incomingStatus };
-    }
-    if (opaqueCorrelationId && existingCorrId && existingCorrId !== opaqueCorrelationId) {
-      return { outcome: 'mismatched_correlation', meta_message_id: wamid, status: incomingStatus };
-    }
-    const currentStatus = String(existing.status || '').trim().toLowerCase();
-
-    if (currentStatus === incomingStatus) {
-      return { outcome: 'duplicate', meta_message_id: wamid, status: incomingStatus };
-    }
-
-    // Prevent stale out-of-order regression (e.g. delivered/read -> sent)
-    if (incomingStatus === 'failed') {
-      if (currentStatus === 'read') {
-        return { outcome: 'ignored_stale', meta_message_id: wamid, status: incomingStatus };
-      }
-    } else if (currentStatus === 'failed' || (STATUS_RANK[incomingStatus] ?? -1) <= (STATUS_RANK[currentStatus] ?? -1)) {
-      return { outcome: 'ignored_stale', meta_message_id: wamid, status: incomingStatus };
-    }
-
-    const errorMessage = incomingStatus === 'failed'
-      ? (formatWebhookStatusError(statusItem.errors) || existing.error_message)
-      : null;
-    const sentAtValue = incomingStatus === 'sent'
-      ? (parseMetaTimestamp(eventTs) || new Date())
-      : null;
-
     const useClaimColUpdate = targetTable === 'whatsapp_notification_logs' ? hasClaimCols : hasQaClaimCols;
     const corrSetSql = useClaimColUpdate
       ? ', meta_message_id = COALESCE(meta_message_id, ?), lease_expires_at = NULL'
       : '';
     const extraWamidParam = useClaimColUpdate ? [wamid] : [];
+    const sentAtValue = incomingStatus === 'sent'
+      ? (parseMetaTimestamp(eventTs) || new Date())
+      : null;
 
-    if (sentAtValue) {
-      const [updRes] = await pool.execute(
-        `UPDATE ${targetTable}
-         SET status = ?, error_message = ?, sent_at = COALESCE(sent_at, ?)${corrSetSql}, updated_at = NOW()
-         WHERE id = ? AND store_id = 2 AND status = ?`,
-        [incomingStatus, errorMessage, sentAtValue, ...extraWamidParam, existing.id, currentStatus]
-      );
-      if (Number(updRes?.affectedRows || 0) === 0) {
+    // Monotonic status transition & bounded CAS retry if concurrent worker advanced status
+    let existing = rows[0];
+    for (let casAttempt = 0; casAttempt < 3; casAttempt++) {
+      const existingWamid = typeof existing.meta_message_id === 'string' ? existing.meta_message_id.trim() : '';
+      const existingCorrId = typeof existing.correlation_id === 'string' ? existing.correlation_id.trim() : '';
+
+      if (existingWamid && existingWamid !== wamid) {
+        return { outcome: 'mismatched_message_id', meta_message_id: wamid, status: incomingStatus };
+      }
+      if (opaqueCorrelationId && existingCorrId && existingCorrId !== opaqueCorrelationId) {
+        return { outcome: 'mismatched_correlation', meta_message_id: wamid, status: incomingStatus };
+      }
+
+      const currentStatus = String(existing.status || '').trim().toLowerCase();
+      if (currentStatus === incomingStatus) {
+        rememberWebhookEvent(fingerprint);
+        return { outcome: 'duplicate', meta_message_id: wamid, status: incomingStatus };
+      }
+
+      // Never allow 'failed' to regress 'delivered' or 'read'; never regress to lower status or overwrite 'failed'
+      if (incomingStatus === 'failed') {
+        if (currentStatus === 'delivered' || currentStatus === 'read') {
+          rememberWebhookEvent(fingerprint);
+          return { outcome: 'ignored_stale', meta_message_id: wamid, status: incomingStatus };
+        }
+      } else if (currentStatus === 'failed' || (STATUS_RANK[incomingStatus] ?? -1) <= (STATUS_RANK[currentStatus] ?? -1)) {
+        rememberWebhookEvent(fingerprint);
         return { outcome: 'ignored_stale', meta_message_id: wamid, status: incomingStatus };
       }
-    } else {
-      const [updRes] = await pool.execute(
-        `UPDATE ${targetTable}
-         SET status = ?, error_message = ?${corrSetSql}, updated_at = NOW()
-         WHERE id = ? AND store_id = 2 AND status = ?`,
-        [incomingStatus, errorMessage, ...extraWamidParam, existing.id, currentStatus]
-      );
-      if (Number(updRes?.affectedRows || 0) === 0) {
-        return { outcome: 'ignored_stale', meta_message_id: wamid, status: incomingStatus };
+
+      const errorMessage = incomingStatus === 'failed'
+        ? (formatWebhookStatusError(statusItem.errors) || existing.error_message)
+        : null;
+
+      let updRes;
+      if (sentAtValue) {
+        [updRes] = await pool.execute(
+          `UPDATE ${targetTable}
+           SET status = ?, error_message = ?, sent_at = COALESCE(sent_at, ?)${corrSetSql}, updated_at = NOW()
+           WHERE id = ? AND store_id = ${sId} AND status = ?`,
+          [incomingStatus, errorMessage, sentAtValue, ...extraWamidParam, existing.id, currentStatus]
+        );
+      } else {
+        [updRes] = await pool.execute(
+          `UPDATE ${targetTable}
+           SET status = ?, error_message = ?${corrSetSql}, updated_at = NOW()
+           WHERE id = ? AND store_id = ${sId} AND status = ?`,
+          [incomingStatus, errorMessage, ...extraWamidParam, existing.id, currentStatus]
+        );
       }
+
+      if (Number(updRes?.affectedRows || 0) >= 1) {
+        rememberWebhookEvent(fingerprint);
+        return {
+          outcome: 'updated',
+          meta_message_id: wamid,
+          correlation_id: opaqueCorrelationId || null,
+          store_id: sId,
+          status: incomingStatus,
+          table: targetTable
+        };
+      }
+
+      // CAS loss: re-read authoritative row to distinguish duplicate/stale vs retryable advance
+      const selCols = targetTable === 'whatsapp_notification_logs' ? wnlCols : qaCols;
+      const [freshRows] = await pool.execute(
+        `SELECT ${selCols} FROM ${targetTable} WHERE id = ? AND store_id = ${sId} LIMIT 1`,
+        [existing.id]
+      );
+      if (!freshRows || !freshRows[0]) {
+        return { outcome: 'unmatched_message', meta_message_id: wamid, status: incomingStatus };
+      }
+      existing = freshRows[0];
     }
 
-    return {
-      outcome: 'updated',
-      meta_message_id: wamid,
-      correlation_id: opaqueCorrelationId || null,
-      store_id: 2,
-      status: incomingStatus,
-      table: targetTable
-    };
+    // Re-evaluate final authoritative state after CAS exhaustion: retryable 503 if still advanceable
+    const finalWamid = typeof existing.meta_message_id === 'string' ? existing.meta_message_id.trim() : '';
+    const finalCorrId = typeof existing.correlation_id === 'string' ? existing.correlation_id.trim() : '';
+    if (finalWamid && finalWamid !== wamid) {
+      return { outcome: 'mismatched_message_id', meta_message_id: wamid, status: incomingStatus };
+    }
+    if (opaqueCorrelationId && finalCorrId && finalCorrId !== opaqueCorrelationId) {
+      return { outcome: 'mismatched_correlation', meta_message_id: wamid, status: incomingStatus };
+    }
+    const finalStatus = String(existing.status || '').trim().toLowerCase();
+    if (finalStatus === incomingStatus) {
+      rememberWebhookEvent(fingerprint);
+      return { outcome: 'duplicate', meta_message_id: wamid, status: incomingStatus };
+    }
+    const isFinalStaleOrTerminal = incomingStatus === 'failed'
+      ? (finalStatus === 'delivered' || finalStatus === 'read')
+      : (finalStatus === 'failed' || (STATUS_RANK[incomingStatus] ?? -1) <= (STATUS_RANK[finalStatus] ?? -1));
+    if (isFinalStaleOrTerminal) {
+      rememberWebhookEvent(fingerprint);
+      return { outcome: 'ignored_stale', meta_message_id: wamid, status: incomingStatus };
+    }
+
+    const casErr = new Error(`Concurrent webhook CAS contention updating ${targetTable}#${existing.id} to '${incomingStatus}'.`);
+    casErr.statusCode = 503;
+    casErr.retryable = true;
+    casErr.code = 'WHATSAPP_WEBHOOK_CAS_CONTENTION';
+    throw casErr;
   } catch (err) {
-    console.warn('[WhatsApp Webhook] Status log update warning:', err.message);
-    return { outcome: 'error', meta_message_id: wamid, status: incomingStatus };
+    console.error('[WhatsApp Webhook] Transient status persistence failure:', err.message);
+    if (!err.statusCode) {
+      err.statusCode = 503;
+      err.retryable = true;
+      err.code = err.code || 'WHATSAPP_WEBHOOK_TRANSIENT_FAILURE';
+    }
+    throw err;
   }
 }
 
 /**
- * Processes an inbound WhatsApp message notification idempotently for Store ID 2.
- * Detects customer opt-out keywords (STOP / UNSUBSCRIBE / etc.) and updates consent safely.
+ * Processes an inbound WhatsApp message notification idempotently.
+ * Persists STOP opt-out atomically BEFORE caching/acknowledging; propagates transient persistence failures.
  */
 async function processInboundMessageItem(messageItem, accountMeta = {}) {
+  const sId = parseInt(accountMeta.storeId, 10) === 1 ? 1 : 2;
   if (!messageItem || typeof messageItem !== 'object') {
     return { outcome: 'ignored' };
   }
@@ -3305,8 +4723,8 @@ async function processInboundMessageItem(messageItem, accountMeta = {}) {
     return { outcome: 'ignored' };
   }
 
-  const fingerprint = `message:${accountMeta.wabaId || ''}:${accountMeta.phoneNumberId || ''}:${wamid}`;
-  if (!rememberWebhookEvent(fingerprint)) {
+  const fingerprint = `message:${sId}:${accountMeta.wabaId || ''}:${accountMeta.phoneNumberId || ''}:${wamid}`;
+  if (processedWebhookEvents.has(fingerprint)) {
     return { outcome: 'duplicate', meta_message_id: wamid, type: msgType };
   }
 
@@ -3315,16 +4733,39 @@ async function processInboundMessageItem(messageItem, accountMeta = {}) {
     : (msgType === 'button' ? messageItem.button?.text : null);
   const optOutMatch = whatsappConsentService.parseInboundOptOutKeyword(bodyText);
 
-  if (optOutMatch.isOptOut && messageItem.from) {
+  if (optOutMatch.isOptOut) {
+    if (!messageItem.from) {
+      return { outcome: 'ignored' };
+    }
     const eventTs = parseMetaTimestamp(messageItem.timestamp) || new Date();
-    const optOutRes = await whatsappConsentService.recordOptOut({
-      phone: messageItem.from,
-      source: 'whatsapp_inbound_stop',
-      inboundMessageId: wamid,
-      eventTimestamp: eventTs
-    }).catch((err) => ({ ok: false, error: err.message }));
+    let optOutRes;
+    try {
+      optOutRes = await whatsappConsentService.recordOptOut({
+        phone: messageItem.from,
+        storeId: sId,
+        source: 'whatsapp_inbound_stop',
+        inboundMessageId: wamid,
+        eventTimestamp: eventTs
+      });
+    } catch (optErr) {
+      optErr.statusCode = optErr.statusCode || 503;
+      optErr.retryable = true;
+      optErr.code = optErr.code || 'WHATSAPP_OPTOUT_PERSISTENCE_FAILED';
+      throw optErr;
+    }
 
-    if (optOutRes && optOutRes.outcome === 'duplicate') {
+    if (!optOutRes || !optOutRes.ok) {
+      const failErr = new Error(`Failed persisting WhatsApp STOP opt-out (${optOutRes?.reason || 'unknown'}).`);
+      failErr.statusCode = 503;
+      failErr.retryable = true;
+      failErr.code = 'WHATSAPP_OPTOUT_PERSISTENCE_FAILED';
+      throw failErr;
+    }
+
+    // Cache wamid ONLY AFTER durable DB persistence succeeds
+    rememberWebhookEvent(fingerprint);
+
+    if (optOutRes.outcome === 'duplicate') {
       return { outcome: 'duplicate', meta_message_id: wamid, type: msgType, opt_out: true };
     }
 
@@ -3333,10 +4774,12 @@ async function processInboundMessageItem(messageItem, accountMeta = {}) {
       meta_message_id: wamid,
       type: msgType,
       opt_out: true,
-      opt_out_outcome: optOutRes?.outcome || 'error'
+      opt_out_outcome: optOutRes.outcome || 'opted_out'
     };
   }
 
+  // Non-STOP messages: ignore without building an inbox or storing unrelated bodies
+  rememberWebhookEvent(fingerprint);
   return { outcome: 'processed', meta_message_id: wamid, type: msgType, opt_out: false };
 }
 
@@ -3771,6 +5214,7 @@ module.exports = {
   STATUS_RANK,
   VALID_WEBHOOK_STATUSES,
   resolveGraphApiVersion,
+  markCarrierOfdPayload,
   getConfig,
   isSendingActive,
   describeReadiness,

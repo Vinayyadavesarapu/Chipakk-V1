@@ -28,6 +28,8 @@ function createMockDbHarness() {
   const state = {
     orders: new Map(),
     cfOrders: new Map(),
+    payments: [],
+    cfPayments: [],
     notifLogs: [],
     qaTestLogs: [],
     phonePrefs: new Map(),
@@ -73,6 +75,8 @@ function createMockDbHarness() {
       courier: base.courier || null,
       ship_date: base.ship_date || null,
       ship_notes: base.ship_notes || null,
+      etd: base.etd !== undefined ? base.etd : null,
+      delivered_at: base.delivered_at !== undefined ? base.delivered_at : null,
       subtotal: base.subtotal || 249900,
       discount_total: 0,
       shipping_charge: 0,
@@ -89,6 +93,10 @@ function createMockDbHarness() {
     };
     if (isCf) state.cfOrders.set(row.id, row);
     else state.orders.set(row.id, row);
+    if (row.payment_status === 'paid') {
+      const targetPays = isCf ? state.cfPayments : state.payments;
+      targetPays.push({ order_id: row.id, status: 'captured', gateway_payment_id: `pay_tr_${row.id}`, amount: row.total_price });
+    }
     return row;
   }
 
@@ -140,6 +148,32 @@ function createMockDbHarness() {
         ].map((COLUMN_NAME) => ({ COLUMN_NAME }))];
       }
       return [[]];
+    }
+
+    if (q.includes('FROM orders WHERE store_id = ? AND id = ? LIMIT 1')) {
+      const [sId, id] = params;
+      const row = state.orders.get(Number(id));
+      return [row && Number(row.store_id) === Number(sId) ? [row] : []];
+    }
+    if (q.includes('FROM custom_forge_orders WHERE store_id = ? AND id = ? LIMIT 1')) {
+      const [sId, id] = params;
+      const row = state.cfOrders.get(Number(id));
+      return [row && Number(row.store_id) === Number(sId) ? [row] : []];
+    }
+    if (q.includes('FROM payments WHERE order_id = ?')) {
+      return [state.payments.filter((p) => Number(p.order_id) === Number(params[0]))];
+    }
+    if (q.includes('FROM custom_forge_payments WHERE order_id = ?')) {
+      return [state.cfPayments.filter((p) => Number(p.order_id) === Number(params[0]))];
+    }
+    if (q.startsWith('SELECT created_at') && q.includes('FROM orders WHERE id = ?')) {
+      const row = state.orders.get(Number(params[0]));
+      const targetStore = q.includes('store_id = 1') ? 1 : 2;
+      return [row && Number(row.store_id) === targetStore ? [{ created_at: row.created_at, created_at_epoch_sec: Math.floor(new Date(row.created_at).getTime() / 1000) }] : []];
+    }
+    if (q.startsWith('SELECT created_at') && q.includes('FROM custom_forge_orders WHERE id = ?')) {
+      const row = state.cfOrders.get(Number(params[0]));
+      return [row ? [{ created_at: row.created_at, created_at_epoch_sec: Math.floor(new Date(row.created_at).getTime() / 1000) }] : []];
     }
 
     // Order freshness query inside whatsappNotificationService
@@ -243,6 +277,13 @@ function createMockDbHarness() {
       };
       state.notifLogs.push(row);
       return [{ affectedRows: 1, insertId: row.id }];
+    }
+    if (q.startsWith('UPDATE whatsapp_notification_logs SET recipient_phone = ?, customer_name = ?, payload = ?')) {
+      const [rec, cName, payload, sId, ev, oId, cf, claimTok] = params;
+      const row = state.notifLogs.find((r) => r.store_id === sId && r.event_type === ev && r.order_id === oId && r.is_custom_forge === cf && r.status === 'sending' && (!claimTok || r.claim_token === claimTok));
+      if (!row) return [{ affectedRows: 0 }];
+      row.recipient_phone = rec; row.customer_name = cName; row.payload = payload;
+      return [{ affectedRows: 1 }];
     }
     if (q.includes('SET recipient_phone = ?, customer_name = ?, template_name = ?') && q.includes("status = 'sending'")) {
       const [rec, cName, tpl, lang, tplStat, payload, claimTok, corrId, leaseSec, sId, ev, oId, cf] = params;
@@ -621,9 +662,10 @@ test('Store 2 WhatsApp Tracking Safety & Lifecycle Regression Suite', async (t) 
       assert.equal(shipRes.reason, 'TRACKING_NOT_AVAILABLE');
       assert.equal(shipRes.retry_allowed, true);
 
+      const ofdOrd = harness.seedConsentOrder({ ...c, id: c.id + 10000, fulfillment_status: 'OUT_FOR_DELIVERY', etd: '30 Dec 2026' });
       const ofdRes = await whatsappService.notifyOutForDelivery({
-        order: ord,
-        orderId: ord.id,
+        order: ofdOrd,
+        orderId: ofdOrd.id,
         storeId: 2,
         extraData: c.extra
       });
@@ -631,8 +673,8 @@ test('Store 2 WhatsApp Tracking Safety & Lifecycle Regression Suite', async (t) 
       assert.equal(ofdRes.status, 'skipped');
       assert.equal(ofdRes.reason, 'TRACKING_NOT_AVAILABLE');
 
-      for (const ev of ['shipping_update', 'out_for_delivery']) {
-        const logRow = harness.state.notifLogs.find((r) => r.order_id === ord.id && r.event_type === ev);
+      for (const [ev, targetId] of [['shipping_update', ord.id], ['out_for_delivery', ofdOrd.id]]) {
+        const logRow = harness.state.notifLogs.find((r) => r.order_id === targetId && r.event_type === ev);
         assert.ok(logRow, `Expected skipped log row for ${ev}`);
         assert.equal(logRow.status, 'skipped');
         assert.equal(logRow.meta_message_id, null);
@@ -747,12 +789,15 @@ test('Store 2 WhatsApp Tracking Safety & Lifecycle Regression Suite', async (t) 
     assert.equal(shipParams[3].text, 'SR123456789');
     assert.equal(shipParams[4].text, 'https://shiprocket.co/tracking/SR123456789');
 
-    // Explicit valid courier HTTPS tracking URL is preserved on Out For Delivery
+    // Explicit valid courier HTTPS tracking URL is preserved on Out For Delivery (persisted carrier ETD)
     const ordB = harness.seedConsentOrder({
       id: 1042,
       order_number: 'MRSH-2026-1042',
       awb_code: 'BD99887766',
-      fulfillment_status: 'OUT_FOR_DELIVERY'
+      courier_name: 'Blue Dart Air',
+      fulfillment_status: 'OUT_FOR_DELIVERY',
+      etd: '27 Dec 2026',
+      delivered_at: new Date('2026-12-28T10:00:00Z')
     });
     const ofdRes = await whatsappService.notifyOutForDelivery({
       order: ordB,
@@ -761,7 +806,6 @@ test('Store 2 WhatsApp Tracking Safety & Lifecycle Regression Suite', async (t) 
       trackingInfo: {
         courier: 'Blue Dart Air',
         tracking_no: 'BD99887766',
-        expected_delivery: '27 Dec 2026',
         tracking_url: 'https://www.bluedart.com/track/BD99887766'
       }
     });
@@ -810,6 +854,7 @@ test('Store 2 WhatsApp Tracking Safety & Lifecycle Regression Suite', async (t) 
   await t.test('5. Later valid AWB assignment (Custom Forge & Retail) dispatches skipped notification without status change', async () => {
     process.env.MARSHANS_SHIPROCKET_EMAIL = 'ops@themarshans.shop';
     process.env.MARSHANS_SHIPROCKET_PASSWORD = 'secret';
+    process.env.MARSHANS_SHIPROCKET_PICKUP_PINCODE = '500090';
 
     // 5a. Custom Forge order marked shipped before AWB exists -> skipped retryably
     const cfOrd = harness.seedConsentOrder({
@@ -857,6 +902,16 @@ test('Store 2 WhatsApp Tracking Safety & Lifecycle Regression Suite', async (t) 
     assert.equal(awbRes.awb_code, 'SRCF105099');
     await new Promise((r) => setTimeout(r, 25));
 
+    // With strict AWB_ASSIGNED guard, carrier must confirm IN_TRANSIT before shipping_update dispatches
+    cfOrd.shiprocket_status = 'IN_TRANSIT';
+    const retryCfRes = await whatsappService.notifyShippingUpdate({
+      order: cfOrd,
+      orderId: cfOrd.id,
+      storeId: 2,
+      isCustomForge: true
+    });
+    assert.equal(retryCfRes.status, 'queued');
+
     const cfLog = harness.state.notifLogs.find((r) => r.order_id === cfOrd.id && r.is_custom_forge === 1 && r.event_type === 'shipping_update');
     assert.ok(cfLog);
     assert.equal(cfLog.status, 'queued');
@@ -883,6 +938,7 @@ test('Store 2 WhatsApp Tracking Safety & Lifecycle Regression Suite', async (t) 
       id: 1052,
       order_number: 'MRSH-2026-1052',
       fulfillment_status: 'OUT_FOR_DELIVERY',
+      etd: '30 Dec 2026',
       awb_code: null,
       tracking_no: null
     });

@@ -185,57 +185,70 @@ async function runTestSuite() {
     // -------------------------------------------------------------------------
     console.log('\n--- SUITE 3: PAYMENT GATING & ORDER CONFIRMATION ---');
 
-    await asyncCheck('3.1 Pending payment order is strictly skipped for confirmation', async () => {
-      const res = await whatsappService.notifyOrderConfirmation({
-        order: {
-          id: 201,
-          order_number: 'MRSH-2026-201',
-          store_id: 2,
-          payment_status: 'pending',
-          customer_phone: '9876543210'
-        },
-        orderId: 201,
-        storeId: 2
+    const { pool: suite3Pool } = require('../server/config/database');
+    const origSuite3Exec = suite3Pool.execute.bind(suite3Pool);
+    const suite3Orders = new Map([
+      [201, { id: 201, order_number: 'MRSH-2026-201', store_id: 2, payment_method: 'ONLINE', payment_status: 'pending', fulfillment_status: 'NEW', customer_phone: '9876543210', whatsapp_opt_in: 1, whatsapp_consent_phone: '919876543210', whatsapp_consent_at: new Date(), created_at: new Date() }],
+      [202, { id: 202, order_number: 'MRSH-2026-202', store_id: 2, payment_method: 'ONLINE', payment_status: 'failed', fulfillment_status: 'NEW', customer_phone: '9876543210', whatsapp_opt_in: 1, whatsapp_consent_phone: '919876543210', whatsapp_consent_at: new Date(), created_at: new Date() }]
+    ]);
+    const suite3CfOrders = new Map([
+      [301, { id: 301, order_number: 'CF-MRSH-2026-301', store_id: 2, payment_method: 'ONLINE', payment_status: 'pending', production_status: 'order_placed', customer_phone: '9876543210', whatsapp_opt_in: 1, whatsapp_consent_phone: '919876543210', whatsapp_consent_at: new Date(), created_at: new Date() }]
+    ]);
+    suite3Pool.execute = async (sql, params = []) => {
+      const q = String(sql);
+      if (q.includes('INFORMATION_SCHEMA.TABLES')) {
+        return [[{ TABLE_NAME: 'whatsapp_notification_logs' }, { TABLE_NAME: 'whatsapp_consent_events' }, { TABLE_NAME: 'whatsapp_phone_preferences' }]];
+      }
+      if (q.includes('INFORMATION_SCHEMA.COLUMNS')) {
+        return [[{ COLUMN_NAME: 'claim_token' }, { COLUMN_NAME: 'correlation_id' }, { COLUMN_NAME: 'lease_expires_at' }, { COLUMN_NAME: 'whatsapp_opt_in' }, { COLUMN_NAME: 'whatsapp_feedback_opt_in' }, { COLUMN_NAME: 'whatsapp_consent_phone' }, { COLUMN_NAME: 'whatsapp_consent_at' }, { COLUMN_NAME: 'whatsapp_consent_source' }, { COLUMN_NAME: 'whatsapp_consent_version' }]];
+      }
+      if (q.includes('FROM orders WHERE store_id = ? AND id = ? LIMIT 1')) {
+        const o = suite3Orders.get(Number(params[1]));
+        return [o && Number(o.store_id) === Number(params[0]) ? [o] : []];
+      }
+      if (q.includes('FROM custom_forge_orders WHERE store_id = ? AND id = ? LIMIT 1')) {
+        const o = suite3CfOrders.get(Number(params[1]));
+        return [o && Number(o.store_id) === Number(params[0]) ? [o] : []];
+      }
+      return [[]];
+    };
+    try {
+      await asyncCheck('3.1 Pending payment order is strictly skipped for confirmation', async () => {
+        const res = await whatsappService.notifyOrderConfirmation({
+          order: suite3Orders.get(201),
+          orderId: 201,
+          storeId: 2
+        });
+        assert.strictEqual(res.success, true);
+        assert.strictEqual(res.status, 'skipped');
+        assert.strictEqual(res.reason, 'PAYMENT_NOT_PAID');
       });
-      assert.strictEqual(res.success, true);
-      assert.strictEqual(res.status, 'skipped');
-      assert.strictEqual(res.reason, 'PAYMENT_NOT_PAID');
-    });
 
-    await asyncCheck('3.2 Failed payment order is strictly skipped for confirmation', async () => {
-      const res = await whatsappService.notifyOrderConfirmation({
-        order: {
-          id: 202,
-          order_number: 'MRSH-2026-202',
-          store_id: 2,
-          payment_status: 'failed',
-          customer_phone: '9876543210'
-        },
-        orderId: 202,
-        storeId: 2
+      await asyncCheck('3.2 Failed payment order is strictly skipped for confirmation', async () => {
+        const res = await whatsappService.notifyOrderConfirmation({
+          order: suite3Orders.get(202),
+          orderId: 202,
+          storeId: 2
+        });
+        assert.strictEqual(res.success, true);
+        assert.strictEqual(res.status, 'skipped');
+        assert.strictEqual(res.reason, 'PAYMENT_NOT_PAID');
       });
-      assert.strictEqual(res.success, true);
-      assert.strictEqual(res.status, 'skipped');
-      assert.strictEqual(res.reason, 'PAYMENT_NOT_PAID');
-    });
 
-    await asyncCheck('3.3 Custom Forge pending payment order is strictly skipped', async () => {
-      const res = await whatsappService.notifyOrderConfirmation({
-        order: {
-          id: 301,
-          order_number: 'CF-MRSH-2026-301',
-          store_id: 2,
-          payment_status: 'pending',
-          customer_phone: '9876543210'
-        },
-        orderId: 301,
-        storeId: 2,
-        isCustomForge: true
+      await asyncCheck('3.3 Custom Forge pending payment order is strictly skipped', async () => {
+        const res = await whatsappService.notifyOrderConfirmation({
+          order: suite3CfOrders.get(301),
+          orderId: 301,
+          storeId: 2,
+          isCustomForge: true
+        });
+        assert.strictEqual(res.success, true);
+        assert.strictEqual(res.status, 'skipped');
+        assert.strictEqual(res.reason, 'PAYMENT_NOT_PAID');
       });
-      assert.strictEqual(res.success, true);
-      assert.strictEqual(res.status, 'skipped');
-      assert.strictEqual(res.reason, 'PAYMENT_NOT_PAID');
-    });
+    } finally {
+      suite3Pool.execute = origSuite3Exec;
+    }
 
     // -------------------------------------------------------------------------
     // SUITE 4: TEMPLATE BODY PARAMETERS & PAYLOAD BUILDERS
@@ -315,13 +328,13 @@ async function runTestSuite() {
         customer_name: 'Pooja Hegde',
         courier_name: 'Blue Dart',
         awb_code: 'BD998877',
+        etd: '25 Dec 2026',
         shipping_address: { city: 'Bengaluru', state: 'Karnataka' }
       };
       const params = whatsappService.buildTemplateBodyParameters(
         whatsappService.EVENT_TYPES.OUT_FOR_DELIVERY,
         order,
-        false,
-        { expected_delivery: '25 Dec 2026' }
+        false
       );
       assert.strictEqual(params.length, 6);
       assert.strictEqual(params[0].text, 'Pooja Hegde');
@@ -402,6 +415,7 @@ async function runTestSuite() {
     const origLifecycleExecute = lifecyclePool.execute.bind(lifecyclePool);
 
     const consentedMockOrders = new Map();
+    const lifecycleLogs = [];
     const consentAtNow = new Date();
     function makeConsentedOrder(base) {
       const full = {
@@ -418,25 +432,93 @@ async function runTestSuite() {
       return full;
     }
 
-    lifecyclePool.execute = async (sql, params = []) => {
-      const q = String(sql);
+    const createLifecyclePoolMock = () => async (sql, params = []) => {
+      const q = String(sql).replace(/\s+/g, ' ').trim();
       if (q.includes('INFORMATION_SCHEMA.TABLES')) {
-        return [[{ TABLE_NAME: 'whatsapp_consent_events' }, { TABLE_NAME: 'whatsapp_phone_preferences' }]];
+        return [[
+          { TABLE_NAME: 'whatsapp_notification_logs' },
+          { TABLE_NAME: 'whatsapp_consent_events' },
+          { TABLE_NAME: 'whatsapp_phone_preferences' }
+        ]];
       }
       if (q.includes('INFORMATION_SCHEMA.COLUMNS')) {
         return [[
           { COLUMN_NAME: 'whatsapp_opt_in' }, { COLUMN_NAME: 'whatsapp_feedback_opt_in' },
           { COLUMN_NAME: 'whatsapp_consent_phone' }, { COLUMN_NAME: 'whatsapp_consent_at' },
-          { COLUMN_NAME: 'whatsapp_consent_source' }, { COLUMN_NAME: 'whatsapp_consent_version' }
+          { COLUMN_NAME: 'whatsapp_consent_source' }, { COLUMN_NAME: 'whatsapp_consent_version' },
+          { COLUMN_NAME: 'claim_token' }, { COLUMN_NAME: 'correlation_id' }, { COLUMN_NAME: 'lease_expires_at' }
         ]];
+      }
+      if (q.includes('FROM orders WHERE store_id = ? AND id = ? LIMIT 1') || q.includes('FROM custom_forge_orders WHERE store_id = ? AND id = ? LIMIT 1')) {
+        const o = consentedMockOrders.get(Number(params[1]));
+        return [o && Number(o.store_id) === Number(params[0]) ? [o] : []];
+      }
+      if (q.includes('FROM payments WHERE order_id = ?') || q.includes('FROM custom_forge_payments WHERE order_id = ?')) {
+        const o = consentedMockOrders.get(Number(params[0]));
+        return [o && o.payment_status === 'paid' ? [{ order_id: o.id, status: 'captured', gateway_payment_id: `pay_lc_${o.id}`, amount: o.total_price || 1000 }] : []];
+      }
+      if (q.startsWith('SELECT created_at') && (q.includes('FROM orders WHERE id = ?') || q.includes('FROM custom_forge_orders WHERE id = ?'))) {
+        const o = consentedMockOrders.get(Number(params[0]));
+        return [o ? [{ created_at: o.created_at, created_at_epoch_sec: Math.floor(new Date(o.created_at).getTime() / 1000) }] : []];
       }
       if (q.includes('SELECT id, store_id, customer_id, whatsapp_opt_in')) {
         const o = consentedMockOrders.get(Number(params[0]));
         return [o ? [o] : []];
       }
       if (q.includes('FROM whatsapp_phone_preferences')) return [[]];
+      if (q.includes('FROM whatsapp_notification_logs') && q.includes('WHERE store_id = ? AND event_type = ? AND order_id = ? AND is_custom_forge = ?')) {
+        const [sId, ev, oId, cf] = params;
+        const r = lifecycleLogs.find((x) => x.store_id === sId && x.event_type === ev && x.order_id === oId && x.is_custom_forge === cf);
+        return [r ? [r] : []];
+      }
+      if (q.startsWith('INSERT IGNORE INTO whatsapp_notification_logs')) {
+        const [sId, oId, oNum, cf, ev, rec, cName, tpl, lang, tplStat, payload, claimTok, corrId, leaseSec] = params;
+        if (lifecycleLogs.some((x) => x.store_id === sId && x.event_type === ev && x.order_id === oId && x.is_custom_forge === cf)) {
+          return [{ affectedRows: 0 }];
+        }
+        lifecycleLogs.push({ id: lifecycleLogs.length + 1, store_id: sId, order_id: oId, order_number: oNum, is_custom_forge: cf, event_type: ev, recipient_phone: rec, status: 'sending', claim_token: claimTok, correlation_id: corrId, lease_expires_at: leaseSec ? new Date(Date.now() + Number(leaseSec) * 1000) : null, meta_message_id: null, attempts: 1 });
+        return [{ affectedRows: 1, insertId: lifecycleLogs.length }];
+      }
+      if (q.startsWith('UPDATE whatsapp_notification_logs SET recipient_phone = ?, customer_name = ?, payload = ?')) {
+        const [rec, cName, payload, sId, ev, oId, cf, tok] = params;
+        const r = lifecycleLogs.find((x) => x.store_id === sId && x.event_type === ev && x.order_id === oId && x.is_custom_forge === cf && x.status === 'sending' && (!tok || x.claim_token === tok));
+        if (!r) return [{ affectedRows: 0 }];
+        r.recipient_phone = rec; r.customer_name = cName; r.payload = payload;
+        return [{ affectedRows: 1 }];
+      }
+      if (q.startsWith('UPDATE whatsapp_notification_logs SET recipient_phone = ?') && q.includes('WHERE store_id = ? AND event_type = ?')) {
+        const sId = params[9], ev = params[10], oId = params[11], cf = params[12];
+        const r = lifecycleLogs.find((x) => x.store_id === sId && x.event_type === ev && x.order_id === oId && x.is_custom_forge === cf && ['scheduled', 'gated', 'skipped', 'failed_definite', 'rejected'].includes(x.status));
+        if (!r) return [{ affectedRows: 0 }];
+        r.status = 'sending'; r.claim_token = params[6]; r.correlation_id = params[7]; r.attempts = (r.attempts || 0) + 1;
+        return [{ affectedRows: 1 }];
+      }
+      if (q.startsWith('UPDATE whatsapp_notification_logs SET meta_message_id = COALESCE')) {
+        const [wamid, sId, ev, oId, cf, tok] = params;
+        const r = lifecycleLogs.find((x) => x.store_id === sId && x.event_type === ev && x.order_id === oId && x.is_custom_forge === cf && x.claim_token === tok);
+        if (!r) return [{ affectedRows: 0 }];
+        r.meta_message_id = r.meta_message_id || wamid; r.status = 'queued'; r.lease_expires_at = null;
+        return [{ affectedRows: 1 }];
+      }
+      if (q.startsWith('UPDATE whatsapp_notification_logs SET claim_token = CASE')) {
+        const [ns, errM, ns2, sId, ev, oId, cf, tok] = params;
+        const r = lifecycleLogs.find((x) => x.store_id === sId && x.event_type === ev && x.order_id === oId && x.is_custom_forge === cf && x.claim_token === tok);
+        if (!r) return [{ affectedRows: 0 }];
+        if (r.status === 'sending') { r.status = ns2; r.error_message = errM; if (ns === 'skipped') r.claim_token = null; }
+        r.lease_expires_at = null;
+        return [{ affectedRows: 1 }];
+      }
+      if (q.startsWith('INSERT INTO whatsapp_notification_logs')) {
+        const [sId, oId, oNum, cf, ev, rec, cName, tpl, lang, tplStat, payload, wamid, status, errMsg] = params;
+        const r = lifecycleLogs.find((x) => x.store_id === sId && x.event_type === ev && x.order_id === oId && x.is_custom_forge === cf);
+        if (r) { r.status = status; r.error_message = errMsg; return [{ affectedRows: 1 }]; }
+        lifecycleLogs.push({ id: lifecycleLogs.length + 1, store_id: sId, order_id: oId, order_number: oNum, is_custom_forge: cf, event_type: ev, status, error_message: errMsg, meta_message_id: wamid, attempts: 1 });
+        return [{ insertId: lifecycleLogs.length }];
+      }
       return [[]];
     };
+
+    lifecyclePool.execute = createLifecyclePoolMock();
 
     try {
       await asyncCheck('6.1 Shipping update dispatches in gated status when pending approval', async () => {
@@ -445,13 +527,18 @@ async function runTestSuite() {
         process.env.MARSHANS_WHATSAPP_SHIPPING_UPDATE_ENABLED = 'true';
         process.env.MARSHANS_WHATSAPP_OUT_FOR_DELIVERY_ENABLED = 'true';
         process.env.MARSHANS_WHATSAPP_ORDER_DELIVERED_ENABLED = 'true';
+        process.env.MARSHANS_WHATSAPP_ACTIVATION_CUTOFF_AT = '2020-01-01T00:00:00Z';
         process.env.MARSHANS_WHATSAPP_TEMPLATE_APPROVAL_STATUS = 'PENDING';
         whatsappConsentService.clearConsentSchemaCache();
+        whatsappService.clearNotificationSchemaCache();
 
         const ord = makeConsentedOrder({
           id: 401,
           order_number: 'MRSH-2026-401',
           store_id: 2,
+          fulfillment_status: 'SHIPPED',
+          courier_name: 'Delhivery Air',
+          awb_code: 'TRK100',
           customer_name: 'Priya',
           customer_phone: '9876543210'
         });
@@ -471,6 +558,10 @@ async function runTestSuite() {
           id: 402,
           order_number: 'MRSH-2026-402',
           store_id: 2,
+          fulfillment_status: 'OUT_FOR_DELIVERY',
+          courier_name: 'Delhivery Air',
+          awb_code: 'DLV40200',
+          etd: '30 Dec 2026',
           customer_name: 'Priya',
           customer_phone: '9876543210'
         });
@@ -493,6 +584,8 @@ async function runTestSuite() {
           id: 403,
           order_number: 'MRSH-2026-403',
           store_id: 2,
+          fulfillment_status: 'DELIVERED',
+          delivered_at: new Date(),
           customer_name: 'Priya',
           customer_phone: '9876543210'
         });
@@ -567,26 +660,10 @@ async function runTestSuite() {
       process.env.MARSHANS_WHATSAPP_PHONE_NUMBER_ID = 'mock_phone_id';
       process.env.MARSHANS_WHATSAPP_ACCESS_TOKEN = 'mock_access_token';
 
-      lifecyclePool.execute = async (sql, params = []) => {
-        const q = String(sql);
-        if (q.includes('INFORMATION_SCHEMA.TABLES')) {
-          return [[{ TABLE_NAME: 'whatsapp_consent_events' }, { TABLE_NAME: 'whatsapp_phone_preferences' }]];
-        }
-        if (q.includes('INFORMATION_SCHEMA.COLUMNS')) {
-          return [[
-            { COLUMN_NAME: 'whatsapp_opt_in' }, { COLUMN_NAME: 'whatsapp_feedback_opt_in' },
-            { COLUMN_NAME: 'whatsapp_consent_phone' }, { COLUMN_NAME: 'whatsapp_consent_at' },
-            { COLUMN_NAME: 'whatsapp_consent_source' }, { COLUMN_NAME: 'whatsapp_consent_version' }
-          ]];
-        }
-        if (q.includes('SELECT id, store_id, customer_id, whatsapp_opt_in')) {
-          const o = consentedMockOrders.get(Number(params[0]));
-          return [o ? [o] : []];
-        }
-        if (q.includes('FROM whatsapp_phone_preferences')) return [[]];
-        return [[]];
-      };
+      lifecycleLogs.length = 0;
+      lifecyclePool.execute = createLifecyclePoolMock();
       whatsappConsentService.clearConsentSchemaCache();
+      whatsappService.clearNotificationSchemaCache();
 
       try {
       const sentPayloads = [];
@@ -602,6 +679,7 @@ async function runTestSuite() {
           store_id: 2,
           payment_method: 'COD',
           payment_status: 'pending',
+          production_status: 'order_placed',
           total_price: 411900,
           shipping_address: JSON.stringify({ name: 'Rahul', phone: '+91 98765-43210', city: 'Hyderabad' }),
           items: [{ product_name_snapshot: 'Lady Justice', size_label_snapshot: '1 foot', quantity: 1 }]
@@ -623,6 +701,7 @@ async function runTestSuite() {
           store_id: 2,
           payment_method: 'ONLINE',
           payment_status: 'paid',
+          production_status: 'order_placed',
           total_price: 507900,
           customer_name: 'Rahul',
           customer_phone: '09876543210',
@@ -649,6 +728,10 @@ async function runTestSuite() {
           id: 905,
           order_number: 'MRSH-2026-905',
           store_id: 2,
+          fulfillment_status: 'OUT_FOR_DELIVERY',
+          courier_name: 'Delhivery Air',
+          awb_code: 'DLV778899',
+          etd: '26 Dec 2026',
           customer_name: 'Anita',
           customer_phone: '9876543210'
         }),
@@ -657,7 +740,6 @@ async function runTestSuite() {
         extraData: {
           courier: 'Delhivery Air',
           tracking_no: 'DLV778899',
-          expected_delivery: '26 Dec 2026',
           tracking_url: 'https://shiprocket.co/tracking/DLV778899'
         }
       });
@@ -674,7 +756,16 @@ async function runTestSuite() {
       // HTTP 200 without messages[0].id records acceptance_uncertain and blocks automatic resend
       whatsappService.setMetaApiTransportForTest(async () => ({ statusCode: 200, body: {} }));
       const emptyIdRes = await whatsappService.notifyShippingUpdate({
-        order: makeConsentedOrder({ id: 906, order_number: 'MRSH-2026-906', store_id: 2, customer_name: 'Anita', customer_phone: '9876543210' }),
+        order: makeConsentedOrder({
+          id: 906,
+          order_number: 'MRSH-2026-906',
+          store_id: 2,
+          fulfillment_status: 'SHIPPED',
+          courier_name: 'Blue Dart',
+          awb_code: 'BD001',
+          customer_name: 'Anita',
+          customer_phone: '9876543210'
+        }),
         orderId: 906,
         storeId: 2,
         trackingInfo: { courier: 'Blue Dart', tracking_no: 'BD001' }
@@ -691,10 +782,12 @@ async function runTestSuite() {
           store_id: 2,
           payment_method: 'COD',
           payment_status: 'failed',
+          production_status: 'order_placed',
           customer_phone: '9876543210'
         }),
         orderId: 903,
-        storeId: 2
+        storeId: 2,
+        isCustomForge: true
       });
       assert.strictEqual(failedCod.status, 'skipped');
       assert.strictEqual(failedCod.reason, 'PAYMENT_NOT_PAID');
@@ -718,12 +811,14 @@ async function runTestSuite() {
           store_id: 2,
           payment_method: 'ONLINE',
           payment_status: 'paid',
+          production_status: 'order_placed',
           total_price: 227900,
           customer_name: 'Rahul',
           customer_phone: '9876543210'
         }),
         orderId: 904,
-        storeId: 2
+        storeId: 2,
+        isCustomForge: true
       });
       assert.strictEqual(errRes.success, false);
       assert.strictEqual(errRes.status, 'failed_definite');
@@ -753,6 +848,7 @@ async function runTestSuite() {
       process.env.MARSHANS_COD_CUSTOM_FORGE_ALLOWED = 'true';
       process.env.MARSHANS_SHIPROCKET_EMAIL = 'api@themarshans.shop';
       process.env.MARSHANS_SHIPROCKET_PASSWORD = 'mock-sr-password';
+      process.env.MARSHANS_SHIPROCKET_PICKUP_PINCODE = '500090';
       process.env.MARSHANS_RAZORPAY_KEY_ID = 'rzp_test_wa';
       process.env.MARSHANS_RAZORPAY_KEY_SECRET = 'secret_wa_key';
 
@@ -795,11 +891,14 @@ async function runTestSuite() {
         return { ok: true, status: 200, json: async () => ({}) };
       };
 
-      const mockSql = async (sql) => {
+      const mockSql = async (sql, params = []) => {
         const q = String(sql);
         if (q.includes("TABLE_NAME = 'whatsapp_notification_logs'")) return [[{ TABLE_NAME: 'whatsapp_notification_logs' }]];
         if (q.includes('FROM whatsapp_notification_logs')) {
-          return logStatus ? [[{ id: 1, status: logStatus, meta_message_id: logStatus === 'queued' ? 'wamid.e2e_1' : null }]] : [[]];
+          const ev = params[1];
+          return (logStatus && ev === 'order_confirmation')
+            ? [[{ id: 1, status: logStatus, meta_message_id: ['queued', 'read'].includes(logStatus) ? 'wamid.e2e_1' : null, attempts: 1 }]]
+            : [[]];
         }
         if (q.includes('INSERT IGNORE INTO whatsapp_notification_logs')) {
           if (logStatus) return [{ affectedRows: 0 }];
@@ -810,8 +909,12 @@ async function runTestSuite() {
           logStatus = 'queued';
           return [{ insertId: 1 }];
         }
-        if (q.includes('UPDATE whatsapp_notification_logs')) {
+        if (q.includes('UPDATE whatsapp_notification_logs SET meta_message_id = COALESCE') || (q.includes('UPDATE whatsapp_notification_logs') && !q.includes("status = 'skipped'"))) {
           logStatus = 'queued';
+          return [{ affectedRows: 1 }];
+        }
+        if (q.includes('UPDATE whatsapp_notification_logs')) {
+          logStatus = 'skipped';
           return [{ affectedRows: 1 }];
         }
         if (q.includes('INFORMATION_SCHEMA.TABLES')) {
@@ -845,6 +948,9 @@ async function runTestSuite() {
             whatsapp_consent_version: 'mrsh_wa_tx_v1_2026_12'
           }]];
         }
+        if (q.includes('FROM payments WHERE order_id = ?')) {
+          return [[{ order_id: 505, status: 'captured', gateway_payment_id: 'pay_rzp_505', amount: 137900 }]];
+        }
         if (q.includes('FROM whatsapp_phone_preferences')) return [[]];
         if (q.includes('FROM custom_forge_products')) {
           return [[{ id: 1, store_id: 2, slug: 'lady-justice', name: 'Lady Justice', hero_image_url: null, active: 1 }]];
@@ -854,6 +960,30 @@ async function runTestSuite() {
         }
         if (q.includes('SELECT id, email FROM users WHERE firebase_uid')) return [[{ id: 77, email: 'rahul@gmail.com' }]];
         if (q.includes('SELECT email, full_name, phone FROM users')) return [[{ email: 'rahul@gmail.com', full_name: 'Rahul', phone: '9876543210' }]];
+        if (q.includes('FROM orders WHERE store_id = ? AND id = ? LIMIT 1')) {
+          return [[{
+            id: 505, store_id: 2, order_number: 'MRSH-505', customer_id: 77,
+            customer_name: 'Rahul', customer_email: 'rahul@gmail.com', customer_phone: '9876543210',
+            shipping_address: JSON.stringify({ name: 'Rahul', phone: '9876543210', city: 'Hyderabad', state: 'Telangana', pincode: '500001' }),
+            subtotal: 129900, discount_total: 0, shipping_charge: 8000, cod_fee: 0, total_price: 137900,
+            payment_method: 'RAZORPAY', payment_status: 'paid', fulfillment_status: 'processing',
+            whatsapp_opt_in: 1, whatsapp_feedback_opt_in: 0, whatsapp_consent_phone: '919876543210',
+            whatsapp_consent_at: consentAtNow, whatsapp_consent_source: 'store2_direct_prepaid',
+            whatsapp_consent_version: 'mrsh_wa_tx_v1_2026_12', created_at: consentAtNow
+          }]];
+        }
+        if (q.includes('FROM custom_forge_orders WHERE store_id = ? AND id = ? LIMIT 1')) {
+          return [[{
+            id: 888, store_id: 2, order_number: 'CF-MRSH-2026-888', customer_id: 77,
+            customer_name: 'Rahul', customer_email: 'rahul@gmail.com', customer_phone: '9876543210',
+            shipping_address: JSON.stringify({ name: 'Rahul', phone: '9876543210', city: 'Hyderabad', state: 'Telangana', pincode: '500001' }),
+            subtotal: 399900, shipping_charge: 8000, cod_fee: 4000, discount_total: 0, total_price: 411900,
+            payment_method: 'COD', payment_status: 'pending', production_status: 'order_placed',
+            whatsapp_opt_in: 1, whatsapp_feedback_opt_in: 0, whatsapp_consent_phone: '919876543210',
+            whatsapp_consent_at: consentAtNow, whatsapp_consent_source: 'store2_direct_cod',
+            whatsapp_consent_version: 'mrsh_wa_tx_v1_2026_12', created_at: consentAtNow
+          }]];
+        }
         if (q.includes('FROM orders WHERE id = ? AND store_id = 2')) {
           return [[{
             id: 505, store_id: 2, order_number: 'MRSH-505', customer_id: 77,
@@ -1050,8 +1180,8 @@ async function runTestSuite() {
       assert.strictEqual(pShip[4].text, 'https://shiprocket.co/tracking/SR1234567');
 
       const pOfd = whatsappService.buildTemplateBodyParameters(
-        whatsappService.EVENT_TYPES.OUT_FOR_DELIVERY, chpOrder, false,
-        { courier: 'Delhivery', tracking_no: 'SR1234567', expected_delivery: '28 Dec 2026' }, 1
+        whatsappService.EVENT_TYPES.OUT_FOR_DELIVERY, { ...chpOrder, etd: '28 Dec 2026' }, false,
+        { courier: 'Delhivery', tracking_no: 'SR1234567' }, 1
       );
       assert.strictEqual(pOfd.length, 6);
       assert.strictEqual(pOfd[5].text, 'https://shiprocket.co/tracking/SR1234567');
@@ -1092,7 +1222,10 @@ async function runTestSuite() {
             { COLUMN_NAME: 'whatsapp_consent_source' }, { COLUMN_NAME: 'whatsapp_consent_version' }
           ]];
         }
-        if (q.includes('SELECT id, store_id, customer_id, whatsapp_opt_in')) {
+        if (q.includes('FROM payments WHERE order_id = ?')) {
+          return [[{ order_id: 8801, status: 'captured', gateway_payment_id: 'pay_chp_8801', amount: 349 }]];
+        }
+        if (q.includes('FROM orders WHERE store_id = ? AND id = ? LIMIT 1') || q.includes('SELECT id, store_id, customer_id, whatsapp_opt_in')) {
           return [[{
             ...chpOrder,
             whatsapp_opt_in: 1,
@@ -1135,23 +1268,32 @@ async function runTestSuite() {
         return { statusCode: 200, body: { messages: [{ id: 'should_not_send' }] } };
       });
 
-      const order2 = makeConsentedOrder({ id: 991, order_number: 'MRSH-991', store_id: 2, payment_status: 'paid', customer_phone: '9876543210' });
-      const r1 = await whatsappService.notifyOrderConfirmation({ order: order2, orderId: 991, storeId: 2 });
-      const r2 = await whatsappService.notifyShippingUpdate({ order: order2, orderId: 991, storeId: 2 });
-      const r3 = await whatsappService.notifyOutForDelivery({ order: order2, orderId: 991, storeId: 2 });
-      const r4 = await whatsappService.notifyOrderDelivered({ order: order2, orderId: 991, storeId: 2 });
-      const r5 = await whatsappService.notifyCustomerFeedback({ order: order2, orderId: 991, storeId: 2 });
-      const s1 = await whatsappService.notifyOrderConfirmation({
-        order: { id: 992, order_number: 'CHP-992', store_id: 1, payment_status: 'paid', customer_phone: '9876543210' },
-        orderId: 992,
-        storeId: 1
-      });
+      const order2 = makeConsentedOrder({ id: 991, order_number: 'MRSH-991', store_id: 2, payment_status: 'paid', fulfillment_status: 'PROCESSING', awb_code: 'AWB991', courier_name: 'Delhivery', etd: '30 Dec 2026', delivered_at: new Date(), customer_phone: '9876543210' });
+      const prev94Exec = lifecyclePool.execute;
+      lifecyclePool.execute = createLifecyclePoolMock();
+      try {
+        const r1 = await whatsappService.notifyOrderConfirmation({ order: order2, orderId: 991, storeId: 2 });
+        order2.fulfillment_status = 'SHIPPED';
+        const r2 = await whatsappService.notifyShippingUpdate({ order: order2, orderId: 991, storeId: 2 });
+        order2.fulfillment_status = 'OUT_FOR_DELIVERY';
+        const r3 = await whatsappService.notifyOutForDelivery({ order: order2, orderId: 991, storeId: 2 });
+        order2.fulfillment_status = 'DELIVERED';
+        const r4 = await whatsappService.notifyOrderDelivered({ order: order2, orderId: 991, storeId: 2 });
+        const r5 = await whatsappService.notifyCustomerFeedback({ order: order2, orderId: 991, storeId: 2 });
+        const s1 = await whatsappService.notifyOrderConfirmation({
+          order: { id: 992, order_number: 'CHP-992', store_id: 1, payment_status: 'paid', customer_phone: '9876543210' },
+          orderId: 992,
+          storeId: 1
+        });
 
-      for (const res of [r1, r2, r3, r4, r5, s1]) {
-        assert.strictEqual(res.status, 'skipped');
+        for (const res of [r1, r2, r3, r4, r5, s1]) {
+          assert.strictEqual(res.status, 'skipped');
+        }
+        assert.strictEqual(calls, 0);
+      } finally {
+        lifecyclePool.execute = prev94Exec;
+        whatsappService.setMetaApiTransportForTest(null);
       }
-      assert.strictEqual(calls, 0);
-      whatsappService.setMetaApiTransportForTest(null);
     });
 
     console.log('\n===============================================================');

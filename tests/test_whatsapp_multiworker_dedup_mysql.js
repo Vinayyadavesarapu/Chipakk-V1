@@ -201,6 +201,7 @@ async function runParentTests() {
     await pool.execute('DELETE FROM whatsapp_notification_logs WHERE order_id >= 9800');
     await pool.execute('DELETE FROM whatsapp_consent_events WHERE order_id >= 9800');
     await pool.execute('DELETE FROM whatsapp_phone_preferences');
+    await pool.execute('DELETE FROM payments WHERE order_id >= 9800');
     await pool.execute('DELETE FROM order_items WHERE order_id >= 9800');
     await pool.execute('DELETE FROM orders WHERE id >= 9800');
 
@@ -220,6 +221,12 @@ async function runParentTests() {
         ) VALUES (?, 2, ?, 'MultiWorker Buyer', 'mw@example.com', ?, '{"name":"MultiWorker Buyer","phone":"9876543210"}',
                   'ONLINE', 'paid', ?, 129900, 0, 8000, 137900, 1, 1, ?, NOW(), 'store2_direct_prepaid', 'mrsh_wa_tx_v1_2026_12')`,
         [id, num, phone, defaultFs, phone]
+      );
+      await pool.execute(
+        `INSERT INTO payments (
+          order_id, provider, gateway_order_id, gateway_payment_id, amount, currency, status
+        ) VALUES (?, 'razorpay', ?, ?, 137900, 'INR', 'captured')`,
+        [id, `order_mw_${id}`, `pay_mw_${id}`]
       );
     };
 

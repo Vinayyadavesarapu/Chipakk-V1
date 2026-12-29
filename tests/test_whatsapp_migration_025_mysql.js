@@ -126,6 +126,26 @@ async function run() {
     await pool.execute('DELETE FROM payments WHERE order_id >= 9500');
     await pool.execute('DELETE FROM orders WHERE id >= 9500');
 
+    // Seed repeatable synthetic historical NULL-consent orders (9001..9003) safely
+    await pool.execute(
+      `INSERT IGNORE INTO orders (id, store_id, customer_id, order_number, customer_name, customer_email, customer_phone, shipping_address, payment_method, payment_status, fulfillment_status, subtotal, shipping_charge, total_price, whatsapp_opt_in, whatsapp_feedback_opt_in, whatsapp_consent_phone, whatsapp_consent_at)
+       VALUES
+       (9001, 1, 501, 'CHP-HIST-9001', 'Hist One', 'h1@ex.com', '9876543210', '{"phone":"9876543210"}', 'ONLINE', 'paid', 'PROCESSING', 19900, 0, 19900, NULL, NULL, NULL, NULL),
+       (9002, 2, 501, 'MRSH-HIST-9002', 'Hist Two', 'h2@ex.com', '9876543210', '{"phone":"9876543210"}', 'ONLINE', 'paid', 'PROCESSING', 129900, 0, 129900, NULL, NULL, NULL, NULL)`
+    );
+    await pool.execute(
+      `INSERT IGNORE INTO custom_forge_orders (id, store_id, customer_id, order_number, customer_name, customer_email, customer_phone, shipping_address, payment_method, payment_status, production_status, subtotal, shipping_charge, total_price, whatsapp_opt_in, whatsapp_feedback_opt_in, whatsapp_consent_phone, whatsapp_consent_at)
+       VALUES (9003, 2, 501, 'CF-MRSH-HIST-9003', 'Hist Three', 'h3@ex.com', '9876543210', '{"phone":"9876543210"}', 'ONLINE', 'paid', 'order_placed', 399900, 0, 399900, NULL, NULL, NULL, NULL)`
+    );
+    await pool.execute(
+      `INSERT IGNORE INTO payments (order_id, provider, gateway_order_id, gateway_payment_id, amount, currency, status)
+       VALUES (9002, 'razorpay', 'order_hist_9002', 'pay_hist_9002', 129900, 'INR', 'captured')`
+    );
+    await pool.execute(
+      `INSERT IGNORE INTO custom_forge_payments (order_id, provider, gateway_order_id, gateway_payment_id, amount, currency, status)
+       VALUES (9003, 'razorpay', 'order_hist_9003', 'pay_hist_9003', 399900, 'INR', 'captured')`
+    );
+
     // Configure mocked Shiprocket / Razorpay / Meta (NEVER live sends)
     process.env.MARSHANS_WHATSAPP_ENABLED = 'true';
     process.env.MARSHANS_WHATSAPP_ORDER_CONFIRMATION_ENABLED = 'true';
@@ -146,6 +166,7 @@ async function run() {
     process.env.MARSHANS_COD_CUSTOM_FORGE_ALLOWED = 'true';
     process.env.MARSHANS_SHIPROCKET_EMAIL = 'qa@themarshans.shop';
     process.env.MARSHANS_SHIPROCKET_PASSWORD = 'mock-sr-password';
+    process.env.MARSHANS_SHIPROCKET_PICKUP_PINCODE = '500090';
     process.env.MARSHANS_RAZORPAY_KEY_ID = 'rzp_test_store2';
     process.env.MARSHANS_RAZORPAY_KEY_SECRET = 'rzp_secret_store2';
     process.env.MARSHANS_GUEST_ORDER_SECRET = 'guest_secret_real_db_test';
@@ -468,9 +489,11 @@ async function run() {
       const oldOrdBlocked = await whatsappService.notifyShippingUpdate({ order: await customForgeService.getCustomForgeOrderByIdInternal(ord1.id), orderId: ord1.id, storeId: 2, isCustomForge: true });
       assert.strictEqual(oldOrdBlocked.reason, 'CUSTOMER_OPTED_OUT');
 
-      // Order 2 still works with genuine AWB before delivery & feedback scheduling
+      // Order 2 still works with genuine persisted AWB before delivery & feedback scheduling
+      await pool.execute("UPDATE custom_forge_orders SET production_status = 'shipped', awb_code = 'SRCF900201' WHERE id = ?", [ord2.id]);
+      const hydratedOrd2 = await customForgeService.getCustomForgeOrderByIdInternal(ord2.id);
       const newOrdOk = await whatsappService.notifyShippingUpdate({
-        order: { ...ord2, awb_code: 'SRCF900201' },
+        order: hydratedOrd2,
         orderId: ord2.id,
         storeId: 2,
         isCustomForge: true
@@ -478,7 +501,9 @@ async function run() {
       assert.strictEqual(newOrdOk.status, 'queued');
 
       // Schedule feedback on Order 2 & verify another delayed STOP from T2 does NOT cancel it
-      await whatsappService.notifyOrderDelivered({ order: ord2, orderId: ord2.id, storeId: 2, isCustomForge: true });
+      await pool.execute("UPDATE custom_forge_orders SET production_status = 'delivered' WHERE id = ?", [ord2.id]);
+      const delivOrd2 = await customForgeService.getCustomForgeOrderByIdInternal(ord2.id);
+      await whatsappService.notifyOrderDelivered({ order: delivOrd2, orderId: ord2.id, storeId: 2, isCustomForge: true, deliveryDate: new Date() });
       const [schedCheck1] = await pool.execute("SELECT status FROM whatsapp_notification_logs WHERE order_id = ? AND is_custom_forge = 1 AND event_type = 'customer_feedback'", [ord2.id]);
       assert.strictEqual(schedCheck1[0].status, 'scheduled');
 

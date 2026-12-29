@@ -3461,24 +3461,32 @@ const handleShiprocketWebhook = async (payload = {}, headerToken = '', storeId =
       }
       const trackUrl = awbCode ? `https://shiprocket.co/tracking/${encodeURIComponent(awbCode)}` : undefined;
       if (norm.shippingState === 'out_for_delivery') {
+        const ofdExtra = {
+          courier: courierName,
+          tracking_no: awbCode,
+          tracking_url: trackUrl
+        };
+        if (payload.etd) {
+          ofdExtra.etd = payload.etd;
+          ofdExtra.expected_delivery = payload.etd;
+          if (typeof whatsappNotificationService.markCarrierOfdPayload === 'function') {
+            whatsappNotificationService.markCarrierOfdPayload(ofdExtra);
+          }
+        }
         await whatsappNotificationService.notifyOutForDelivery({
           order: targetOrder,
           orderId: orderRow.id,
           storeId: sId,
           isCustomForge: isCf,
-          extraData: {
-            courier: courierName,
-            tracking_no: awbCode,
-            expected_delivery: payload.etd || orderRow.pickup_scheduled_date || 'Today',
-            tracking_url: trackUrl
-          }
+          extraData: ofdExtra
         });
       } else if (norm.shippingState === 'delivered') {
         await whatsappNotificationService.notifyOrderDelivered({
           order: targetOrder,
           orderId: orderRow.id,
           storeId: sId,
-          isCustomForge: isCf
+          isCustomForge: isCf,
+          deliveryDate: payload.current_timestamp || payload.delivered_date || payload.delivered_at || payload.timestamp || targetOrder.delivered_at || null
         });
       } else if (norm.shippingState === 'in_transit' && awbCode) {
         await whatsappNotificationService.notifyShippingUpdate({

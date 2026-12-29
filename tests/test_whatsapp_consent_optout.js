@@ -51,6 +51,9 @@ function createStatefulConsentDbMock() {
   const state = {
     orders: new Map(),
     cfOrders: new Map(),
+    payments: [],
+    cfPayments: [],
+    cfHistory: [],
     magicSessions: new Map(),
     consentEvents: [],
     phonePrefs: new Map(),
@@ -223,49 +226,49 @@ function createStatefulConsentDbMock() {
 
     // Order inserts (retail & custom forge)
     if (q.startsWith('INSERT INTO custom_forge_orders')) {
-      const colMatch = q.match(/INSERT INTO custom_forge_orders \(([^)]+)\)/);
-      const colList = colMatch[1].split(',').map((s) => s.trim());
+      const colMatch = q.match(/INSERT INTO custom_forge_orders\s*\(([^)]+)\)/i);
+      const valMatch = q.match(/VALUES\s*\(([\s\S]+?)\)\s*$/i);
+      const colList = colMatch[1].split(',').map((s) => s.trim().replace(/`/g, ''));
+      const valTokens = [];
+      if (valMatch) {
+        let buf = '';
+        let depth = 0;
+        let inStr = false;
+        for (const ch of valMatch[1]) {
+          if (ch === "'") inStr = !inStr;
+          if (!inStr) {
+            if (ch === '(') depth++;
+            else if (ch === ')') depth = Math.max(0, depth - 1);
+          }
+          if (ch === ',' && depth === 0 && !inStr) {
+            valTokens.push(buf.trim());
+            buf = '';
+          } else {
+            buf += ch;
+          }
+        }
+        if (buf.trim()) valTokens.push(buf.trim());
+      }
       const row = { id: state.nextCfId++, store_id: 2, production_status: 'order_placed', payment_status: 'pending', created_at: new Date() };
       let pIdx = 0;
-      for (const col of colList) {
-        if (col === 'store_id') row.store_id = 2;
-        else if (col === 'production_status') row.production_status = 'order_placed';
-        else if (col === 'actual_cod_cost' && q.includes('?, 0, ?')) row.actual_cod_cost = 0;
-        else if (col === 'payment_method' && !q.includes("('2', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?")) {
-          // handle literal 'ONLINE' in customForgeService.createCustomForgeOrder
-          if (q.includes("'ONLINE', 'pending'")) {
-            if (col === 'payment_method') row.payment_method = 'ONLINE';
-          } else {
-            row[col] = params[pIdx++];
-          }
-        } else {
+      for (let i = 0; i < colList.length; i++) {
+        const col = colList[i];
+        const tok = valTokens[i] || '?';
+        if (tok === '?') {
           row[col] = params[pIdx++];
+        } else if (/^NOW\(\)$/i.test(tok)) {
+          row[col] = new Date();
+        } else if (/^NULL$/i.test(tok)) {
+          row[col] = null;
+        } else if (/^'(.*)'$/.test(tok)) {
+          row[col] = tok.slice(1, -1);
+        } else if (/^-?\d+$/.test(tok)) {
+          row[col] = Number(tok);
         }
       }
-      // Reconstruct safely from known params for createCustomForgeOrder vs persistStore2Order
-      if (q.includes("'ONLINE', 'pending', 'order_placed'")) {
-        row.order_number = params[0];
-        row.customer_id = params[1];
-        row.customer_email = params[2];
-        row.customer_name = params[3];
-        row.customer_phone = params[4];
-        row.shipping_address = params[5];
-        row.shipping_charge = params[6];
-        row.subtotal = params[7];
-        row.total_price = params[12];
-        row.payment_method = 'ONLINE';
-        row.payment_status = 'pending';
-      }
-      const waIdx = colList.indexOf('whatsapp_opt_in');
-      if (waIdx >= 0) {
-        const tailBase = params.length - 6;
-        row.whatsapp_opt_in = params[tailBase];
-        row.whatsapp_feedback_opt_in = params[tailBase + 1];
-        row.whatsapp_consent_phone = params[tailBase + 2];
-        row.whatsapp_consent_at = params[tailBase + 3];
-        row.whatsapp_consent_source = params[tailBase + 4];
-        row.whatsapp_consent_version = params[tailBase + 5];
-      } else {
+      row.store_id = 2;
+      row.created_at = row.created_at || new Date();
+      if (!colList.includes('whatsapp_opt_in')) {
         row.whatsapp_opt_in = null;
         row.whatsapp_feedback_opt_in = null;
         row.whatsapp_consent_phone = null;
@@ -312,6 +315,53 @@ function createStatefulConsentDbMock() {
       }
       state.orders.set(row.id, row);
       return [{ insertId: row.id }];
+    }
+
+    // Authoritative dispatch lookups & payment persistence
+    if (q.includes('FROM orders WHERE store_id = ? AND id = ? LIMIT 1')) {
+      const [sId, id] = params;
+      const row = state.orders.get(Number(id));
+      return [row && Number(row.store_id) === Number(sId) ? [row] : []];
+    }
+    if (q.includes('FROM custom_forge_orders WHERE store_id = ? AND id = ? LIMIT 1')) {
+      const [sId, id] = params;
+      const row = state.cfOrders.get(Number(id));
+      return [row && Number(row.store_id) === Number(sId) ? [row] : []];
+    }
+    if (q.startsWith('INSERT INTO custom_forge_payments')) {
+      state.cfPayments.push({
+        order_id: Number(params[0]),
+        gateway_order_id: params[1],
+        gateway_payment_id: params[2] || 'pay_cf',
+        status: 'captured',
+        amount: Number(params[4]) || 399900
+      });
+      return [{ insertId: state.cfPayments.length }];
+    }
+    if (q.startsWith('INSERT INTO payments')) {
+      state.payments.push({ order_id: Number(params[0]), status: 'captured', gateway_payment_id: 'pay_ret', amount: 100000 });
+      return [{ insertId: state.payments.length }];
+    }
+    if (q.includes('FROM payments WHERE order_id = ?')) {
+      return [state.payments.filter((p) => Number(p.order_id) === Number(params[0]))];
+    }
+    if (q.includes('FROM custom_forge_payments WHERE order_id = ?')) {
+      return [state.cfPayments.filter((p) => Number(p.order_id) === Number(params[0]))];
+    }
+    if (q.startsWith('INSERT INTO custom_forge_order_status_history')) {
+      state.cfHistory.push({ id: state.cfHistory.length + 1, order_id: Number(params[0]), new_status: params[1], note: params[2], changed_by: params[3] });
+      return [{ insertId: state.cfHistory.length }];
+    }
+    if (q.includes('FROM custom_forge_order_status_history')) {
+      return [state.cfHistory.filter((h) => Number(h.order_id) === Number(params[0]))];
+    }
+    if (q.startsWith('SELECT created_at') && q.includes('FROM orders WHERE id = ?')) {
+      const row = state.orders.get(Number(params[0]));
+      return [row ? [{ created_at: row.created_at, created_at_epoch_sec: Math.floor(new Date(row.created_at).getTime() / 1000) }] : []];
+    }
+    if (q.startsWith('SELECT created_at') && q.includes('FROM custom_forge_orders WHERE id = ?')) {
+      const row = state.cfOrders.get(Number(params[0]));
+      return [row ? [{ created_at: row.created_at, created_at_epoch_sec: Math.floor(new Date(row.created_at).getTime() / 1000) }] : []];
     }
 
     // Authoritative consent lookup from DB
@@ -538,6 +588,13 @@ function createStatefulConsentDbMock() {
       };
       state.notifLogs.push(row);
       return [{ insertId: row.id }];
+    }
+    if (q.startsWith('UPDATE whatsapp_notification_logs SET recipient_phone = ?, customer_name = ?, payload = ?')) {
+      const [rec, cName, payload, sId, ev, oId, cf, claimTok] = params;
+      const row = state.notifLogs.find((r) => r.store_id === sId && r.event_type === ev && r.order_id === oId && r.is_custom_forge === cf && r.status === 'sending' && (!claimTok || r.claim_token === claimTok));
+      if (!row) return [{ affectedRows: 0 }];
+      row.recipient_phone = rec; row.customer_name = cName; row.payload = payload;
+      return [{ affectedRows: 1 }];
     }
     if (q.includes('SET recipient_phone = ?, customer_name = ?, template_name = ?') && q.includes("status = 'sending'")) {
       const [rec, cName, tpl, lang, tplStat, payload, claimTok, corrId, leaseSec, sId, ev, oId, cf] = params;
@@ -807,6 +864,7 @@ async function runTests() {
     process.env.MARSHANS_COD_CUSTOM_FORGE_ALLOWED = 'true';
     process.env.MARSHANS_SHIPROCKET_EMAIL = 'api@themarshans.shop';
     process.env.MARSHANS_SHIPROCKET_PASSWORD = 'mock-password';
+    process.env.MARSHANS_SHIPROCKET_PICKUP_PINCODE = '500090';
     process.env.MARSHANS_RAZORPAY_KEY_ID = 'rzp_test_store2';
     process.env.MARSHANS_RAZORPAY_KEY_SECRET = 'rzp_secret_store2';
 
@@ -912,11 +970,14 @@ async function runTests() {
         customer_phone: '9876543210',
         payment_method: 'ONLINE',
         payment_status: 'paid',
+        fulfillment_status: 'PROCESSING',
+        created_at: new Date(),
         whatsapp_opt_in: null,
         whatsapp_feedback_opt_in: null,
         whatsapp_consent_phone: null,
         whatsapp_consent_at: null
       });
+      db.state.payments.push({ order_id: 9001, status: 'captured', gateway_payment_id: 'pay_9001', amount: 100000 });
       const histRes = await whatsappService.notifyOrderConfirmation({
         order: db.state.orders.get(9001),
         orderId: 9001,
@@ -929,7 +990,7 @@ async function runTests() {
       // DB failure fails closed without throwing
       db.state.throwConsentDbError = true;
       const errRes = await whatsappService.notifyOrderConfirmation({
-        order: { id: 9001, store_id: 2, order_number: 'MRSH-HIST-9001', payment_status: 'paid', customer_phone: '9876543210', whatsapp_opt_in: 1, whatsapp_consent_at: new Date(), whatsapp_consent_phone: '919876543210' },
+        order: { id: 9001, store_id: 2, order_number: 'MRSH-HIST-9001', payment_status: 'paid', fulfillment_status: 'PROCESSING', customer_phone: '9876543210', whatsapp_opt_in: 1, whatsapp_consent_at: new Date(), whatsapp_consent_phone: '919876543210' },
         orderId: 9001,
         storeId: 2
       });
@@ -978,7 +1039,9 @@ async function runTests() {
       assert.strictEqual(cfRow.whatsapp_opt_in, 1);
       assert.strictEqual(cfRow.whatsapp_feedback_opt_in, 0);
       assert.strictEqual(cfRow.whatsapp_consent_source, 'store2_direct_cod');
-      const delivRes = await whatsappService.notifyOrderDelivered({ order: cfRow, orderId: cfRow.id, storeId: 2, isCustomForge: true });
+      cfRow.production_status = 'delivered';
+      cfRow.delivered_at = new Date();
+      const delivRes = await whatsappService.notifyOrderDelivered({ order: cfRow, orderId: cfRow.id, storeId: 2, isCustomForge: true, deliveryDate: cfRow.delivered_at });
       assert.strictEqual(delivRes.status, 'queued');
       assert.strictEqual(db.state.notifLogs.filter((l) => l.order_id === cfRow.id && l.event_type === 'customer_feedback').length, 0);
     });
@@ -997,9 +1060,13 @@ async function runTests() {
       assert.strictEqual(cfOrder.whatsapp_consent_phone, '919123456789');
       assert.strictEqual(cfOrder.whatsapp_consent_source, 'store2_custom_forge');
 
-      // Trying to dispatch to a different phone on the same order MUST fail closed (CONSENT_PHONE_MISMATCH)
+      // Trying to dispatch when persisted customer_phone differs from whatsapp_consent_phone MUST fail closed (CONSENT_PHONE_MISMATCH)
+      const cfDbRow = db.state.cfOrders.get(cfOrder.id);
+      cfDbRow.production_status = 'shipped';
+      cfDbRow.awb_code = 'SR402000';
+      cfDbRow.customer_phone = '9999988888';
       const mismatchDispatch = await whatsappService.notifyShippingUpdate({
-        order: { ...cfOrder, customer_phone: '9999988888' },
+        order: cfDbRow,
         orderId: cfOrder.id,
         storeId: 2,
         isCustomForge: true
@@ -1137,7 +1204,10 @@ async function runTests() {
 
       // When enabled, delivered schedules feedback; then inbound STOP cancels scheduled row & blocks future sends
       process.env.MARSHANS_WHATSAPP_FEEDBACK_ENABLED = 'true';
-      await whatsappService.notifyOrderDelivered({ order: ord, orderId: ord.id, storeId: 2, isCustomForge: true });
+      const cf51Row = db.state.cfOrders.get(ord.id);
+      cf51Row.production_status = 'delivered';
+      cf51Row.delivered_at = new Date();
+      await whatsappService.notifyOrderDelivered({ order: cf51Row, orderId: ord.id, storeId: 2, isCustomForge: true, deliveryDate: cf51Row.delivered_at });
       const schedRow = db.state.notifLogs.find((r) => r.order_id === ord.id && r.event_type === 'customer_feedback');
       assert.ok(schedRow && schedRow.status === 'scheduled');
 
@@ -1281,6 +1351,7 @@ async function runTests() {
         whatsapp_consent: { order_updates: true, feedback: true, wording_version: 'mrsh_wa_tx_v1_2026_12' }
       }, { uid: 'uid_cust_1', email: 'cust1@example.com' }, 2);
       const ord2Row = db.state.cfOrders.get(ord2.id);
+      ord2Row.production_status = 'shipped';
       ord2Row.awb_code = 'SRCF403501';
 
       // Delayed duplicate/late STOP from T2 must NOT block Order 2 shipping update
@@ -1297,7 +1368,9 @@ async function runTests() {
       assert.strictEqual(ord2Ship.status, 'queued');
 
       // Schedule feedback on Order 2 & verify another delayed STOP from T2 does NOT cancel it
-      await whatsappService.notifyOrderDelivered({ order: ord2Row, orderId: ord2.id, storeId: 2, isCustomForge: true });
+      ord2Row.production_status = 'delivered';
+      ord2Row.delivered_at = new Date();
+      await whatsappService.notifyOrderDelivered({ order: ord2Row, orderId: ord2.id, storeId: 2, isCustomForge: true, deliveryDate: ord2Row.delivered_at });
       const schedOrd2 = db.state.notifLogs.find((r) => r.order_id === ord2.id && r.event_type === 'customer_feedback');
       assert.ok(schedOrd2 && schedOrd2.status === 'scheduled');
       const lateStop2 = await whatsappConsentService.recordOptOut({
@@ -1309,7 +1382,10 @@ async function runTests() {
       assert.strictEqual(lateStop2.outcome, 'ignored_stale_replay');
       assert.strictEqual(schedOrd2.status, 'scheduled');
 
-      const ord1Ship = await whatsappService.notifyShippingUpdate({ order: db.state.cfOrders.get(ord1.id), orderId: ord1.id, storeId: 2, isCustomForge: true });
+      const ord1Row = db.state.cfOrders.get(ord1.id);
+      ord1Row.production_status = 'shipped';
+      ord1Row.awb_code = 'SRCF403599';
+      const ord1Ship = await whatsappService.notifyShippingUpdate({ order: ord1Row, orderId: ord1.id, storeId: 2, isCustomForge: true });
       assert.strictEqual(ord1Ship.status, 'skipped');
       assert.strictEqual(ord1Ship.reason, 'CUSTOMER_OPTED_OUT');
     });
@@ -1442,8 +1518,11 @@ async function runTests() {
         return beforeExec(sql, params);
       };
       try {
+        const cf71Row = db.state.cfOrders.get(ord.id);
+        cf71Row.production_status = 'shipped';
+        cf71Row.awb_code = 'SRCF403801';
         const res = await whatsappService.notifyShippingUpdate({
-          order: { ...ord, awb_code: 'SRCF403801' },
+          order: cf71Row,
           orderId: ord.id,
           storeId: 2,
           isCustomForge: true

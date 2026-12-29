@@ -27,6 +27,8 @@ function createHarness() {
   const state = {
     orders: new Map(),
     cfOrders: new Map(),
+    payments: [],
+    cfPayments: [],
     notifLogs: [],
     qaTestLogs: [],
     phonePrefs: new Map(),
@@ -58,6 +60,8 @@ function createHarness() {
       awb_code: base.awb_code !== undefined ? base.awb_code : null,
       tracking_no: base.tracking_no !== undefined ? base.tracking_no : null,
       courier_name: base.courier_name || 'Delhivery Air',
+      etd: base.etd !== undefined ? base.etd : '30 Dec 2026',
+      delivered_at: base.delivered_at !== undefined ? base.delivered_at : new Date(),
       subtotal: 249900,
       total_price: 249900,
       whatsapp_opt_in: base.whatsapp_opt_in !== undefined ? base.whatsapp_opt_in : 1,
@@ -71,6 +75,10 @@ function createHarness() {
     };
     if (isCf) state.cfOrders.set(row.id, row);
     else state.orders.set(row.id, row);
+    if (row.payment_status === 'paid' && base.seedPayment !== false) {
+      const targetPays = isCf ? state.cfPayments : state.payments;
+      targetPays.push({ order_id: row.id, status: 'captured', gateway_payment_id: `pay_ev_${row.id}`, amount: row.total_price });
+    }
     return row;
   }
 
@@ -102,6 +110,26 @@ function createHarness() {
       ]];
     }
 
+    if (q.includes('FROM orders WHERE store_id = ? AND id = ? LIMIT 1')) {
+      const [sId, id] = params;
+      const row = state.orders.get(Number(id));
+      return [row && Number(row.store_id) === Number(sId) ? [row] : []];
+    }
+    if (q.includes('FROM custom_forge_orders WHERE store_id = ? AND id = ? LIMIT 1')) {
+      const [sId, id] = params;
+      const row = state.cfOrders.get(Number(id));
+      return [row && Number(row.store_id) === Number(sId) ? [row] : []];
+    }
+    if (q.includes('FROM payments WHERE order_id = ?')) {
+      return [state.payments.filter((p) => Number(p.order_id) === Number(params[0]))];
+    }
+    if (q.includes('FROM custom_forge_payments WHERE order_id = ?')) {
+      return [state.cfPayments.filter((p) => Number(p.order_id) === Number(params[0]))];
+    }
+    if (q.includes('FROM custom_forge_order_status_history')) {
+      return [[]];
+    }
+
     if (q.startsWith('SELECT fulfillment_status') && q.includes('FROM orders WHERE id = ? AND store_id = 2')) {
       const row = state.orders.get(Number(params[0]));
       return [row ? [{ fulfillment_status: row.fulfillment_status, shiprocket_status: row.shiprocket_status, created_at: row.created_at }] : []];
@@ -110,13 +138,13 @@ function createHarness() {
       const row = state.cfOrders.get(Number(params[0]));
       return [row ? [{ production_status: row.production_status, shiprocket_status: row.shiprocket_status, created_at: row.created_at }] : []];
     }
-    if (q.startsWith('SELECT created_at') && q.includes('FROM orders WHERE id = ? AND store_id = 2')) {
+    if (q.startsWith('SELECT created_at') && q.includes('FROM orders WHERE id = ?')) {
       const row = state.orders.get(Number(params[0]));
-      return [row ? [{ created_at: row.created_at }] : []];
+      return [row ? [{ created_at: row.created_at, created_at_epoch_sec: row.created_at ? Math.floor(new Date(row.created_at).getTime() / 1000) : null }] : []];
     }
-    if (q.startsWith('SELECT created_at') && q.includes('FROM custom_forge_orders WHERE id = ? AND store_id = 2')) {
+    if (q.startsWith('SELECT created_at') && q.includes('FROM custom_forge_orders WHERE id = ?')) {
       const row = state.cfOrders.get(Number(params[0]));
-      return [row ? [{ created_at: row.created_at }] : []];
+      return [row ? [{ created_at: row.created_at, created_at_epoch_sec: row.created_at ? Math.floor(new Date(row.created_at).getTime() / 1000) : null }] : []];
     }
 
     if (q.includes('whatsapp_opt_in') && q.includes('FROM custom_forge_orders')) {
@@ -188,6 +216,13 @@ function createHarness() {
       state.notifLogs.push(row);
       return [{ affectedRows: 1, insertId: row.id }];
     }
+    if (q.startsWith('UPDATE whatsapp_notification_logs SET recipient_phone = ?, customer_name = ?, payload = ?')) {
+      const [rec, cName, payload, sId, ev, oId, cf, claimTok] = params;
+      const row = state.notifLogs.find((r) => r.store_id === sId && r.event_type === ev && r.order_id === oId && r.is_custom_forge === cf && r.status === 'sending' && (!claimTok || r.claim_token === claimTok));
+      if (!row) return [{ affectedRows: 0 }];
+      row.recipient_phone = rec; row.customer_name = cName; row.payload = payload;
+      return [{ affectedRows: 1 }];
+    }
     if (q.includes('SET recipient_phone = ?, customer_name = ?, template_name = ?') && q.includes("status = 'sending'")) {
       const [rec, cName, tpl, lang, tplStat, payload, claimTok, corrId, leaseSec, sId, ev, oId, cf] = params;
       const row = state.notifLogs.find((r) => r.store_id === sId && r.event_type === ev && r.order_id === oId && r.is_custom_forge === cf);
@@ -248,6 +283,18 @@ function createHarness() {
       };
       state.notifLogs.push(row);
       return [{ insertId: row.id }];
+    }
+    if (q.startsWith('UPDATE whatsapp_notification_logs SET claim_token = CASE')) {
+      const [newStatus, errMsg, newStatus2, sId, ev, oId, cf, claimTok] = params;
+      const row = state.notifLogs.find((r) => r.store_id === sId && r.event_type === ev && r.order_id === oId && r.is_custom_forge === cf && r.claim_token === claimTok);
+      if (!row) return [{ affectedRows: 0 }];
+      if (row.status === 'sending') {
+        row.status = newStatus2;
+        row.error_message = errMsg;
+        if (newStatus === 'skipped') row.claim_token = null;
+      }
+      row.lease_expires_at = null;
+      return [{ affectedRows: 1 }];
     }
     if (q.startsWith('UPDATE whatsapp_notification_logs SET meta_message_id = COALESCE')) {
       const [wamid, sId, ev, oId, cf, claimTok] = params;
@@ -458,6 +505,8 @@ test('THE MARSHANS — Independent Per-Event WhatsApp Activation Controls', asyn
     const validCod = harness.seedOrder({ id: 6004, payment_method: 'COD', payment_status: 'pending', fulfillment_status: 'PROCESSING' });
     const failedCod = harness.seedOrder({ id: 6005, payment_method: 'COD', payment_status: 'failed', fulfillment_status: 'PROCESSING' });
     const validShip = harness.seedOrder({ id: 6006, fulfillment_status: 'SHIPPED', awb_code: 'SR600600', whatsapp_feedback_opt_in: 1 });
+    const validOfd = harness.seedOrder({ id: 6007, fulfillment_status: 'OUT_FOR_DELIVERY', awb_code: 'SR600700', etd: '30 Dec 2026', whatsapp_feedback_opt_in: 1 });
+    const validDeliv = harness.seedOrder({ id: 6008, fulfillment_status: 'DELIVERED', awb_code: 'SR600800', delivered_at: new Date(), whatsapp_feedback_opt_in: 1 });
 
     assert.equal((await whatsappService.notifyOrderConfirmation({ order: paidPrepaid, orderId: 6001, storeId: 2 })).status, 'queued');
     assert.equal((await whatsappService.notifyOrderConfirmation({ order: pendingPrepaid, orderId: 6002, storeId: 2 })).reason, 'PAYMENT_NOT_PAID');
@@ -466,9 +515,9 @@ test('THE MARSHANS — Independent Per-Event WhatsApp Activation Controls', asyn
     assert.equal((await whatsappService.notifyOrderConfirmation({ order: failedCod, orderId: 6005, storeId: 2 })).reason, 'PAYMENT_NOT_PAID');
 
     const blockedShip = await whatsappService.notifyShippingUpdate({ order: validShip, orderId: 6006, storeId: 2 });
-    const blockedOfd = await whatsappService.notifyOutForDelivery({ order: validShip, orderId: 6006, storeId: 2 });
-    const blockedDeliv = await whatsappService.notifyOrderDelivered({ order: validShip, orderId: 6006, storeId: 2 });
-    const blockedFb = await whatsappService.notifyCustomerFeedback({ order: validShip, orderId: 6006, storeId: 2 });
+    const blockedOfd = await whatsappService.notifyOutForDelivery({ order: validOfd, orderId: 6007, storeId: 2 });
+    const blockedDeliv = await whatsappService.notifyOrderDelivered({ order: validDeliv, orderId: 6008, storeId: 2 });
+    const blockedFb = await whatsappService.notifyCustomerFeedback({ order: validDeliv, orderId: 6008, storeId: 2 });
 
     assert.equal(blockedShip.reason, 'EVENT_DISABLED');
     assert.equal(blockedOfd.reason, 'EVENT_DISABLED');
@@ -703,10 +752,11 @@ test('THE MARSHANS — Independent Per-Event WhatsApp Activation Controls', asyn
     assert.equal(missingCfg.eventActivation.order_confirmation.activation_state, 'ACTIVATION_CUTOFF_MISSING');
     assert.equal(whatsappService.isSendingActive(2, whatsappService.EVENT_TYPES.ORDER_CONFIRMATION), false);
 
+    const recentAnchorMs = Date.now() - 2 * 3600 * 1000;
     const recentOrdMissingCutoff = harness.seedOrder({
       id: 9101,
       fulfillment_status: 'PROCESSING',
-      created_at: new Date('2026-12-26T04:05:00Z')
+      created_at: new Date(recentAnchorMs + 5 * 60 * 1000)
     });
     const rMissing = await whatsappService.notifyOrderConfirmation({ order: recentOrdMissingCutoff, orderId: 9101, storeId: 2 });
     assert.equal(rMissing.status, 'skipped');
@@ -734,7 +784,8 @@ test('THE MARSHANS — Independent Per-Event WhatsApp Activation Controls', asyn
     assert.equal(sentPayloads.length, before);
 
     // 7c. Fixed UTC cutoff blocks recent pre-cutoff orders (1 min and 2h old, zero prior logs, valid consent) across ALL 5 Store 2 events + Custom Forge
-    process.env.MARSHANS_WHATSAPP_ACTIVATION_CUTOFF_AT = '2026-12-26T04:00:00Z';
+    const fixedCutoffDate = new Date(Date.now() - 3 * 3600 * 1000);
+    process.env.MARSHANS_WHATSAPP_ACTIVATION_CUTOFF_AT = fixedCutoffDate.toISOString();
     process.env.MARSHANS_WHATSAPP_SHIPPING_UPDATE_ENABLED = 'true';
     process.env.MARSHANS_WHATSAPP_OUT_FOR_DELIVERY_ENABLED = 'true';
     process.env.MARSHANS_WHATSAPP_ORDER_DELIVERED_ENABLED = 'true';
@@ -744,7 +795,7 @@ test('THE MARSHANS — Independent Per-Event WhatsApp Activation Controls', asyn
     assert.equal(validCfg.isSendingActive, true);
     assert.equal(validCfg.activationCutoffConfigured, true);
     assert.equal(validCfg.activationCutoffValid, true);
-    assert.equal(validCfg.activationCutoffAt, '2026-12-26T04:00:00.000Z');
+    assert.equal(validCfg.activationCutoffAt, fixedCutoffDate.toISOString());
 
     const recentRetailPre = harness.seedOrder({
       id: 9102,
@@ -752,7 +803,7 @@ test('THE MARSHANS — Independent Per-Event WhatsApp Activation Controls', asyn
       fulfillment_status: 'PROCESSING',
       awb_code: 'SR910200',
       whatsapp_feedback_opt_in: 1,
-      created_at: new Date('2026-12-26T03:59:00Z')
+      created_at: new Date(fixedCutoffDate.getTime() - 60 * 1000)
     });
     assert.equal((await whatsappService.notifyOrderConfirmation({ order: recentRetailPre, orderId: 9102, storeId: 2 })).reason, 'HISTORICAL_BEFORE_ACTIVATION_CUTOFF');
     recentRetailPre.fulfillment_status = 'SHIPPED';
@@ -769,7 +820,7 @@ test('THE MARSHANS — Independent Per-Event WhatsApp Activation Controls', asyn
       production_status: 'order_placed',
       awb_code: 'SR910300',
       whatsapp_feedback_opt_in: 1,
-      created_at: new Date('2026-12-26T02:00:00Z')
+      created_at: new Date(fixedCutoffDate.getTime() - 2 * 3600 * 1000)
     }, true);
     assert.equal((await whatsappService.notifyOrderConfirmation({ order: recentCfPre, orderId: 9103, storeId: 2, isCustomForge: true })).reason, 'HISTORICAL_BEFORE_ACTIVATION_CUTOFF');
     recentCfPre.production_status = 'shipped';
@@ -793,16 +844,19 @@ test('THE MARSHANS — Independent Per-Event WhatsApp Activation Controls', asyn
     assert.equal(sentPayloads.length, before);
 
     // 7e. Per-event cutoff override can tighten (never weaken) global cutoff
-    process.env.MARSHANS_WHATSAPP_SHIPPING_UPDATE_CUTOFF_AT = '2026-12-25T00:00:00Z';
-    assert.equal(whatsappService.getConfig(2).eventActivation.shipping_update.activation_cutoff_at, '2026-12-26T04:00:00.000Z');
-    process.env.MARSHANS_WHATSAPP_SHIPPING_UPDATE_CUTOFF_AT = '2026-12-26T05:00:00Z';
-    assert.equal(whatsappService.getConfig(2).eventActivation.shipping_update.activation_cutoff_at, '2026-12-26T05:00:00.000Z');
+    const exactGlobalCutoff = new Date(Math.floor((Date.now() - 2 * 3600 * 1000) / 1000) * 1000);
+    const exactOverrideCutoff = new Date(exactGlobalCutoff.getTime() + 3600 * 1000);
+    process.env.MARSHANS_WHATSAPP_ACTIVATION_CUTOFF_AT = exactGlobalCutoff.toISOString();
+    process.env.MARSHANS_WHATSAPP_SHIPPING_UPDATE_CUTOFF_AT = new Date(exactGlobalCutoff.getTime() - 24 * 3600 * 1000).toISOString();
+    assert.equal(whatsappService.getConfig(2).eventActivation.shipping_update.activation_cutoff_at, exactGlobalCutoff.toISOString());
+    process.env.MARSHANS_WHATSAPP_SHIPPING_UPDATE_CUTOFF_AT = exactOverrideCutoff.toISOString();
+    assert.equal(whatsappService.getConfig(2).eventActivation.shipping_update.activation_cutoff_at, exactOverrideCutoff.toISOString());
 
     const exactBoundaryOrd = harness.seedOrder({
       id: 9105,
       fulfillment_status: 'PROCESSING',
       awb_code: 'SR910500',
-      created_at: new Date('2026-12-26T04:00:00Z')
+      created_at: exactGlobalCutoff
     });
     const rPostConf = await whatsappService.notifyOrderConfirmation({ order: exactBoundaryOrd, orderId: 9105, storeId: 2 });
     assert.equal(rPostConf.status, 'queued');
@@ -816,8 +870,8 @@ test('THE MARSHANS — Independent Per-Event WhatsApp Activation Controls', asyn
     const health2 = whatsappService.describeReadiness(2);
     assert.equal(health2.activation_cutoff_configured, true);
     assert.equal(health2.activation_cutoff_valid, true);
-    assert.equal(health2.activation_cutoff_at, '2026-12-26T04:00:00.000Z');
-    assert.equal(health2.events.shipping_update.activation_cutoff_at, '2026-12-26T05:00:00.000Z');
+    assert.equal(health2.activation_cutoff_at, exactGlobalCutoff.toISOString());
+    assert.equal(health2.events.shipping_update.activation_cutoff_at, exactOverrideCutoff.toISOString());
     const health1 = whatsappService.describeReadiness(1);
     assert.equal(health1.activation_cutoff_at, undefined);
   });

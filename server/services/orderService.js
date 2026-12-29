@@ -841,13 +841,21 @@ const updateOrderShipping = async (id, shippingData = {}, storeId = null) => {
 
   const updatedOrder = await getOrderById(numId, storeId);
 
-  // Trigger WhatsApp lifecycle notifications for Store 1 & Store 2 when courier/tracking is provided
+  // Trigger WhatsApp lifecycle notifications ONLY when authoritative persisted stage is actually SHIPPED / OUT_FOR_DELIVERY
   const shipStoreId = updatedOrder ? parseInt(updatedOrder.store_id, 10) : null;
   if (updatedOrder && (shipStoreId === 1 || shipStoreId === 2) && (safeCourier || safeTrackingNo)) {
     try {
       const whatsappNotificationService = require('./whatsappNotificationService');
       const fulfillmentStage = String(updatedOrder.fulfillment_status || '').trim().toUpperCase();
-      if (shipStoreId === 2 && fulfillmentStage === 'OUT_FOR_DELIVERY') {
+      const shiprocketStage = String(updatedOrder.shiprocket_status || '').trim().toUpperCase();
+      const isOutForDeliveryStage =
+        shipStoreId === 2 &&
+        (fulfillmentStage === 'OUT_FOR_DELIVERY' || (fulfillmentStage === 'SHIPPED' && shiprocketStage === 'OUT_FOR_DELIVERY'));
+      const isActuallyShippedStage =
+        (fulfillmentStage === 'SHIPPED' || fulfillmentStage === 'IN_TRANSIT') &&
+        shiprocketStage !== 'OUT_FOR_DELIVERY';
+
+      if (isOutForDeliveryStage) {
         whatsappNotificationService.notifyOutForDelivery({
           order: updatedOrder,
           orderId: numId,
@@ -855,10 +863,11 @@ const updateOrderShipping = async (id, shippingData = {}, storeId = null) => {
           isCustomForge: false,
           trackingInfo: {
             courier: safeCourier || updatedOrder.courier_name || updatedOrder.courier,
-            tracking_no: safeTrackingNo || updatedOrder.awb_code || updatedOrder.tracking_no
+            tracking_no: safeTrackingNo || updatedOrder.awb_code || updatedOrder.tracking_no,
+            etd: updatedOrder.etd || undefined
           }
         }).catch((waErr) => console.warn(`[WhatsApp OutForDelivery Shipping Update Error] Order ${numId}:`, waErr.message));
-      } else {
+      } else if (isActuallyShippedStage) {
         whatsappNotificationService.notifyShippingUpdate({
           order: updatedOrder,
           orderId: numId,
