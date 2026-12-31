@@ -37,6 +37,14 @@ test.afterEach(() => {
   delete process.env.MARSHANS_SHIPROCKET_EMAIL;
   delete process.env.MARSHANS_SHIPROCKET_PASSWORD;
   delete process.env.MARSHANS_SHIPROCKET_PICKUP_PINCODE;
+  delete process.env.MARSHANS_SHIPROCKET_PICKUP_LOCATION;
+  delete process.env.MARSHANS_SHIPROCKET_PICKUP_ID;
+  delete process.env.MARSHANS_SHIPROCKET_PICKUP_ADDRESS;
+  delete process.env.MARSHANS_SHIPROCKET_COMPANY_ID;
+  delete process.env.MARSHANS_SHIPROCKET_CHANNEL_ID;
+  delete process.env.MARSHANS_SHIPROCKET_BRAND_NAME;
+  delete process.env.MARSHANS_SHIPROCKET_API_ONLY_PICKUP_ALLOWED;
+  delete process.env.MARSHANS_SHIPROCKET_REQUIRE_PICKUP_OTP;
   delete process.env.MARSHANS_SHIPROCKET_WEBHOOK_SECRET;
   delete process.env.MARSHANS_RAZORPAY_KEY_ID;
   delete process.env.MARSHANS_RAZORPAY_KEY_SECRET;
@@ -363,6 +371,8 @@ test('8. Webhook order.placed reconciles Magic Checkout COD order + triggers Shi
   process.env.MARSHANS_SHIPROCKET_EMAIL = 'api@themarshans.shop';
   process.env.MARSHANS_SHIPROCKET_PASSWORD = 'secret-password';
   process.env.MARSHANS_SHIPROCKET_PICKUP_PINCODE = '500090';
+  process.env.MARSHANS_SHIPROCKET_COMPANY_ID = '12694584';
+  process.env.MARSHANS_SHIPROCKET_CHANNEL_ID = '22202';
 
   const paymentService = require('../server/services/paymentService');
   const insertedParams = [];
@@ -485,7 +495,29 @@ test('8. Webhook order.placed reconciles Magic Checkout COD order + triggers Shi
       };
     }
     if (url.includes('/v1/external/auth/login')) {
-      return { ok: true, status: 200, json: async () => ({ token: 'sr_tok' }) };
+      return { ok: true, status: 200, json: async () => ({ token: 'sr_tok', company_id: 12694584 }) };
+    }
+    if (url.includes('/v1/external/settings/company/pickup')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          data: {
+            shipping_address: [
+              { id: 101, company_id: 12694584, pickup_location: 'Primary', address: '12 Road 12 Banjara Hills', city: 'Hyderabad', state: 'Telangana', country: 'India', pin_code: '500090', name: 'Marshans Dispatch', phone: '9876543210', phone_verified: 1, status: 2 }
+            ]
+          }
+        })
+      };
+    }
+    if (url.includes('/v1/external/channels')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          data: [{ id: 22202, name: 'THE MARSHANS Custom', type: 'CUSTOM', status: 1, company_id: 12694584 }]
+        })
+      };
     }
     if (url.includes('/v1/external/orders/create/adhoc')) {
       shiprocketAdhocBody = JSON.parse(opts.body);
@@ -679,6 +711,8 @@ test('12. Approved Customer Tariff (₹80 + ₹40) vs Actual Shiprocket Costs (�
   process.env.MARSHANS_SHIPROCKET_EMAIL = 'api@themarshans.shop';
   process.env.MARSHANS_SHIPROCKET_PASSWORD = 'secret-password';
   process.env.MARSHANS_SHIPROCKET_PICKUP_PINCODE = '500090';
+  process.env.MARSHANS_SHIPROCKET_COMPANY_ID = '12694584';
+  process.env.MARSHANS_SHIPROCKET_CHANNEL_ID = '22202';
   process.env.MARSHANS_RAZORPAY_KEY_ID = 'rzp_test_marshans';
   process.env.MARSHANS_RAZORPAY_KEY_SECRET = 'rzp_test_secret_key';
   process.env.MARSHANS_RAZORPAY_WEBHOOK_SECRET = 'wh_test_secret_marshans';
@@ -686,7 +720,29 @@ test('12. Approved Customer Tariff (₹80 + ₹40) vs Actual Shiprocket Costs (�
   global.fetch = async (url, opts = {}) => {
     const u = String(url);
     if (u.includes('/v1/external/auth/login')) {
-      return { ok: true, status: 200, json: async () => ({ token: 'sr_tok_subsidy' }) };
+      return { ok: true, status: 200, json: async () => ({ token: 'sr_tok_subsidy', company_id: 12694584 }) };
+    }
+    if (u.includes('/v1/external/settings/company/pickup')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          data: {
+            shipping_address: [
+              { id: 101, company_id: 12694584, pickup_location: 'Primary', address: '12 Road 12 Banjara Hills', city: 'Hyderabad', state: 'Telangana', country: 'India', pin_code: '500090', name: 'Marshans Dispatch', phone: '9876543210', phone_verified: 1, status: 2 }
+            ]
+          }
+        })
+      };
+    }
+    if (u.includes('/v1/external/channels')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          data: [{ id: 22202, name: 'THE MARSHANS Custom', type: 'CUSTOM', status: 1, company_id: 12694584 }]
+        })
+      };
     }
     if (u.includes('/v1/external/courier/serviceability')) {
       return {
@@ -1081,6 +1137,8 @@ test('16. Invoice reconciliation cleanly supports COD fee (₹80 shipping + ₹4
 });
 
 test('17. Duplicate order.placed webhook is idempotent, payment.failed marks failed, and Store 2 cancel calls Shiprocket cancel', async () => {
+  process.env.MARSHANS_RAZORPAY_KEY_ID = 'rzp_test_marshans';
+  process.env.MARSHANS_RAZORPAY_KEY_SECRET = 'rzp_test_secret_key';
   process.env.MARSHANS_RAZORPAY_WEBHOOK_SECRET = 'wh_dup_secret';
   process.env.MARSHANS_SHIPROCKET_EMAIL = 'api@themarshans.shop';
   process.env.MARSHANS_SHIPROCKET_PASSWORD = 'secret-password';
@@ -1261,6 +1319,8 @@ test('19. Admin Shiprocket E2E ops (Ready-to-Ship gate, idempotent dispatch/AWB,
   process.env.MARSHANS_SHIPROCKET_EMAIL = 'api@themarshans.shop';
   process.env.MARSHANS_SHIPROCKET_PASSWORD = 'secret-password';
   process.env.MARSHANS_SHIPROCKET_PICKUP_PINCODE = '500090';
+  process.env.MARSHANS_SHIPROCKET_COMPANY_ID = '12694584';
+  process.env.MARSHANS_SHIPROCKET_CHANNEL_ID = '22202';
 
   const orderController = require('../server/controllers/orderController');
   const orderService = require('../server/services/orderService');
@@ -1354,8 +1414,9 @@ test('19. Admin Shiprocket E2E ops (Ready-to-Ship gate, idempotent dispatch/AWB,
   global.fetch = async (url, opts = {}) => {
     const u = String(url);
     srApiCalls.push(u);
-    if (u.includes('/v1/external/auth/login')) return { ok: true, status: 200, json: async () => ({ token: 'tok_ops' }) };
-    if (u.includes('/v1/external/settings/company/pickup')) return { ok: true, status: 200, json: async () => ({ data: { shipping_address: [{ pickup_location: 'Primary', pin_code: '500090' }] } }) };
+    if (u.includes('/v1/external/auth/login')) return { ok: true, status: 200, json: async () => ({ token: 'tok_ops', company_id: 12694584 }) };
+    if (u.includes('/v1/external/settings/company/pickup')) return { ok: true, status: 200, json: async () => ({ data: { shipping_address: [{ id: 101, company_id: 12694584, pickup_location: 'Primary', address: 'Villa No. 31 E, Hirise Meadows', city: 'Hyderabad', state: 'Telangana', country: 'India', pin_code: '500090', name: 'Ops', phone: '9876543210', phone_verified: 1, status: 2 }] } }) };
+    if (u.includes('/v1/external/channels')) return { ok: true, status: 200, json: async () => ({ data: [{ id: 22202, name: 'THE MARSHANS Custom', type: 'CUSTOM', status: 1, company_id: 12694584 }] }) };
     if (u.includes('/v1/external/orders/create/adhoc')) {
       createOrderCalls += 1;
       return { ok: true, status: 200, json: async () => ({ order_id: 901122, shipment_id: 801122 }) };
@@ -1474,7 +1535,7 @@ test('20. Shiprocket tracking webhook updates In Transit, Out for Delivery, Deli
     const q = String(sql);
     if (q.includes('FROM INFORMATION_SCHEMA.COLUMNS')) return [[{ COLUMN_NAME: 'shiprocket_status' }]];
     if (q.includes('FROM orders')) {
-      return [[{ id: 88, order_number: 'MRSH-WH-88', store_id: 2, customer_email: 'rahul@gmail.com', customer_name: 'Rahul', customer_phone: '9876543210', shipping_address: '{}' }]];
+      return [[{ id: 88, order_number: 'MRSH-WH-88', store_id: 2, shiprocket_order_id: '5500', awb_code: 'AWB88', customer_email: 'rahul@gmail.com', customer_name: 'Rahul', customer_phone: '9876543210', shipping_address: '{}' }]];
     }
     if (q.startsWith('UPDATE orders')) { updates.push({ q, params }); return [{ affectedRows: 1 }]; }
     return [{ affectedRows: 1 }];
@@ -1706,16 +1767,22 @@ test('24. Regression: custom_forge_order_status_history uses real column "note" 
   };
 
   // A. Dispatch history (syncOrderToShiprocket for Custom Forge)
+  process.env.MARSHANS_SHIPROCKET_COMPANY_ID = '12694584';
+  process.env.MARSHANS_SHIPROCKET_CHANNEL_ID = '22202';
   global.fetch = async (url) => {
     const u = String(url);
-    if (u.includes('/v1/external/auth/login')) return { ok: true, status: 200, json: async () => ({ token: 'tok_cf' }) };
+    if (u.includes('/v1/external/auth/login')) return { ok: true, status: 200, json: async () => ({ token: 'tok_cf', company_id: 12694584 }) };
+    if (u.includes('/v1/external/settings/company/pickup')) return { ok: true, status: 200, json: async () => ({ data: { shipping_address: [{ id: 101, company_id: 12694584, pickup_location: 'Primary', address: 'Villa No. 31 E, Hirise Meadows', city: 'Hyderabad', state: 'Telangana', country: 'India', pin_code: '500090', name: 'Ops', phone: '9876543210', phone_verified: 1, status: 2 }] } }) };
+    if (u.includes('/v1/external/channels')) return { ok: true, status: 200, json: async () => ({ data: [{ id: 22202, name: 'THE MARSHANS Custom', type: 'CUSTOM', status: 1, company_id: 12694584 }] }) };
     if (u.includes('/v1/external/orders/create/adhoc')) return { ok: true, status: 200, json: async () => ({ order_id: 778899, shipment_id: 668899 }) };
     if (u.includes('/v1/payments/pay_cf_909/refund')) return { ok: true, status: 200, json: async () => ({ id: 'rfnd_cf_909', amount: 377900, status: 'processed' }) };
     if (u.includes('/v1/external/orders/cancel')) return { ok: true, status: 200, json: async () => ({ message: 'Cancelled' }) };
     return { ok: true, status: 200, json: async () => ({}) };
   };
 
-  pool.execute = async (sql) => {
+  let cfLinkedOrderId = null;
+  let cfLinkedAwb = null;
+  pool.execute = async (sql, params = []) => {
     const q = String(sql);
     assertRealNoteSchema(q);
     if (q.includes('INFORMATION_SCHEMA.TABLES')) {
@@ -1745,7 +1812,8 @@ test('24. Regression: custom_forge_order_status_history uses real column "note" 
         payment_method: 'ONLINE',
         payment_status: 'paid',
         production_status: 'ready_to_ship',
-        shiprocket_order_id: null,
+        shiprocket_order_id: cfLinkedOrderId,
+        awb_code: cfLinkedAwb,
         ready_to_ship_approved: 1,
         ready_to_ship_approved_by: 'ops@themarshans.shop',
         qc_passed: 1,
@@ -1754,6 +1822,11 @@ test('24. Regression: custom_forge_order_status_history uses real column "note" 
         verified_weight_grams: 1000,
         verified_dimensions_cm: JSON.stringify({ length: 22, breadth: 20, height: 22 })
       }]];
+    }
+    if (q.startsWith('UPDATE custom_forge_orders') && q.includes('shiprocket_order_id = ?')) {
+      cfLinkedOrderId = params[0] || cfLinkedOrderId;
+      cfLinkedAwb = 'AWB-CF-808';
+      return [{ affectedRows: 1 }];
     }
     if (q.includes('FROM custom_forge_order_items')) {
       return [[{ product_name_snapshot: 'Lady Justice', variant_sku_snapshot: 'MRSH-CF-LJ-1FT', unit_price: 369900, quantity: 1 }]];
@@ -1995,6 +2068,8 @@ test('26. Complete address transfer audit (Rahul synthetic data): Magic Checkout
   process.env.MARSHANS_SHIPROCKET_PASSWORD = 'secret-password';
   process.env.MARSHANS_SHIPROCKET_PICKUP_PINCODE = '500090';
   process.env.MARSHANS_SHIPROCKET_PICKUP_LOCATION = 'The Marshans';
+  process.env.MARSHANS_SHIPROCKET_COMPANY_ID = '12694584';
+  process.env.MARSHANS_SHIPROCKET_CHANNEL_ID = '22202';
   process.env.MARSHANS_RAZORPAY_KEY_ID = 'rzp_test_marshans';
   process.env.MARSHANS_RAZORPAY_KEY_SECRET = 'secret_marshans_key';
   shiprocketService.clearCaches();
@@ -2071,7 +2146,29 @@ test('26. Complete address transfer audit (Rahul synthetic data): Magic Checkout
 
   global.fetch = async (url, opts = {}) => {
     const u = String(url);
-    if (u.includes('/v1/external/auth/login')) return { ok: true, status: 200, json: async () => ({ token: 'tok-sr-audit' }) };
+    if (u.includes('/v1/external/auth/login')) return { ok: true, status: 200, json: async () => ({ token: 'tok-sr-audit', company_id: 12694584 }) };
+    if (u.includes('/v1/external/settings/company/pickup')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          data: {
+            shipping_address: [
+              { id: 102, company_id: 12694584, pickup_location: 'The Marshans', address: 'Villa No. 31 E, Hirise Meadows', city: 'Hyderabad', state: 'Telangana', country: 'India', pin_code: '500090', name: 'Ops', phone: '9876543210', phone_verified: 1, status: 2 }
+            ]
+          }
+        })
+      };
+    }
+    if (u.includes('/v1/external/channels')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          data: [{ id: 22202, name: 'THE MARSHANS Custom', type: 'CUSTOM', status: 1, company_id: 12694584 }]
+        })
+      };
+    }
     if (u.includes('/v1/external/courier/serviceability')) {
       return {
         ok: true,

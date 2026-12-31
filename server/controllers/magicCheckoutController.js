@@ -303,14 +303,32 @@ const magicShippingInfoHandler = async (req, res, next) => {
  * POST /api/shiprocket/webhook         (Store 2: THE MARSHANS)
  * POST /api/shiprocket/chipakk-webhook (Store 1: CHIPAKK)
  */
+const respondWebhookOutcome = (res, result) => {
+  if (result?.quarantined || result?.rejected) {
+    return res.status(422).json({ success: false, ...result });
+  }
+  return res.status(200).json({ success: true, ...result });
+};
+
+const respondWebhookError = (res, next, err) => {
+  if (err?.statusCode) {
+    return res.status(err.statusCode).json({
+      success: false,
+      error: err.message,
+      ...(err.code ? { code: err.code } : {}),
+      ...(err.quarantined ? { quarantined: true } : {})
+    });
+  }
+  return next(err);
+};
+
 const shiprocketWebhookHandler = async (req, res, next) => {
   try {
     const headerToken = req.headers['x-api-key'] || req.headers['x-shiprocket-signature'] || '';
     const result = await magicCheckoutService.handleShiprocketWebhook(req.body || {}, String(headerToken), 2);
-    return res.status(200).json({ success: true, ...result });
+    return respondWebhookOutcome(res, result);
   } catch (err) {
-    if (err.statusCode) return res.status(err.statusCode).json({ success: false, error: err.message });
-    return next(err);
+    return respondWebhookError(res, next, err);
   }
 };
 
@@ -318,10 +336,23 @@ const chipakkShiprocketWebhookHandler = async (req, res, next) => {
   try {
     const headerToken = req.headers['x-api-key'] || req.headers['x-shiprocket-signature'] || '';
     const result = await magicCheckoutService.handleShiprocketWebhook(req.body || {}, String(headerToken), 1);
-    return res.status(200).json({ success: true, ...result });
+    return respondWebhookOutcome(res, result);
   } catch (err) {
-    if (err.statusCode) return res.status(err.statusCode).json({ success: false, error: err.message });
-    return next(err);
+    return respondWebhookError(res, next, err);
+  }
+};
+
+/**
+ * Neutral Inbound Logistics Tracking Webhook (Store-isolated across Store 1 & Store 2)
+ * POST /api/logistics/webhook
+ */
+const neutralLogisticsWebhookHandler = async (req, res, next) => {
+  try {
+    const headerToken = req.headers['x-api-key'] || req.headers['x-shiprocket-signature'] || '';
+    const result = await magicCheckoutService.handleNeutralLogisticsWebhook(req.body || {}, String(headerToken));
+    return respondWebhookOutcome(res, result);
+  } catch (err) {
+    return respondWebhookError(res, next, err);
   }
 };
 
@@ -485,5 +516,6 @@ module.exports = {
   magicApplyPromotionHandler,
   magicShippingInfoHandler,
   shiprocketWebhookHandler,
-  chipakkShiprocketWebhookHandler
+  chipakkShiprocketWebhookHandler,
+  neutralLogisticsWebhookHandler
 };

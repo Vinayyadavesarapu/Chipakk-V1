@@ -1013,7 +1013,8 @@ test('Store 2 WhatsApp Tracking Safety & Lifecycle Regression Suite', async (t) 
       { order_id: 881060, channel_order_id: 'MRSH-2026-1060', awb: 'SR106000', courier_name: 'Delhivery', current_status: 'IN TRANSIT' },
       'sr-wh-secret-test'
     );
-    assert.equal(whOut.updated, true);
+    assert.equal(whOut.updated, false);
+    assert.equal(whOut.stale_downgrade_blocked, true);
     await new Promise((r) => setTimeout(r, 25));
     assert.equal(harness.state.orders.get(1060).fulfillment_status, 'DELIVERED');
     assert.equal(sentPayloads.length, beforeCount);

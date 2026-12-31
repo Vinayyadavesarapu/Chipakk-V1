@@ -29,6 +29,12 @@ test('THE MARSHANS & CHIPAKK — Phase B Shipping Safety & Quote Accuracy Suite'
     delete process.env.MARSHANS_SHIPROCKET_AUTO_CREATE_CF;
     delete process.env.MARSHANS_SHIPROCKET_REQUIRE_VERIFIED_PICKUP;
     delete process.env.MARSHANS_SHIPROCKET_PICKUP_LOCATION;
+    delete process.env.MARSHANS_SHIPROCKET_PICKUP_ID;
+    delete process.env.MARSHANS_SHIPROCKET_PICKUP_ADDRESS;
+    delete process.env.MARSHANS_SHIPROCKET_COMPANY_ID;
+    delete process.env.MARSHANS_SHIPROCKET_CHANNEL_ID;
+    delete process.env.MARSHANS_SHIPROCKET_API_ONLY_PICKUP_ALLOWED;
+    delete process.env.MARSHANS_SHIPROCKET_REQUIRE_PICKUP_OTP;
     process.env.MARSHANS_SHIPROCKET_PICKUP_LOCATION = 'Primary';
     process.env.MARSHANS_COD_ENABLED = 'true';
     process.env.MARSHANS_COD_MAX_AMOUNT_RUPEES = '10000';
@@ -207,13 +213,40 @@ test('THE MARSHANS & CHIPAKK — Phase B Shipping Safety & Quote Accuracy Suite'
     let pickupVerifiedFlag = 1;
     shiprocketService.setShiprocketTransportForTest(async (url) => {
       const u = String(url);
-      if (u.includes('/v1/external/auth/login')) return { ok: true, status: 200, json: async () => ({ token: 'tok_elig' }) };
+      if (u.includes('/v1/external/auth/login')) return { ok: true, status: 200, json: async () => ({ token: 'tok_elig', company_id: 12694584 }) };
       if (u.includes('/v1/external/settings/company/pickup')) {
         return {
           ok: true,
           status: 200,
           json: async () => ({
-            data: { shipping_address: [{ pickup_location: 'Primary', phone_verified: pickupVerifiedFlag, status: 1 }] }
+            data: {
+              shipping_address: [
+                {
+                  id: 178820728,
+                  company_id: 12694584,
+                  pickup_location: 'Primary',
+                  address: 'Villa No. 31 E, Hirise Meadows',
+                  address_2: 'Mallampet, Bachupally',
+                  city: 'Hyderabad',
+                  state: 'Telangana',
+                  country: 'India',
+                  pin_code: '500090',
+                  name: 'Marshans Warehouse',
+                  phone: '9876543210',
+                  phone_verified: pickupVerifiedFlag,
+                  status: 2
+                }
+              ]
+            }
+          })
+        };
+      }
+      if (u.includes('/v1/external/channels')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            data: [{ id: 22202, name: 'THE MARSHANS Custom', type: 'CUSTOM', status: 1, company_id: 12694584 }]
           })
         };
       }
@@ -283,6 +316,11 @@ test('THE MARSHANS & CHIPAKK — Phase B Shipping Safety & Quote Accuracy Suite'
 
   await t.test('4. Concurrency claim & ambiguous timeout trigger SYNC_UNCERTAIN + remote reconciliation without duplicates', async () => {
     resetEnv();
+    process.env.MARSHANS_SHIPROCKET_API_ONLY_PICKUP_ALLOWED = 'true';
+    process.env.MARSHANS_SHIPROCKET_PICKUP_ID = '178820728';
+    process.env.MARSHANS_SHIPROCKET_PICKUP_ADDRESS = 'Villa No. 31 E, Hirise Meadows, Mallampet, Bachupally, Hyderabad, Telangana India PIN 500090';
+    process.env.MARSHANS_SHIPROCKET_COMPANY_ID = '12694584';
+    process.env.MARSHANS_SHIPROCKET_CHANNEL_ID = '22202';
     const ord = {
       id: 201,
       store_id: 2,
@@ -319,9 +357,42 @@ test('THE MARSHANS & CHIPAKK — Phase B Shipping Safety & Quote Accuracy Suite'
     let adhocMode = 'timeout';
     shiprocketService.setShiprocketTransportForTest(async (url) => {
       const u = String(url);
-      if (u.includes('/v1/external/auth/login')) return { ok: true, status: 200, json: async () => ({ token: 'tok_race' }) };
+      if (u.includes('/v1/external/auth/login')) return { ok: true, status: 200, json: async () => ({ token: 'tok_race', company_id: 12694584 }) };
       if (u.includes('/v1/external/settings/company/pickup')) {
-        return { ok: true, status: 200, json: async () => ({ data: { shipping_address: [{ pickup_location: 'Primary', phone_verified: 1, status: 1 }] } }) };
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            data: {
+              shipping_address: [
+                {
+                  id: 178820728,
+                  company_id: 12694584,
+                  pickup_location: 'Primary',
+                  address: 'Villa No. 31 E, Hirise Meadows',
+                  address_2: 'Mallampet, Bachupally',
+                  city: 'Hyderabad',
+                  state: 'Telangana',
+                  country: 'India',
+                  pin_code: '500090',
+                  name: 'Marshans Warehouse',
+                  phone: '9876543210',
+                  phone_verified: 0,
+                  status: 2
+                }
+              ]
+            }
+          })
+        };
+      }
+      if (u.includes('/v1/external/channels')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            data: [{ id: 22202, name: 'THE MARSHANS Custom', type: 'CUSTOM', status: 1, company_id: 12694584 }]
+          })
+        };
       }
       if (u.includes('/v1/external/orders/create/adhoc')) {
         adhocCalls++;
@@ -340,6 +411,8 @@ test('THE MARSHANS & CHIPAKK — Phase B Shipping Safety & Quote Accuracy Suite'
           json: async () => ({
             data: [{
               id: 88111,
+              channel_id: 22202,
+              company_id: 12694584,
               channel_order_id: 'MRSH-RACE-201',
               shipments: [{ id: 88222, awb: 'AWBRECON88', courier: 'Delhivery Air' }]
             }]
@@ -412,6 +485,8 @@ test('THE MARSHANS & CHIPAKK — Phase B Shipping Safety & Quote Accuracy Suite'
       customer_name: 'Buyer',
       customer_phone: '9876543210',
       shipping_address: JSON.stringify({ name: 'Buyer', phone: '9876543210' }),
+      shiprocket_order_id: '77701',
+      awb_code: 'AWB301',
       current_fulfillment_status: 'DELIVERED',
       shiprocket_status: 'DELIVERED'
     };
@@ -448,8 +523,9 @@ test('THE MARSHANS & CHIPAKK — Phase B Shipping Safety & Quote Accuracy Suite'
 
     const w1 = await magicCheckoutService.handleShiprocketWebhook(payload, process.env.MARSHANS_SHIPROCKET_WEBHOOK_SECRET);
     const w2 = await magicCheckoutService.handleShiprocketWebhook(payload, process.env.MARSHANS_SHIPROCKET_WEBHOOK_SECRET);
-    assert.equal(w1.updated, true);
-    assert.equal(w2.duplicate, true);
-    assert.equal(histRows.length, 1, 'Duplicate Shiprocket webhook must produce strictly 1 history row');
+    assert.equal(w1.updated, false);
+    assert.equal(w1.stale_downgrade_blocked, true);
+    assert.equal(w2.stale_downgrade_blocked, true);
+    assert.equal(histRows.length, 0, 'Stale Shiprocket downgrade must NOT write history milestones');
   });
 });

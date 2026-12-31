@@ -17,12 +17,14 @@ const {
   magicApplyPromotionHandler,
   magicShippingInfoHandler,
   shiprocketWebhookHandler,
-  chipakkShiprocketWebhookHandler
+  chipakkShiprocketWebhookHandler,
+  neutralLogisticsWebhookHandler
 } = require('../controllers/magicCheckoutController');
 
 const marshansRouter = express.Router();
 const razorpayMagicRouter = express.Router();
 const shiprocketRouter = express.Router();
+const logisticsWebhookRouter = express.Router();
 
 /**
  * Optional Firebase authentication middleware for routes that support BOTH
@@ -102,9 +104,13 @@ shiprocketRouter.post('/webhook', shiprocketWebhookHandler);
 shiprocketRouter.post('/chipakk-webhook', chipakkShiprocketWebhookHandler);
 shiprocketRouter.post('/webhook/chipakk', chipakkShiprocketWebhookHandler);
 
+// Neutral Logistics Webhook (/api/logistics/webhook) for shared/per-store carrier integrations
+logisticsWebhookRouter.post('/webhook', neutralLogisticsWebhookHandler);
+
 module.exports = {
   marshansRouter,
   razorpayMagicRouter,
   shiprocketRouter,
+  logisticsWebhookRouter,
   optionalFirebaseAuth
 };

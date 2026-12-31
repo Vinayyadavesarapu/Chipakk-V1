@@ -61,9 +61,9 @@ function isAutoFulfillEnabled(storeId) {
   return String(process.env.MARSHANS_SHIPROCKET_AUTO_FULFILL_ON_RTS || 'false').toLowerCase() === 'true';
 }
 
-async function checkTableExists(tableName) {
+async function checkTableExists(tableName, dbConn = pool) {
   try {
-    const [rows] = await pool.execute(
+    const [rows] = await dbConn.execute(
       `SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES
        WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? LIMIT 1`,
       [tableName]
@@ -88,8 +88,13 @@ async function tableHasColumns(tableName, cols = []) {
     for (const c of cols) {
       result[c] = present.has(String(c).toLowerCase());
     }
-  } catch (_) {
-    // Fail closed with false flags
+  } catch (err) {
+    const rootCode = err?.causeCode || err?.code || err?.errors?.[0]?.code || '';
+    const dbMissingInUnitTest = process.env.NODE_ENV !== 'production' &&
+      ['ECONNREFUSED', 'ER_ACCESS_DENIED_ERROR', 'ENOTFOUND'].includes(rootCode);
+    if (!dbMissingInUnitTest) {
+      throw err;
+    }
   }
   return result;
 }
@@ -235,14 +240,49 @@ function validateOrderReadinessStrict(ord, { storeId, isCustomForge = false, req
 /**
  * Store Logistics Settings (per-store isolated settings; insurance & Smart Orders locked OFF)
  */
-const getStoreLogisticsSettings = async (storeId) => {
+const SHIPMENT_MONOTONIC_CASE_SQL = `(CASE UPPER(COALESCE(shipment_status, ''))
+  WHEN 'NEW' THEN 1
+  WHEN 'AWB_ASSIGNED' THEN 2
+  WHEN 'LABEL_GENERATED' THEN 2
+  WHEN 'PICKUP_SCHEDULED' THEN 3
+  WHEN 'SHIPPED' THEN 4
+  WHEN 'IN_TRANSIT' THEN 4
+  WHEN 'DELIVERY_FAILED' THEN 5
+  WHEN 'OUT_FOR_DELIVERY' THEN 5
+  WHEN 'DELIVERED' THEN 6
+  WHEN 'RTO_INITIATED' THEN 6
+  WHEN 'RTO_DELIVERED' THEN 7
+  WHEN 'CANCELLED' THEN 7
+  ELSE 0
+END)`;
+
+const normalizeAddrForCompare = (val) => String(val || '')
+  .toLowerCase()
+  .replace(/\bpin\s*code\b/g, ' ')
+  .replace(/\bpincode\b/g, ' ')
+  .replace(/\bpin\b/g, ' ')
+  .replace(/[^a-z0-9]+/g, ' ')
+  .trim();
+
+const getEffectiveStoreLogisticsSettings = async (storeId, { strict = false } = {}) => {
   const sId = normalizeStoreId(storeId);
   const srCfg = shiprocketService.getShiprocketConfig(sId);
+  const prefix = sId === 1 ? 'CHIPAKK_SHIPROCKET' : 'MARSHANS_SHIPROCKET';
+  const envApiOnlyRaw = process.env[`${prefix}_API_ONLY_PICKUP_ALLOWED`];
+  const envApiOnlyExplicit = envApiOnlyRaw !== undefined && String(envApiOnlyRaw).trim() !== '';
+  const envApiOnlyVal = envApiOnlyExplicit ? shiprocketService.parseStrictBoolean(envApiOnlyRaw) : null;
+
   const defaults = {
     store_id: sId,
     primary_provider: 'shiprocket',
     pickup_location_name: srCfg.pickupLocation || 'Primary',
+    pickup_location_id: srCfg.pickupLocationId || null,
+    pickup_address: srCfg.pickupAddress || null,
     pickup_pincode: srCfg.pickupPincode || '500090',
+    api_only_pickup_allowed: shiprocketService.parseStrictBoolean(srCfg.apiOnlyPickupAllowed),
+    shiprocket_company_id: srCfg.companyId || null,
+    shiprocket_channel_id: srCfg.channelId || null,
+    brand_name: srCfg.brandName || (sId === 1 ? 'CHIPAKK' : 'THE MARSHANS'),
     pickup_cutoff_ist: '14:00:00',
     same_day_pickup_assumed: 0,
     courier_selection_mode: 'cheapest_eligible',
@@ -253,19 +293,136 @@ const getStoreLogisticsSettings = async (storeId) => {
     shiprocket_enabled: srCfg.enabled,
     shiprocket_configured: srCfg.configured,
     shiprocket_missing: srCfg.missing,
-    auto_fulfill_on_rts: isAutoFulfillEnabled(sId)
+    auto_fulfill_on_rts: isAutoFulfillEnabled(sId),
+    settings_conflicts: [],
+    settings_conflict: null,
+    db_row_present: false,
+    table_available: false
   };
 
-  if (!(await checkTableExists('store_logistics_settings'))) {
+  let tableExists = false;
+  try {
+    const [tRows] = await pool.execute(
+      `SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES
+       WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'store_logistics_settings' LIMIT 1`
+    );
+    tableExists = Array.isArray(tRows) && tRows.some((t) => String(t?.TABLE_NAME || '').toLowerCase() === 'store_logistics_settings');
+  } catch (tblErr) {
+    if (strict) {
+      const err = new Error(`Failed reading store_logistics_settings metadata for Store ${sId}: ${tblErr.message || tblErr.code || 'unknown error'}`);
+      err.statusCode = 503;
+      err.code = 'LOGISTICS_SETTINGS_UNAVAILABLE';
+      err.causeCode = tblErr?.code || tblErr?.errors?.[0]?.code || null;
+      throw err;
+    }
     return defaults;
   }
 
-  const [rows] = await pool.execute(
-    'SELECT * FROM store_logistics_settings WHERE store_id = ? LIMIT 1',
-    [sId]
-  ).catch(() => [[]]);
-  if (!rows || !rows[0]) return defaults;
+  if (!tableExists) {
+    return defaults;
+  }
+
+  let rows = [];
+  try {
+    [rows] = await pool.execute(
+      'SELECT * FROM store_logistics_settings WHERE store_id = ? LIMIT 1',
+      [sId]
+    );
+  } catch (rowErr) {
+    if (strict) {
+      const err = new Error(`Failed querying store_logistics_settings for Store ${sId}: ${rowErr.message || rowErr.code || 'unknown error'}`);
+      err.statusCode = 503;
+      err.code = 'LOGISTICS_SETTINGS_UNAVAILABLE';
+      err.causeCode = rowErr?.code || rowErr?.errors?.[0]?.code || null;
+      throw err;
+    }
+    return { ...defaults, table_available: true };
+  }
+
+  if (!rows || !rows[0]) {
+    return { ...defaults, table_available: true };
+  }
+
   const r = rows[0];
+  const conflicts = [];
+
+  const envChanExplicit = process.env[`${prefix}_CHANNEL_ID`] !== undefined && String(process.env[`${prefix}_CHANNEL_ID`]).trim() !== '';
+  const dbChan = r.shiprocket_channel_id !== undefined && r.shiprocket_channel_id !== null && String(r.shiprocket_channel_id).trim() !== ''
+    ? Number(r.shiprocket_channel_id)
+    : null;
+  if (dbChan !== null && envChanExplicit && srCfg.channelId && dbChan !== Number(srCfg.channelId)) {
+    conflicts.push({
+      code: 'SHIPROCKET_CHANNEL_ID_CONFLICT',
+      field: 'shiprocket_channel_id',
+      message: `Store ${sId} DB shiprocket_channel_id (${dbChan}) disagrees with env ${prefix}_CHANNEL_ID (${srCfg.channelId}).`
+    });
+  }
+
+  const envCompExplicit = process.env[`${prefix}_COMPANY_ID`] !== undefined && String(process.env[`${prefix}_COMPANY_ID`]).trim() !== '';
+  const dbComp = r.shiprocket_company_id !== undefined && r.shiprocket_company_id !== null && String(r.shiprocket_company_id).trim() !== ''
+    ? Number(r.shiprocket_company_id)
+    : null;
+  if (dbComp !== null && envCompExplicit && srCfg.companyId && dbComp !== Number(srCfg.companyId)) {
+    conflicts.push({
+      code: 'SHIPROCKET_COMPANY_ID_CONFLICT',
+      field: 'shiprocket_company_id',
+      message: `Store ${sId} DB shiprocket_company_id (${dbComp}) disagrees with env ${prefix}_COMPANY_ID (${srCfg.companyId}).`
+    });
+  }
+
+  const envPickupIdExplicit = process.env[`${prefix}_PICKUP_ID`] !== undefined && String(process.env[`${prefix}_PICKUP_ID`]).trim() !== '';
+  const dbPickupId = r.pickup_location_id !== undefined && r.pickup_location_id !== null && String(r.pickup_location_id).trim() !== ''
+    ? Number(r.pickup_location_id)
+    : null;
+  if (dbPickupId !== null && envPickupIdExplicit && srCfg.pickupLocationId && dbPickupId !== Number(srCfg.pickupLocationId)) {
+    conflicts.push({
+      code: 'PICKUP_LOCATION_ID_CONFLICT',
+      field: 'pickup_location_id',
+      message: `Store ${sId} DB pickup_location_id (${dbPickupId}) disagrees with env ${prefix}_PICKUP_ID (${srCfg.pickupLocationId}).`
+    });
+  }
+
+  const envPickupAddrExplicit = Boolean(srCfg.pickupAddress);
+  const dbPickupAddr = r.pickup_address !== undefined && r.pickup_address !== null && String(r.pickup_address).trim() !== ''
+    ? String(r.pickup_address).trim()
+    : null;
+  if (dbPickupAddr && envPickupAddrExplicit && normalizeAddrForCompare(dbPickupAddr) !== normalizeAddrForCompare(srCfg.pickupAddress)) {
+    conflicts.push({
+      code: 'PICKUP_ADDRESS_CONFLICT',
+      field: 'pickup_address',
+      message: `Store ${sId} DB pickup_address disagrees with env ${prefix}_PICKUP_ADDRESS.`
+    });
+  }
+
+  const envPickupPinExplicit = Boolean(srCfg.pickupPincode);
+  const dbPickupPin = r.pickup_pincode !== undefined && r.pickup_pincode !== null && String(r.pickup_pincode).trim() !== ''
+    ? String(r.pickup_pincode).trim()
+    : null;
+  if (dbPickupPin && envPickupPinExplicit && dbPickupPin !== srCfg.pickupPincode) {
+    conflicts.push({
+      code: 'PICKUP_PINCODE_CONFLICT',
+      field: 'pickup_pincode',
+      message: `Store ${sId} DB pickup_pincode (${dbPickupPin}) disagrees with env ${prefix}_PICKUP_PINCODE (${srCfg.pickupPincode}).`
+    });
+  }
+
+  // Never OR DB false (0) with env true: explicit per-store opt-in + fail closed on disagreement
+  const dbHasApiOnly = r.api_only_pickup_allowed !== undefined && r.api_only_pickup_allowed !== null;
+  let resolvedApiOnly = defaults.api_only_pickup_allowed;
+  if (dbHasApiOnly) {
+    const dbApiOnlyVal = shiprocketService.parseStrictBoolean(r.api_only_pickup_allowed);
+    if (envApiOnlyExplicit && envApiOnlyVal !== dbApiOnlyVal) {
+      conflicts.push({
+        code: 'API_ONLY_PICKUP_SETTING_CONFLICT',
+        field: 'api_only_pickup_allowed',
+        message: `Store ${sId} DB api_only_pickup_allowed (${dbApiOnlyVal}) disagrees with env ${prefix}_API_ONLY_PICKUP_ALLOWED (${envApiOnlyVal}).`
+      });
+      resolvedApiOnly = false;
+    } else {
+      resolvedApiOnly = dbApiOnlyVal;
+    }
+  }
+
   const resolvedProvider = (r.primary_provider && String(r.primary_provider).toLowerCase() !== 'velocity')
     ? String(r.primary_provider).toLowerCase()
     : defaults.primary_provider;
@@ -273,7 +430,13 @@ const getStoreLogisticsSettings = async (storeId) => {
     ...defaults,
     primary_provider: resolvedProvider,
     pickup_location_name: r.pickup_location_name || defaults.pickup_location_name,
-    pickup_pincode: r.pickup_pincode || defaults.pickup_pincode,
+    pickup_location_id: dbPickupId !== null ? dbPickupId : defaults.pickup_location_id,
+    pickup_address: dbPickupAddr || defaults.pickup_address,
+    pickup_pincode: dbPickupPin || defaults.pickup_pincode,
+    api_only_pickup_allowed: resolvedApiOnly,
+    shiprocket_company_id: dbComp !== null ? dbComp : defaults.shiprocket_company_id,
+    shiprocket_channel_id: dbChan !== null ? dbChan : defaults.shiprocket_channel_id,
+    brand_name: r.brand_name || defaults.brand_name,
     pickup_cutoff_ist: String(r.pickup_cutoff_ist || '14:00:00'),
     same_day_pickup_assumed: 0,
     courier_selection_mode: r.courier_selection_mode || 'cheapest_eligible',
@@ -282,9 +445,15 @@ const getStoreLogisticsSettings = async (storeId) => {
     sculpture_insurance_enabled: 0,
     smart_orders_whatsapp_enabled: 0,
     updated_by: r.updated_by || null,
-    updated_at: r.updated_at || null
+    updated_at: r.updated_at || null,
+    settings_conflicts: conflicts,
+    settings_conflict: conflicts[0] || null,
+    db_row_present: true,
+    table_available: true
   };
 };
+
+const getStoreLogisticsSettings = async (storeId) => getEffectiveStoreLogisticsSettings(storeId, { strict: false });
 
 const updateStoreLogisticsSettings = async (storeId, updates = {}, adminUser = {}) => {
   const sId = normalizeStoreId(storeId);
@@ -310,6 +479,22 @@ const updateStoreLogisticsSettings = async (storeId, updates = {}, adminUser = {
     ? updates.courier_selection_mode
     : existing.courier_selection_mode;
   const pickupLoc = String(updates.pickup_location_name || existing.pickup_location_name || 'Primary').trim().slice(0, 120);
+  const pickupLocId = updates.pickup_location_id !== undefined
+    ? (parseInt(updates.pickup_location_id, 10) || null)
+    : existing.pickup_location_id;
+  const pickupAddr = updates.pickup_address !== undefined
+    ? (updates.pickup_address ? String(updates.pickup_address).trim().slice(0, 500) : null)
+    : existing.pickup_address;
+  const apiOnlyAllowed = updates.api_only_pickup_allowed !== undefined
+    ? shiprocketService.parseStrictBoolean(updates.api_only_pickup_allowed)
+    : shiprocketService.parseStrictBoolean(existing.api_only_pickup_allowed);
+  const companyId = updates.shiprocket_company_id !== undefined
+    ? (parseInt(updates.shiprocket_company_id, 10) || null)
+    : existing.shiprocket_company_id;
+  const channelId = updates.shiprocket_channel_id !== undefined
+    ? (parseInt(updates.shiprocket_channel_id, 10) || null)
+    : existing.shiprocket_channel_id;
+  const brandName = String(updates.brand_name || existing.brand_name || (sId === 1 ? 'CHIPAKK' : 'THE MARSHANS')).trim().slice(0, 120);
   const pickupPin = /^\d{6}$/.test(String(updates.pickup_pincode || '').trim())
     ? String(updates.pickup_pincode).trim()
     : existing.pickup_pincode;
@@ -324,12 +509,45 @@ const updateStoreLogisticsSettings = async (storeId, updates = {}, adminUser = {
     : existing.blocked_courier_ids;
   const actor = String(adminUser?.email || adminUser?.uid || 'Admin').slice(0, 255);
 
+  const extCols = await tableHasColumns('store_logistics_settings', [
+    'pickup_location_id', 'pickup_address', 'api_only_pickup_allowed',
+    'shiprocket_company_id', 'shiprocket_channel_id', 'brand_name'
+  ]);
+  const extraColNames = [];
+  const extraColPlaceholders = [];
+  const extraColUpdates = [];
+  const extraColValues = [];
+  if (extCols.pickup_location_id) {
+    extraColNames.push('pickup_location_id'); extraColPlaceholders.push('?');
+    extraColUpdates.push('pickup_location_id = VALUES(pickup_location_id)'); extraColValues.push(pickupLocId);
+  }
+  if (extCols.pickup_address) {
+    extraColNames.push('pickup_address'); extraColPlaceholders.push('?');
+    extraColUpdates.push('pickup_address = VALUES(pickup_address)'); extraColValues.push(pickupAddr);
+  }
+  if (extCols.api_only_pickup_allowed) {
+    extraColNames.push('api_only_pickup_allowed'); extraColPlaceholders.push('?');
+    extraColUpdates.push('api_only_pickup_allowed = VALUES(api_only_pickup_allowed)'); extraColValues.push(apiOnlyAllowed ? 1 : 0);
+  }
+  if (extCols.shiprocket_company_id) {
+    extraColNames.push('shiprocket_company_id'); extraColPlaceholders.push('?');
+    extraColUpdates.push('shiprocket_company_id = VALUES(shiprocket_company_id)'); extraColValues.push(companyId);
+  }
+  if (extCols.shiprocket_channel_id) {
+    extraColNames.push('shiprocket_channel_id'); extraColPlaceholders.push('?');
+    extraColUpdates.push('shiprocket_channel_id = VALUES(shiprocket_channel_id)'); extraColValues.push(channelId);
+  }
+  if (extCols.brand_name) {
+    extraColNames.push('brand_name'); extraColPlaceholders.push('?');
+    extraColUpdates.push('brand_name = VALUES(brand_name)'); extraColValues.push(brandName);
+  }
+
   await pool.execute(
     `INSERT INTO store_logistics_settings (
        store_id, primary_provider, pickup_location_name, pickup_pincode, pickup_cutoff_ist,
        same_day_pickup_assumed, courier_selection_mode, preferred_courier_ids, blocked_courier_ids,
-       sculpture_insurance_enabled, smart_orders_whatsapp_enabled, updated_by
-     ) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, 0, 0, ?)
+       sculpture_insurance_enabled, smart_orders_whatsapp_enabled, updated_by${extraColNames.length ? ', ' + extraColNames.join(', ') : ''}
+     ) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, 0, 0, ?${extraColPlaceholders.length ? ', ' + extraColPlaceholders.join(', ') : ''})
      ON DUPLICATE KEY UPDATE
        primary_provider = VALUES(primary_provider),
        pickup_location_name = VALUES(pickup_location_name),
@@ -342,8 +560,8 @@ const updateStoreLogisticsSettings = async (storeId, updates = {}, adminUser = {
        sculpture_insurance_enabled = 0,
        smart_orders_whatsapp_enabled = 0,
        updated_by = VALUES(updated_by),
-       updated_at = NOW()`,
-    [sId, provider, pickupLoc, pickupPin, cutoff, mode, JSON.stringify(prefIds), JSON.stringify(blkIds), actor]
+       updated_at = NOW()${extraColUpdates.length ? ', ' + extraColUpdates.join(', ') : ''}`,
+    [sId, provider, pickupLoc, pickupPin, cutoff, mode, JSON.stringify(prefIds), JSON.stringify(blkIds), actor, ...extraColValues]
   );
 
   return getStoreLogisticsSettings(sId);
@@ -745,9 +963,18 @@ const approveReadyToShip = async ({
   };
 };
 
-async function recordException({ storeId, shipmentId = null, orderId, isCustomForge = false, orderNumber, awbCode = null, exceptionType, severity = 'warning', summary, metadata = null }) {
-  if (!(await checkTableExists('fulfillment_exceptions'))) return null;
-  const [res] = await pool.execute(
+async function recordException({ storeId, shipmentId = null, orderId, isCustomForge = false, orderNumber, awbCode = null, exceptionType, severity = 'warning', summary, metadata = null, txConn = null }) {
+  const db = txConn || pool;
+  if (!(await checkTableExists('fulfillment_exceptions', db))) {
+    if (txConn) {
+      const err = new Error('fulfillment_exceptions table is required inside transactional exception recording.');
+      err.statusCode = 503;
+      err.code = 'FULFILLMENT_EXCEPTIONS_TABLE_MISSING';
+      throw err;
+    }
+    return null;
+  }
+  const [res] = await db.execute(
     `INSERT INTO fulfillment_exceptions (
        store_id, shipment_id, order_id, is_custom_forge, order_number, awb_code,
        exception_type, severity, status, summary, metadata_json
@@ -820,11 +1047,271 @@ const recoverExpiredLeases = async (storeId = null) => {
 };
 
 /**
+ * Shared fail-closed validator for Shiprocket remote order reconciliation (worker + legacy paths).
+ * Requires unique order & shipment match, exact authenticated seller & channel ownership,
+ * strict agreement with any already-bound IDs/AWB, and rejects dummy AWBs or unapproved default 13324889.
+ */
+const validateAndExtractRemoteOrderMatch = ({
+  storeId,
+  remoteOrders = null,
+  remoteOrder = null,
+  expectedChannelOrderId,
+  expectedSellerId,
+  expectedChannelId,
+  peerChannelId = null,
+  boundSrOrderId = null,
+  boundSrShipmentId = null,
+  boundAwb = null,
+  persistedChannelId = null,
+  persistedCompanyId = null,
+  authenticatedSellerId = null
+}) => {
+  const sId = normalizeStoreId(storeId);
+  if (!expectedSellerId) {
+    return { ok: false, found: false, ambiguous: false, code: 'SELLER_COMPANY_ID_REQUIRED', reason: `Store ${sId} requires configured seller company_id before reconciliation.` };
+  }
+  if (!authenticatedSellerId) {
+    return { ok: false, found: false, ambiguous: false, code: 'SELLER_IDENTITY_UNAVAILABLE', reason: 'Authenticated Shiprocket seller company_id unavailable during reconciliation.' };
+  }
+  if (Number(authenticatedSellerId) !== Number(expectedSellerId)) {
+    return { ok: false, found: false, ambiguous: false, code: 'RECONCILE_SELLER_COMPANY_MISMATCH', reason: `Authenticated seller ${authenticatedSellerId} mismatches Store ${sId} expected seller ${expectedSellerId}.` };
+  }
+  if (persistedCompanyId && Number(persistedCompanyId) !== Number(expectedSellerId)) {
+    return { ok: false, found: false, ambiguous: false, code: 'RECONCILE_SELLER_COMPANY_MISMATCH', reason: `Persisted company_id ${persistedCompanyId} disagrees with Store ${sId} expected seller ${expectedSellerId}.` };
+  }
+  if (!expectedChannelId) {
+    return { ok: false, found: false, ambiguous: false, code: 'SHIPROCKET_CHANNEL_ID_REQUIRED', reason: `Store ${sId} requires explicit configured channel_id before reconciliation.` };
+  }
+
+  const targetNum = String(expectedChannelOrderId || '').trim();
+  let match = remoteOrder || null;
+  if (Array.isArray(remoteOrders)) {
+    const exactMatches = remoteOrders.filter(
+      (r) => String(r?.channel_order_id || '').trim() === targetNum
+    );
+    if (exactMatches.length === 0) {
+      return { ok: true, found: false, ambiguous: false };
+    }
+    if (exactMatches.length > 1) {
+      return {
+        ok: false,
+        found: false,
+        ambiguous: true,
+        code: 'RECONCILE_AMBIGUOUS_REMOTE_ORDERS',
+        reason: `Shiprocket search returned ${exactMatches.length} orders for ${targetNum}; refusing ambiguous reconciliation.`
+      };
+    }
+    match = exactMatches[0];
+  } else if (match) {
+    const matchOrderNum = String(match.channel_order_id || '').trim();
+    if (matchOrderNum && matchOrderNum !== targetNum) {
+      return {
+        ok: false,
+        found: false,
+        ambiguous: false,
+        code: 'RECONCILE_CONFLICTING_IDENTIFIERS',
+        reason: `Remote channel_order_id '${matchOrderNum}' mismatches expected '${targetNum}'.`
+      };
+    }
+  } else {
+    return { ok: true, found: false, ambiguous: false };
+  }
+
+  const remCompCheck = shiprocketService.parseStrictPositiveInt(match.company_id);
+  if (remCompCheck.provided) {
+    if (!remCompCheck.valid || remCompCheck.value !== Number(expectedSellerId)) {
+      return {
+        ok: false,
+        found: false,
+        ambiguous: false,
+        code: 'RECONCILE_SELLER_COMPANY_MISMATCH',
+        reason: `Remote Shiprocket company_id '${match.company_id}' does not match seller ${expectedSellerId}.`
+      };
+    }
+  }
+
+  const remChanCheck = shiprocketService.parseStrictPositiveInt(match.channel_id);
+  if (!remChanCheck.provided || !remChanCheck.valid) {
+    return {
+      ok: false,
+      found: false,
+      ambiguous: false,
+      code: 'RECONCILE_CHANNEL_UNVERIFIED',
+      reason: `Remote Shiprocket order lacks valid channel_id ('${match.channel_id ?? ''}'); refusing cross-channel adoption.`
+    };
+  }
+  const remChanId = remChanCheck.value;
+  if (peerChannelId && remChanId === Number(peerChannelId)) {
+    return {
+      ok: false,
+      found: false,
+      ambiguous: false,
+      code: 'RECONCILE_CROSS_STORE_CHANNEL',
+      reason: `Remote channel_id ${remChanId} belongs to the other store.`
+    };
+  }
+  if (remChanId === shiprocketService.HISTORICAL_DEFAULT_CHANNEL_ID) {
+    if (!(sId === 2 && persistedChannelId && Number(persistedChannelId) === shiprocketService.HISTORICAL_DEFAULT_CHANNEL_ID && boundSrOrderId)) {
+      return {
+        ok: false,
+        found: false,
+        ambiguous: false,
+        code: 'RECONCILE_LEGACY_DEFAULT_CHANNEL_FORBIDDEN',
+        reason: `Historical default channel ${remChanId} is rejected without exact pre-existing persisted linkage.`
+      };
+    }
+  } else if (remChanId !== Number(expectedChannelId)) {
+    return {
+      ok: false,
+      found: false,
+      ambiguous: false,
+      code: 'RECONCILE_CHANNEL_MISMATCH',
+      reason: `Remote channel_id ${remChanId} mismatches Store ${sId} channel ${expectedChannelId}.`
+    };
+  }
+  if (persistedChannelId && remChanId !== Number(persistedChannelId)) {
+    return {
+      ok: false,
+      found: false,
+      ambiguous: false,
+      code: 'RECONCILE_CHANNEL_MISMATCH',
+      reason: `Remote channel_id ${remChanId} mismatches persisted shipment channel ${persistedChannelId}.`
+    };
+  }
+
+  const srOrderCheck = shiprocketService.parseStrictPositiveInt(match.id !== undefined ? match.id : match.order_id);
+  if (!srOrderCheck.provided || !srOrderCheck.valid) {
+    return {
+      ok: false,
+      found: false,
+      ambiguous: true,
+      code: 'RECONCILE_INVALID_ORDER_ID',
+      reason: 'Remote Shiprocket order returned invalid or missing order_id.'
+    };
+  }
+  const remSrOrderId = srOrderCheck.value;
+  if (boundSrOrderId && Number(boundSrOrderId) !== remSrOrderId) {
+    return {
+      ok: false,
+      found: false,
+      ambiguous: false,
+      code: 'RECONCILE_CONFLICTING_IDENTIFIERS',
+      reason: `Remote Shiprocket order_id ${remSrOrderId} conflicts with bound order_id ${boundSrOrderId}.`
+    };
+  }
+
+  let selectedShip = match.shipment && typeof match.shipment === 'object' ? match.shipment : null;
+  if (Array.isArray(match.shipments)) {
+    if (match.shipments.length > 1) {
+      if (boundSrShipmentId) {
+        const matchedShips = match.shipments.filter((sh) => sh && Number(sh.id) === Number(boundSrShipmentId));
+        if (matchedShips.length !== 1) {
+          return {
+            ok: false,
+            found: false,
+            ambiguous: true,
+            code: 'RECONCILE_AMBIGUOUS_REMOTE_SHIPMENTS',
+            reason: `Remote order ${remSrOrderId} returned ${match.shipments.length} shipments and did not match bound shipment ${boundSrShipmentId}.`
+          };
+        }
+        selectedShip = matchedShips[0];
+      } else {
+        return {
+          ok: false,
+          found: false,
+          ambiguous: true,
+          code: 'RECONCILE_AMBIGUOUS_REMOTE_SHIPMENTS',
+          reason: `Remote order ${remSrOrderId} returned ${match.shipments.length} shipments for single parcel ${targetNum}.`
+        };
+      }
+    } else if (match.shipments.length === 1) {
+      selectedShip = match.shipments[0];
+    }
+  }
+
+  const rawShipId = selectedShip?.id !== undefined ? selectedShip.id : match.shipment_id;
+  const srShipCheck = shiprocketService.parseStrictPositiveInt(rawShipId);
+  if (srShipCheck.provided && !srShipCheck.valid) {
+    return {
+      ok: false,
+      found: false,
+      ambiguous: false,
+      code: 'RECONCILE_INVALID_SHIPMENT_ID',
+      reason: `Remote Shiprocket shipment_id '${rawShipId}' is malformed.`
+    };
+  }
+  const remSrShipId = srShipCheck.value;
+  if (boundSrShipmentId && remSrShipId && Number(boundSrShipmentId) !== remSrShipId) {
+    return {
+      ok: false,
+      found: false,
+      ambiguous: false,
+      code: 'RECONCILE_CONFLICTING_IDENTIFIERS',
+      reason: `Remote Shiprocket shipment_id ${remSrShipId} conflicts with bound shipment_id ${boundSrShipmentId}.`
+    };
+  }
+
+  const rawRemoteAwb = String(selectedShip?.awb || match.awb_code || '').trim();
+  if (rawRemoteAwb && shiprocketService.isDummyOrInvalidAwb(rawRemoteAwb)) {
+    return {
+      ok: false,
+      found: false,
+      ambiguous: false,
+      code: 'RECONCILE_DUMMY_AWB_REJECTED',
+      reason: `Remote Shiprocket order returned dummy/invalid AWB '${rawRemoteAwb}'.`
+    };
+  }
+  const remAwb = shiprocketService.sanitizeAwbCode(rawRemoteAwb) || null;
+  if (boundAwb && remAwb && String(boundAwb).trim() !== remAwb) {
+    return {
+      ok: false,
+      found: false,
+      ambiguous: false,
+      code: 'RECONCILE_CONFLICTING_IDENTIFIERS',
+      reason: `Remote AWB ${remAwb} conflicts with bound AWB ${boundAwb}.`
+    };
+  }
+
+  const courier = String(selectedShip?.courier || match.courier_name || '').trim() || null;
+  const pickupTok = String(selectedShip?.pickup_token_number || match.pickup_token_number || '').trim() || null;
+  const remoteStatusRaw = String(selectedShip?.status || match.current_status || match.status || '').trim();
+
+  return {
+    ok: true,
+    found: true,
+    ambiguous: false,
+    srOrderId: remSrOrderId,
+    srShipmentId: remSrShipId,
+    awbCode: remAwb,
+    courierName: courier,
+    pickupToken: pickupTok,
+    remoteStatusRaw,
+    channelId: remChanId,
+    companyId: remCompCheck.value || Number(expectedSellerId)
+  };
+};
+
+/**
  * Reconciles an 'uncertain' fulfillment job safely using read-only Shiprocket queries.
- * NEVER blindly retries an unverified external creation/AWB/pickup call.
+ * NEVER blindly retries an unverified external creation/AWB/pickup call, never regresses
+ * status, and persists verified identity atomically inside a fenced FOR UPDATE transaction.
  */
 const reconcileUncertainJob = async ({ storeId, jobId, confirmRetryIfAbsent = false } = {}) => {
   const sId = normalizeStoreId(storeId);
+  const peerId = sId === 1 ? 2 : 1;
+  const [settings, peerSettings] = await Promise.all([
+    getEffectiveStoreLogisticsSettings(sId, { strict: true }),
+    getEffectiveStoreLogisticsSettings(peerId, { strict: true })
+  ]);
+  if (settings.settings_conflict) {
+    return {
+      reconciled: false,
+      uncertain: true,
+      code: settings.settings_conflict.code || 'SETTINGS_CONFLICT',
+      reason: settings.settings_conflict.message || 'Conflicting logistics configuration blocked reconciliation.'
+    };
+  }
+
   const [jRows] = await pool.execute('SELECT * FROM fulfillment_jobs WHERE id = ? AND store_id = ? LIMIT 1', [jobId, sId]);
   const job = jRows?.[0];
   if (!job) {
@@ -840,65 +1327,256 @@ const reconcileUncertainJob = async ({ storeId, jobId, confirmRetryIfAbsent = fa
     throw err;
   }
 
-  // Query external order state
-  let remoteMatch = null;
+  const expectedSellerId = settings.shiprocket_company_id || null;
+  const expectedChannelId = settings.shiprocket_channel_id || null;
+  const peerChannelId = peerSettings.shiprocket_channel_id || null;
+  const snapshot = {
+    jobStatus: String(job.status || '').toLowerCase(),
+    attempts: Number(job.attempts || 0),
+    currentStep: job.current_step || null,
+    uncertainStep: job.uncertain_step || null,
+    srOrderId: shipment.shiprocket_order_id ? String(shipment.shiprocket_order_id) : null,
+    srShipmentId: shipment.shiprocket_shipment_id ? String(shipment.shiprocket_shipment_id) : null,
+    awbCode: shipment.awb_code ? String(shipment.awb_code).trim() : null,
+    pickupToken: shipment.pickup_token_number ? String(shipment.pickup_token_number).trim() : null,
+    labelUrl: shipment.label_url ? String(shipment.label_url).trim() : null,
+    shipmentStatus: String(shipment.shipment_status || '').toUpperCase(),
+    channelId: shipment.shiprocket_channel_id ? Number(shipment.shiprocket_channel_id) : null,
+    companyId: shipment.shiprocket_company_id ? Number(shipment.shiprocket_company_id) : null
+  };
+
+  let lookupPayload = null;
   if (shipment.shiprocket_order_id) {
     const byId = await shiprocketService.getShiprocketOrderById({ shiprocketOrderId: shipment.shiprocket_order_id, storeId: sId });
     if (byId.ambiguous || !byId.ok) {
-      return { reconciled: false, uncertain: true, reason: byId.error || 'Shiprocket order lookup failed.' };
+      return { reconciled: false, uncertain: true, code: 'RECONCILE_LOOKUP_FAILED', reason: byId.error || 'Shiprocket order lookup failed.' };
     }
-    remoteMatch = byId.order;
+    lookupPayload = validateAndExtractRemoteOrderMatch({
+      storeId: sId,
+      remoteOrder: byId.order,
+      expectedChannelOrderId: shipment.channel_order_id,
+      expectedSellerId,
+      expectedChannelId,
+      peerChannelId,
+      boundSrOrderId: shipment.shiprocket_order_id,
+      boundSrShipmentId: shipment.shiprocket_shipment_id,
+      boundAwb: shipment.awb_code,
+      persistedChannelId: shipment.shiprocket_channel_id,
+      persistedCompanyId: shipment.shiprocket_company_id,
+      authenticatedSellerId: byId.sellerCompanyId
+    });
   } else {
     const search = await shiprocketService.lookupOrdersBySearch({ searchQuery: shipment.channel_order_id, storeId: sId });
     if (search.ambiguous || !search.ok) {
-      return { reconciled: false, uncertain: true, reason: search.error || 'Shiprocket search lookup failed.' };
+      return { reconciled: false, uncertain: true, code: 'RECONCILE_LOOKUP_FAILED', reason: search.error || 'Shiprocket search lookup failed.' };
     }
-    remoteMatch = (search.orders || []).find(
-      (o) => String(o.channel_order_id || '').trim() === String(shipment.channel_order_id).trim()
-    ) || null;
+    lookupPayload = validateAndExtractRemoteOrderMatch({
+      storeId: sId,
+      remoteOrders: search.orders || [],
+      expectedChannelOrderId: shipment.channel_order_id,
+      expectedSellerId,
+      expectedChannelId,
+      peerChannelId,
+      boundSrOrderId: shipment.shiprocket_order_id,
+      boundSrShipmentId: shipment.shiprocket_shipment_id,
+      boundAwb: shipment.awb_code,
+      persistedChannelId: shipment.shiprocket_channel_id,
+      persistedCompanyId: shipment.shiprocket_company_id,
+      authenticatedSellerId: search.sellerCompanyId
+    });
   }
 
-  if (remoteMatch) {
-    const firstShip = Array.isArray(remoteMatch.shipments) ? remoteMatch.shipments[0] : (remoteMatch.shipment || {});
-    const srOrderId = String(remoteMatch.id || remoteMatch.order_id || shipment.shiprocket_order_id || '');
-    const srShipId = String(firstShip?.id || remoteMatch.shipment_id || shipment.shiprocket_shipment_id || '');
-    const awb = firstShip?.awb || remoteMatch.awb_code || shipment.awb_code || null;
-    const courier = firstShip?.courier || remoteMatch.courier_name || shipment.courier_name || null;
-    const pickupTok = firstShip?.pickup_token_number || remoteMatch.pickup_token_number || shipment.pickup_token_number || null;
+  if (!lookupPayload.ok) {
+    return {
+      reconciled: false,
+      uncertain: true,
+      code: lookupPayload.code || 'RECONCILE_VALIDATION_FAILED',
+      reason: lookupPayload.reason || 'Shiprocket reconciliation validation failed.'
+    };
+  }
 
-    let nextStep = 'assign_awb';
-    let shipStatus = 'NEW';
-    if (awb && pickupTok) {
-      nextStep = 'generate_manifest';
-      shipStatus = 'PICKUP_SCHEDULED';
-    } else if (awb) {
-      nextStep = 'generate_label';
-      shipStatus = 'AWB_ASSIGNED';
+  const assertLockedSnapshotUnchanged = (lockedJob, lockedShip) => {
+    if (!lockedJob || String(lockedJob.status || '').toLowerCase() !== 'uncertain') {
+      throw Object.assign(new Error('Reconciliation fence lost: fulfillment job is no longer in uncertain state.'), {
+        statusCode: 409,
+        code: 'RECONCILE_FENCE_LOST'
+      });
     }
+    if (
+      Number(lockedJob.attempts || 0) !== snapshot.attempts ||
+      (lockedJob.current_step || null) !== snapshot.currentStep ||
+      (lockedJob.uncertain_step || null) !== snapshot.uncertainStep
+    ) {
+      throw Object.assign(new Error('Reconciliation aborted: job state or attempts changed concurrently before lock.'), {
+        statusCode: 409,
+        code: 'RECONCILE_CONCURRENT_STATE_CHANGED'
+      });
+    }
+    if (!lockedShip) {
+      throw Object.assign(new Error('Reconciliation aborted: shipment record vanished under lock.'), {
+        statusCode: 409,
+        code: 'TARGET_SHIPMENT_VANISHED'
+      });
+    }
+    const curSrOrderId = lockedShip.shiprocket_order_id ? String(lockedShip.shiprocket_order_id) : null;
+    const curSrShipId = lockedShip.shiprocket_shipment_id ? String(lockedShip.shiprocket_shipment_id) : null;
+    const curAwb = lockedShip.awb_code ? String(lockedShip.awb_code).trim() : null;
+    const curPickup = lockedShip.pickup_token_number ? String(lockedShip.pickup_token_number).trim() : null;
+    const curLabel = lockedShip.label_url ? String(lockedShip.label_url).trim() : null;
+    const curStatus = String(lockedShip.shipment_status || '').toUpperCase();
+    const curChan = lockedShip.shiprocket_channel_id ? Number(lockedShip.shiprocket_channel_id) : null;
+    const curComp = lockedShip.shiprocket_company_id ? Number(lockedShip.shiprocket_company_id) : null;
+    if (
+      curSrOrderId !== snapshot.srOrderId ||
+      curSrShipId !== snapshot.srShipmentId ||
+      curAwb !== snapshot.awbCode ||
+      curPickup !== snapshot.pickupToken ||
+      curLabel !== snapshot.labelUrl ||
+      curStatus !== snapshot.shipmentStatus ||
+      curChan !== snapshot.channelId ||
+      curComp !== snapshot.companyId
+    ) {
+      throw Object.assign(
+        new Error('Reconciliation aborted: concurrent shipment state or identity mutation detected under lock.'),
+        { statusCode: 409, code: 'RECONCILE_CONCURRENT_STATE_CHANGED' }
+      );
+    }
+  };
 
-    await pool.execute(
-      `UPDATE fulfillment_shipments
-       SET shiprocket_order_id = COALESCE(NULLIF(?, ''), shiprocket_order_id),
-           shiprocket_shipment_id = COALESCE(NULLIF(?, ''), shiprocket_shipment_id),
-           awb_code = COALESCE(NULLIF(?, ''), awb_code),
-           courier_name = COALESCE(NULLIF(?, ''), courier_name),
-           pickup_token_number = COALESCE(NULLIF(?, ''), pickup_token_number),
-           shipment_status = ?, last_error = NULL
-       WHERE id = ?`,
-      [srOrderId, srShipId, awb, courier, pickupTok, shipStatus, shipment.id]
-    );
-    await pool.execute(
-      `UPDATE fulfillment_jobs
-       SET status = 'queued', current_step = ?, uncertain_step = NULL, lease_token = NULL, lease_expires_at = NULL, last_error = NULL
-       WHERE id = ?`,
-      [nextStep, job.id]
-    );
-    await pool.execute(
-      "UPDATE fulfillment_exceptions SET status = 'resolved', resolution_action = 'reconciled_remote_found', resolved_at = NOW() WHERE shipment_id = ? AND status = 'open'",
-      [shipment.id]
-    ).catch(() => {});
+  if (lookupPayload.found) {
+    const shipMetaCols = await tableHasColumns('fulfillment_shipments', ['shiprocket_channel_id', 'shiprocket_company_id', 'brand_name']);
+    const connection = await pool.getConnection();
+    try {
+      await connection.beginTransaction();
+      const [lockedJRows] = await connection.execute(
+        'SELECT id, status, attempts, current_step, uncertain_step FROM fulfillment_jobs WHERE id = ? AND store_id = ? LIMIT 1 FOR UPDATE',
+        [job.id, sId]
+      );
+      const [lockedSRows] = await connection.execute(
+        'SELECT * FROM fulfillment_shipments WHERE id = ? AND store_id = ? LIMIT 1 FOR UPDATE',
+        [shipment.id, sId]
+      );
+      const lockedJ = lockedJRows?.[0] || null;
+      const lockedS = lockedSRows?.[0] || null;
+      assertLockedSnapshotUnchanged(lockedJ, lockedS);
 
-    return { reconciled: true, found: true, next_step: nextStep, shiprocket_order_id: srOrderId, awb_code: awb };
+      // Recheck remote lookup against locked row identity & ownership before recomputing state
+      if (
+        (lockedS.shiprocket_order_id && String(lockedS.shiprocket_order_id) !== String(lookupPayload.srOrderId)) ||
+        (lockedS.shiprocket_shipment_id && lookupPayload.srShipmentId && String(lockedS.shiprocket_shipment_id) !== String(lookupPayload.srShipmentId)) ||
+        (lockedS.awb_code && lookupPayload.awbCode && String(lockedS.awb_code).trim() !== String(lookupPayload.awbCode).trim()) ||
+        (lockedS.shiprocket_channel_id && lookupPayload.channelId && Number(lockedS.shiprocket_channel_id) !== Number(lookupPayload.channelId)) ||
+        (lockedS.shiprocket_company_id && lookupPayload.companyId && Number(lockedS.shiprocket_company_id) !== Number(lookupPayload.companyId))
+      ) {
+        throw Object.assign(new Error('Reconciliation aborted: locked shipment identity conflicts with remote match.'), {
+          statusCode: 409,
+          code: 'RECONCILE_CONCURRENT_STATE_CHANGED'
+        });
+      }
+
+      const finalSrOrderId = String(lookupPayload.srOrderId);
+      const finalSrShipId = lookupPayload.srShipmentId
+        ? String(lookupPayload.srShipmentId)
+        : (lockedS.shiprocket_shipment_id ? String(lockedS.shiprocket_shipment_id) : null);
+      const finalAwb = lookupPayload.awbCode || lockedS.awb_code || null;
+      const finalCourier = lookupPayload.courierName || lockedS.courier_name || null;
+      const finalPickupTok = lookupPayload.pickupToken || lockedS.pickup_token_number || null;
+
+      const existingStatusUpper = String(lockedS.shipment_status || '').toUpperCase();
+      const existingRank = SHIPMENT_STAGE_RANK[existingStatusUpper] || 0;
+      const remoteNorm = lookupPayload.remoteStatusRaw
+        ? shiprocketService.normalizeShiprocketTrackingStatus(lookupPayload.remoteStatusRaw)
+        : null;
+      const remoteStateUpper = remoteNorm?.shippingState ? remoteNorm.shippingState.toUpperCase() : null;
+      const remoteRank = remoteStateUpper ? (SHIPMENT_STAGE_RANK[remoteStateUpper] || 0) : 0;
+
+      let candidateStatus = 'NEW';
+      if (finalAwb && finalPickupTok) candidateStatus = 'PICKUP_SCHEDULED';
+      else if (finalAwb && lockedS.label_url) candidateStatus = 'LABEL_GENERATED';
+      else if (finalAwb) candidateStatus = 'AWB_ASSIGNED';
+      if (remoteRank >= (SHIPMENT_STAGE_RANK[candidateStatus] || 0) && remoteStateUpper && SHIPMENT_STAGE_RANK[remoteStateUpper]) {
+        candidateStatus = remoteStateUpper;
+      }
+      const candidateRank = SHIPMENT_STAGE_RANK[candidateStatus] || 0;
+      const effectiveStatus = (existingRank > candidateRank && existingRank > 0) ? existingStatusUpper : candidateStatus;
+      const effectiveRank = Math.max(existingRank, candidateRank);
+
+      // Recompute monotonic next step from locked rows without repeating paid/mutating AWB or pickup
+      let nextStep = 'assign_awb';
+      let nextJobStatus = 'queued';
+      if (effectiveRank >= 4) {
+        nextStep = 'generate_manifest';
+        nextJobStatus = 'completed';
+      } else if (finalAwb && finalPickupTok) {
+        nextStep = 'generate_manifest';
+      } else if (finalAwb) {
+        nextStep = (lockedS.label_url || lockedJ.uncertain_step === 'request_pickup') ? 'request_pickup' : 'generate_label';
+      }
+
+      const shipSets = [
+        "shiprocket_order_id = COALESCE(NULLIF(?, ''), shiprocket_order_id)",
+        "shiprocket_shipment_id = COALESCE(NULLIF(?, ''), shiprocket_shipment_id)",
+        "awb_code = COALESCE(NULLIF(?, ''), awb_code)",
+        "courier_name = COALESCE(NULLIF(?, ''), courier_name)",
+        "pickup_token_number = COALESCE(NULLIF(?, ''), pickup_token_number)",
+        'shipment_status = ?',
+        'last_error = NULL'
+      ];
+      const shipParams = [finalSrOrderId, finalSrShipId || '', finalAwb || '', finalCourier || '', finalPickupTok || '', effectiveStatus];
+      if (shipMetaCols.shiprocket_company_id) {
+        shipSets.push('shiprocket_company_id = COALESCE(shiprocket_company_id, ?)');
+        shipParams.push(lookupPayload.companyId);
+      }
+      if (shipMetaCols.shiprocket_channel_id) {
+        shipSets.push('shiprocket_channel_id = COALESCE(shiprocket_channel_id, ?)');
+        shipParams.push(lookupPayload.channelId);
+      }
+      shipParams.push(shipment.id, sId);
+
+      const [sUpd] = await connection.execute(
+        `UPDATE fulfillment_shipments SET ${shipSets.join(', ')} WHERE id = ? AND store_id = ?`,
+        shipParams
+      );
+      if (Number(sUpd?.affectedRows || 0) !== 1) {
+        throw Object.assign(new Error('Failed updating fulfillment_shipments during reconciliation.'), { code: 'RECONCILE_PERSISTENCE_FAILED', statusCode: 500 });
+      }
+
+      const [jUpd] = await connection.execute(
+        `UPDATE fulfillment_jobs
+         SET status = ?, current_step = ?, uncertain_step = NULL, lease_token = NULL, lease_expires_at = NULL, last_error = NULL
+         WHERE id = ? AND store_id = ? AND status = 'uncertain'`,
+        [nextJobStatus, nextStep, job.id, sId]
+      );
+      if (Number(jUpd?.affectedRows || 0) !== 1) {
+        throw Object.assign(new Error('Failed updating fulfillment_jobs during fenced reconciliation.'), { code: 'RECONCILE_PERSISTENCE_FAILED', statusCode: 500 });
+      }
+
+      if (await checkTableExists('fulfillment_exceptions', connection)) {
+        await connection.execute(
+          "UPDATE fulfillment_exceptions SET status = 'resolved', resolution_action = 'reconciled_remote_found', resolved_at = NOW() WHERE shipment_id = ? AND status = 'open'",
+          [shipment.id]
+        );
+      }
+
+      await connection.commit();
+      return {
+        reconciled: true,
+        found: true,
+        job_status: nextJobStatus,
+        next_step: nextStep,
+        shipment_status: effectiveStatus,
+        shiprocket_order_id: finalSrOrderId,
+        shiprocket_shipment_id: finalSrShipId,
+        awb_code: finalAwb,
+        channel_id: lookupPayload.channelId,
+        company_id: lookupPayload.companyId
+      };
+    } catch (txErr) {
+      await connection.rollback().catch(() => {});
+      throw txErr;
+    } finally {
+      if (connection) connection.release();
+    }
   }
 
   // Absent remotely
@@ -911,23 +1589,67 @@ const reconcileUncertainJob = async ({ storeId, jobId, confirmRetryIfAbsent = fa
     };
   }
 
-  await pool.execute(
-    `UPDATE fulfillment_jobs
-     SET status = 'queued', current_step = COALESCE(uncertain_step, current_step), uncertain_step = NULL,
-         lease_token = NULL, lease_expires_at = NULL, last_error = 'Confirmed absent remotely; re-queued safely.'
-     WHERE id = ?`,
-    [job.id]
-  );
-  await pool.execute(
-    "UPDATE fulfillment_shipments SET shipment_status = 'APPROVED_PENDING_CREATE', last_error = NULL WHERE id = ?",
-    [shipment.id]
-  );
-  await pool.execute(
-    "UPDATE fulfillment_exceptions SET status = 'resolved', resolution_action = 'reconciled_absent_requeued', resolved_at = NOW() WHERE shipment_id = ? AND status = 'open'",
-    [shipment.id]
-  ).catch(() => {});
+  const connection = await pool.getConnection();
+  try {
+    await connection.beginTransaction();
+    const [lockedJRows] = await connection.execute(
+      'SELECT id, status, attempts, current_step, uncertain_step FROM fulfillment_jobs WHERE id = ? AND store_id = ? LIMIT 1 FOR UPDATE',
+      [job.id, sId]
+    );
+    const [lockedSRows] = await connection.execute(
+      'SELECT * FROM fulfillment_shipments WHERE id = ? AND store_id = ? LIMIT 1 FOR UPDATE',
+      [shipment.id, sId]
+    );
+    const lockedJ = lockedJRows?.[0] || null;
+    const lockedS = lockedSRows?.[0] || null;
+    assertLockedSnapshotUnchanged(lockedJ, lockedS);
 
-  return { reconciled: true, found: false, ready_to_retry: true, next_step: job.uncertain_step || job.current_step };
+    const existingStatusUpper = String(lockedS.shipment_status || '').toUpperCase();
+    const existingRank = SHIPMENT_STAGE_RANK[existingStatusUpper] || 0;
+    if (
+      existingRank > 0 ||
+      lockedS.shiprocket_order_id ||
+      lockedS.shiprocket_shipment_id ||
+      lockedS.awb_code ||
+      lockedS.pickup_token_number
+    ) {
+      throw Object.assign(
+        new Error('Reconciliation aborted: cannot re-queue absent job because locked shipment already has bound identifiers or advanced stage.'),
+        { statusCode: 409, code: 'RECONCILE_CONCURRENT_STATE_CHANGED' }
+      );
+    }
+
+    const nextAbsentStep = lockedJ.uncertain_step || lockedJ.current_step;
+    const [jUpd] = await connection.execute(
+      `UPDATE fulfillment_jobs
+       SET status = 'queued', current_step = COALESCE(uncertain_step, current_step), uncertain_step = NULL,
+           lease_token = NULL, lease_expires_at = NULL, last_error = 'Confirmed absent remotely; re-queued safely.'
+       WHERE id = ? AND store_id = ? AND status = 'uncertain'`,
+      [job.id, sId]
+    );
+    if (Number(jUpd?.affectedRows || 0) !== 1) {
+      throw Object.assign(new Error('Reconciliation fence lost while re-queuing absent job.'), { code: 'RECONCILE_FENCE_LOST', statusCode: 409 });
+    }
+    if (existingRank === 0 || existingStatusUpper === 'SYNC_UNCERTAIN') {
+      await connection.execute(
+        "UPDATE fulfillment_shipments SET shipment_status = 'APPROVED_PENDING_CREATE', last_error = NULL WHERE id = ? AND store_id = ?",
+        [shipment.id, sId]
+      );
+    }
+    if (await checkTableExists('fulfillment_exceptions', connection)) {
+      await connection.execute(
+        "UPDATE fulfillment_exceptions SET status = 'resolved', resolution_action = 'reconciled_absent_requeued', resolved_at = NOW() WHERE shipment_id = ? AND status = 'open'",
+        [shipment.id]
+      );
+    }
+    await connection.commit();
+    return { reconciled: true, found: false, ready_to_retry: true, next_step: nextAbsentStep };
+  } catch (txErr) {
+    await connection.rollback().catch(() => {});
+    throw txErr;
+  } finally {
+    if (connection) connection.release();
+  }
 };
 
 /**
@@ -987,7 +1709,20 @@ const processFulfillmentJob = async ({ storeId, jobId, workerOwner = 'worker' } 
       return { processed: false, code: 'SHIPROCKET_DISABLED_OR_UNCONFIGURED', reason: `Shiprocket disabled or unconfigured for Store ${sId}` };
     }
 
-    const settings = await getStoreLogisticsSettings(sId);
+    const settings = await getEffectiveStoreLogisticsSettings(sId, { strict: true });
+    if (settings.settings_conflict) {
+      await pool.execute(
+        "UPDATE fulfillment_jobs SET status = 'failed', lease_token = NULL, lease_expires_at = NULL, last_error = ? WHERE id = ? AND lease_token = ?",
+        [settings.settings_conflict.message || settings.settings_conflict.code, jobId, leaseToken]
+      );
+      return {
+        processed: false,
+        blocked: true,
+        code: settings.settings_conflict.code || 'SETTINGS_CONFLICT',
+        reason: settings.settings_conflict.message || 'Conflicting logistics configuration between DB and environment.'
+      };
+    }
+    const peerSettings = await getEffectiveStoreLogisticsSettings(sId === 1 ? 2 : 1, { strict: false });
     const startIdx = Math.max(0, STEP_ORDER.indexOf(job.current_step));
 
     for (let i = startIdx; i < STEP_ORDER.length; i++) {
@@ -1016,15 +1751,47 @@ const processFulfillmentJob = async ({ storeId, jobId, workerOwner = 'worker' } 
           continue;
         }
 
-        const pickupCheck = await shiprocketService.verifyPickupLocation({ storeId: sId, pickupLocation: settings.pickup_location_name });
-        const strictPickupEnv = sId === 1
-          ? process.env.CHIPAKK_SHIPROCKET_REQUIRE_VERIFIED_PICKUP
-          : process.env.MARSHANS_SHIPROCKET_REQUIRE_VERIFIED_PICKUP;
-        const strictPickup = String(strictPickupEnv || 'true').toLowerCase() === 'true';
-        if (pickupCheck.status === 'missing' || pickupCheck.status === 'unverified' || (strictPickup && !pickupCheck.verified)) {
+        const prereq = await shiprocketService.verifyDispatchPrerequisites({
+          storeId: sId,
+          pickupLocation: settings.pickup_location_name,
+          pickupLocationId: settings.pickup_location_id || null,
+          pickupAddress: settings.pickup_address || null,
+          pickupPincode: settings.pickup_pincode || null,
+          apiOnlyPickupAllowed: settings.api_only_pickup_allowed,
+          sellerCompanyId: settings.shiprocket_company_id || null,
+          channelId: settings.shiprocket_channel_id || null,
+          brandName: settings.brand_name || null,
+          storeConfig: {
+            ...srCfg,
+            pickupLocation: settings.pickup_location_name,
+            pickupLocationId: settings.pickup_location_id,
+            pickupAddress: settings.pickup_address,
+            pickupPincode: settings.pickup_pincode,
+            companyId: settings.shiprocket_company_id,
+            channelId: settings.shiprocket_channel_id,
+            brandName: settings.brand_name,
+            apiOnlyPickupAllowed: settings.api_only_pickup_allowed,
+            settings_conflict: settings.settings_conflict
+          },
+          peerConfig: {
+            ...shiprocketService.getShiprocketConfig(sId === 1 ? 2 : 1),
+            pickupLocation: peerSettings.pickup_location_name,
+            pickupLocationId: peerSettings.pickup_location_id,
+            pickupAddress: peerSettings.pickup_address,
+            pickupPincode: peerSettings.pickup_pincode,
+            companyId: peerSettings.shiprocket_company_id,
+            channelId: peerSettings.shiprocket_channel_id,
+            brandName: peerSettings.brand_name,
+            apiOnlyPickupAllowed: peerSettings.api_only_pickup_allowed,
+            settings_conflict: peerSettings.settings_conflict
+          },
+          forceRefresh: true
+        });
+        const pickupCheck = prereq.pickupCheck || { status: 'unverified', verified: false, reason: prereq.reason };
+        if (!prereq.verified) {
           await pool.execute(
             "UPDATE fulfillment_jobs SET status = 'failed', lease_token = NULL, lease_expires_at = NULL, last_error = ? WHERE id = ? AND lease_token = ?",
-            [pickupCheck.reason || 'PICKUP_LOCATION_NOT_VERIFIED', jobId, leaseToken]
+            [prereq.reason || 'SHIPROCKET_PREREQUISITES_NOT_VERIFIED', jobId, leaseToken]
           );
           await recordException({
             storeId: sId,
@@ -1034,9 +1801,16 @@ const processFulfillmentJob = async ({ storeId, jobId, workerOwner = 'worker' } 
             orderNumber: ord.order_number,
             exceptionType: 'PICKUP_FAILED',
             severity: 'high',
-            summary: `Pickup verification blocked (${pickupCheck.reason || pickupCheck.status}). Resolve Shiprocket pickup approval before dispatch.`
+            summary: prereq.error || `Dispatch prerequisite check blocked (${prereq.reason || pickupCheck.status}).`
           }).catch(() => {});
-          return { processed: false, code: pickupCheck.reason || 'PICKUP_LOCATION_INVALID', pickup_status: pickupCheck.status };
+          return {
+            processed: false,
+            code: prereq.reason || 'PICKUP_LOCATION_INVALID',
+            pickup_status: pickupCheck.status || 'unverified',
+            phone_verified: Boolean(pickupCheck.phone_verified),
+            api_eligible: Boolean(pickupCheck.api_eligible),
+            error: prereq.error || null
+          };
         }
 
         // Load items cleanly
@@ -1103,6 +1877,13 @@ const processFulfillmentJob = async ({ storeId, jobId, workerOwner = 'worker' } 
         const srCreate = await shiprocketService.createAdhocOrder({
           order_number: shipment.channel_order_id,
           pickup_location: pickupCheck.pickupLocation || settings.pickup_location_name,
+          pickup_location_id: settings.pickup_location_id || null,
+          pickup_address: settings.pickup_address || null,
+          pickup_pincode: settings.pickup_pincode || null,
+          seller_company_id: settings.shiprocket_company_id || null,
+          api_only_pickup_allowed: settings.api_only_pickup_allowed,
+          channel_id: prereq.channelCheck?.channelId || settings.shiprocket_channel_id || null,
+          brand_name: settings.brand_name || null,
           billing_customer_name: buyerParts[0] || 'Customer',
           billing_last_name: buyerParts.slice(1).join(' '),
           billing_address: strictGate.addr.address_line1,
@@ -1133,7 +1914,7 @@ const processFulfillmentJob = async ({ storeId, jobId, workerOwner = 'worker' } 
           breadth_cm: Number(shipment.breadth_cm),
           height_cm: Number(shipment.height_cm),
           weight_kg: Math.max(0.1, Number(shipment.weight_grams) / 1000)
-        }, { storeId: sId });
+        }, { storeId: sId, verificationEvidence: prereq, authoritativeSettings: settings });
 
         if (!srCreate.created) {
           if (srCreate.ambiguous) {
@@ -1148,27 +1929,57 @@ const processFulfillmentJob = async ({ storeId, jobId, workerOwner = 'worker' } 
             "UPDATE fulfillment_jobs SET status = 'failed', lease_token = NULL, lease_expires_at = NULL, last_error = ? WHERE id = ? AND lease_token = ?",
             [srCreate.error || 'Shiprocket createOrder rejected', jobId, leaseToken]
           );
-          return { processed: false, step: 'create_order', error: srCreate.error };
+          return { processed: false, code: srCreate.reason || 'CREATE_ORDER_REJECTED', step: 'create_order', error: srCreate.error };
         }
 
+        const createdAwbClean = shiprocketService.sanitizeAwbCode(srCreate.awb_code || '') || null;
+        const shipMetaCols = await tableHasColumns('fulfillment_shipments', ['shiprocket_company_id', 'shiprocket_channel_id', 'brand_name']);
+        const resolvedCompanyId = srCreate.seller_company_id || pickupCheck.sellerCompanyId || settings.shiprocket_company_id || null;
+        const resolvedChannelId = srCreate.channel_id || prereq.channelCheck?.channelId || settings.shiprocket_channel_id || null;
+        const resolvedBrandName = srCreate.brand_name || settings.brand_name || null;
+        const extraShipSets = [];
+        const extraShipParams = [];
+        if (shipMetaCols.shiprocket_company_id) {
+          extraShipSets.push('shiprocket_company_id = ?');
+          extraShipParams.push(resolvedCompanyId);
+        }
+        if (shipMetaCols.shiprocket_channel_id) {
+          extraShipSets.push('shiprocket_channel_id = ?');
+          extraShipParams.push(resolvedChannelId);
+        }
+        if (shipMetaCols.brand_name) {
+          extraShipSets.push('brand_name = ?');
+          extraShipParams.push(resolvedBrandName);
+        }
         await pool.execute(
           `UPDATE fulfillment_shipments
            SET shiprocket_order_id = ?, shiprocket_shipment_id = ?,
                awb_code = COALESCE(?, awb_code), courier_name = COALESCE(?, courier_name),
-               shipment_status = ?
+               shipment_status = ?${extraShipSets.length ? ', ' + extraShipSets.join(', ') : ''}
            WHERE id = ?`,
-          [srCreate.shiprocket_order_id, srCreate.shiprocket_shipment_id, srCreate.awb_code || null, srCreate.courier_name || null, srCreate.awb_code ? 'AWB_ASSIGNED' : 'NEW', shipment.id]
+          [
+            srCreate.shiprocket_order_id,
+            srCreate.shiprocket_shipment_id,
+            createdAwbClean,
+            srCreate.courier_name || null,
+            createdAwbClean ? 'AWB_ASSIGNED' : 'NEW',
+            ...extraShipParams,
+            shipment.id
+          ]
         );
         if (shipment.parcel_index === 1) {
           const parentCols = await tableHasColumns(table, ['shiprocket_order_id', 'shiprocket_shipment_id', 'awb_code', 'courier_name', 'shiprocket_status']);
           if (parentCols.shiprocket_order_id) {
             await pool.execute(
               `UPDATE ${table} SET shiprocket_order_id = ?, shiprocket_shipment_id = ?, awb_code = COALESCE(?, awb_code), courier_name = COALESCE(?, courier_name)${parentCols.shiprocket_status ? ', shiprocket_status = ?' : ''} WHERE id = ?`,
-              [srCreate.shiprocket_order_id, srCreate.shiprocket_shipment_id, srCreate.awb_code || null, srCreate.courier_name || null, ...(parentCols.shiprocket_status ? [srCreate.awb_code ? 'AWB_ASSIGNED' : 'NEW'] : []), ord.id]
+              [srCreate.shiprocket_order_id, srCreate.shiprocket_shipment_id, createdAwbClean, srCreate.courier_name || null, ...(parentCols.shiprocket_status ? [createdAwbClean ? 'AWB_ASSIGNED' : 'NEW'] : []), ord.id]
             ).catch(() => {});
           }
         }
-        await pool.execute("UPDATE fulfillment_jobs SET current_step = 'assign_awb' WHERE id = ? AND lease_token = ?", [jobId, leaseToken]);
+        await pool.execute(
+          "UPDATE fulfillment_jobs SET current_step = ? WHERE id = ? AND lease_token = ?",
+          [createdAwbClean ? 'generate_label' : 'assign_awb', jobId, leaseToken]
+        );
       } else if (step === 'assign_awb') {
         if (shipment.awb_code) {
           await pool.execute("UPDATE fulfillment_jobs SET current_step = 'generate_label' WHERE id = ? AND lease_token = ?", [jobId, leaseToken]);
@@ -1280,119 +2091,380 @@ const processFulfillmentJob = async ({ storeId, jobId, workerOwner = 'worker' } 
 /**
  * Persistent Restart-Safe Shiprocket Webhook Deduplication + Routing
  */
-const recordPersistentWebhookEvent = async ({ storeId, payload }) => {
-  const sId = normalizeStoreId(storeId);
+const recordPersistentWebhookEvent = async ({ storeId, channelId = null, companyId = null, payload }) => {
+  const sId = parseInt(storeId, 10) || 0;
   const srOrderId = String(payload?.order_id || payload?.sr_order_id || '').trim();
+  const srShipmentId = String(payload?.shipment_id || payload?.sr_shipment_id || '').trim();
   const channelOrderId = String(payload?.channel_order_id || payload?.order_number || '').trim();
-  const awbCode = String(payload?.awb || payload?.awb_code || '').trim();
+  const rawAwb = String(payload?.awb || payload?.awb_code || '').trim();
+  const awbCode = shiprocketService.sanitizeAwbCode(rawAwb);
   const currentStatus = String(payload?.current_status || payload?.shipment_status || '').trim().toUpperCase();
   const eventTs = String(payload?.current_timestamp || payload?.timestamp || payload?.etd || '').trim();
+  const resolvedChan = channelId || (payload?.channel_id ? parseInt(payload.channel_id, 10) : null) || null;
+  const resolvedComp = companyId || (payload?.company_id ? parseInt(payload.company_id, 10) : null) || null;
+  const claimToken = crypto.randomBytes(16).toString('hex');
   const fingerprint = crypto
     .createHash('sha256')
-    .update(`${sId}|${srOrderId}|${channelOrderId}|${awbCode}|${currentStatus}|${eventTs}`)
+    .update(`${sId}|${resolvedComp || ''}|${resolvedChan || ''}|${srOrderId}|${srShipmentId}|${channelOrderId}|${awbCode || rawAwb}|${currentStatus}|${eventTs}`)
     .digest('hex');
 
   if (!(await checkTableExists('shiprocket_webhook_events'))) {
-    return { persistent: false, duplicate: false, fingerprint };
+    if (process.env.NODE_ENV === 'production') {
+      const err = new Error('Persistent logistics webhook storage (shiprocket_webhook_events) is required in production.');
+      err.statusCode = 503;
+      throw err;
+    }
+    return { persistent: false, duplicate: false, fingerprint, claimToken };
+  }
+
+  const whCols = await tableHasColumns('shiprocket_webhook_events', [
+    'channel_id',
+    'shiprocket_company_id',
+    'claim_token',
+    'lease_expires_at'
+  ]);
+  if (!whCols.claim_token || !whCols.lease_expires_at) {
+    const err = new Error('Migration 028 columns claim_token and lease_expires_at are required on shiprocket_webhook_events.');
+    err.statusCode = 503;
+    err.code = 'MIGRATION_028_REQUIRED';
+    throw err;
+  }
+
+  const insertCols = [
+    'store_id', 'event_fingerprint', 'shiprocket_order_id', 'channel_order_id',
+    'awb_code', 'current_status', 'event_timestamp', 'payload_json',
+    'processing_outcome', 'claim_token', 'lease_expires_at'
+  ];
+  const insertExprs = ['?', '?', '?', '?', '?', '?', '?', '?', '\'processing\'', '?', 'DATE_ADD(UTC_TIMESTAMP(), INTERVAL 60 SECOND)'];
+  const insertParams = [
+    sId || 2, fingerprint, srOrderId || null, channelOrderId || null,
+    awbCode || null, currentStatus || null, eventTs || null, JSON.stringify(payload || {}),
+    claimToken
+  ];
+  if (whCols.channel_id) {
+    insertCols.push('channel_id');
+    insertExprs.push('?');
+    insertParams.push(resolvedChan);
+  }
+  if (whCols.shiprocket_company_id) {
+    insertCols.push('shiprocket_company_id');
+    insertExprs.push('?');
+    insertParams.push(resolvedComp);
   }
 
   const [ins] = await pool.execute(
-    `INSERT IGNORE INTO shiprocket_webhook_events (
-       store_id, event_fingerprint, shiprocket_order_id, channel_order_id,
-       awb_code, current_status, event_timestamp, payload_json, processing_outcome
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'processing')`,
-    [sId, fingerprint, srOrderId || null, channelOrderId || null, awbCode || null, currentStatus || null, eventTs || null, JSON.stringify(payload || {})]
+    `INSERT IGNORE INTO shiprocket_webhook_events (${insertCols.join(', ')}) VALUES (${insertExprs.join(', ')})`,
+    insertParams
   );
 
   if (ins && typeof ins.affectedRows === 'number' && ins.affectedRows === 0) {
-    // Inspect existing row: allow atomic recovery if previous attempt failed or crashed mid-processing (>60s)
     const [existingRows] = await pool.execute(
-      'SELECT id, processing_outcome, received_at FROM shiprocket_webhook_events WHERE store_id = ? AND event_fingerprint = ? LIMIT 1',
-      [sId, fingerprint]
+      'SELECT id, processing_outcome, received_at, lease_expires_at FROM shiprocket_webhook_events WHERE store_id = ? AND event_fingerprint = ? LIMIT 1',
+      [sId || 2, fingerprint]
     );
     const existing = existingRows?.[0];
     if (!existing) {
-      return { persistent: true, duplicate: true, fingerprint };
+      const err = new Error('Persistent webhook claim failed: existing journal row missing after INSERT IGNORE.');
+      err.statusCode = 503;
+      err.code = 'WEBHOOK_JOURNAL_MISSING_AFTER_IGNORE';
+      throw err;
     }
     const outcome = String(existing.processing_outcome || '').toLowerCase();
     if (outcome === 'failed' || outcome === 'processing') {
       const [reclaim] = await pool.execute(
         `UPDATE shiprocket_webhook_events
-         SET processing_outcome = 'processing', processed_at = NULL, received_at = NOW()
+         SET processing_outcome = 'processing',
+             processed_at = NULL,
+             received_at = UTC_TIMESTAMP(),
+             claim_token = ?,
+             lease_expires_at = DATE_ADD(UTC_TIMESTAMP(), INTERVAL 60 SECOND)
          WHERE id = ?
            AND (processing_outcome = 'failed'
-                OR (processing_outcome = 'processing' AND received_at <= DATE_SUB(NOW(), INTERVAL 60 SECOND)))`,
-        [existing.id]
+                OR (processing_outcome = 'processing' AND lease_expires_at IS NOT NULL AND lease_expires_at <= UTC_TIMESTAMP()))`,
+        [claimToken, existing.id]
       );
       if (Number(reclaim?.affectedRows || 0) > 0) {
-        return { persistent: true, duplicate: false, recovered: true, eventId: existing.id, fingerprint };
+        return { persistent: true, duplicate: false, recovered: true, eventId: existing.id, claimToken, fingerprint };
       }
+      // Re-check latest outcome: active in-progress processing MUST NOT be acknowledged as 200 duplicate!
+      const [reRows] = await pool.execute(
+        'SELECT processing_outcome FROM shiprocket_webhook_events WHERE id = ? LIMIT 1',
+        [existing.id]
+      );
+      const latestOutcome = String(reRows?.[0]?.processing_outcome || outcome || '').toLowerCase();
+      if (!latestOutcome || latestOutcome === 'processing' || latestOutcome === 'failed') {
+        const err = new Error('Identical webhook event is currently processing under an active worker lease.');
+        err.statusCode = 409;
+        err.code = 'WEBHOOK_EVENT_IN_PROGRESS';
+        err.outcome = 'in_progress';
+        throw err;
+      }
+      if (latestOutcome === 'quarantined_unknown_ownership') {
+        const err = new Error('Previously quarantined webhook event has unresolved ownership and cannot be acknowledged.');
+        err.statusCode = 422;
+        err.code = 'UNKNOWN_WEBHOOK_OWNERSHIP';
+        err.quarantined = true;
+        err.outcome = latestOutcome;
+        throw err;
+      }
+      if (latestOutcome === 'conflicting_identifiers' || latestOutcome === 'dummy_awb_rejected') {
+        const err = new Error(`Previously recorded webhook event outcome '${latestOutcome}' cannot be accepted as valid.`);
+        err.statusCode = 409;
+        err.code = 'WEBHOOK_PREVIOUSLY_REJECTED';
+        err.outcome = latestOutcome;
+        throw err;
+      }
+      return { persistent: true, duplicate: true, outcome: latestOutcome, fingerprint };
     }
-    return { persistent: true, duplicate: true, fingerprint };
+    if (outcome === 'quarantined_unknown_ownership') {
+      const err = new Error('Previously quarantined webhook event has unresolved ownership and cannot be acknowledged.');
+      err.statusCode = 422;
+      err.code = 'UNKNOWN_WEBHOOK_OWNERSHIP';
+      err.quarantined = true;
+      err.outcome = outcome;
+      throw err;
+    }
+    if (outcome === 'conflicting_identifiers' || outcome === 'dummy_awb_rejected') {
+      const err = new Error(`Previously recorded webhook event outcome '${outcome}' cannot be accepted as valid.`);
+      err.statusCode = 409;
+      err.code = 'WEBHOOK_PREVIOUSLY_REJECTED';
+      err.outcome = outcome;
+      throw err;
+    }
+    return { persistent: true, duplicate: true, outcome, fingerprint };
   }
   if (!ins || typeof ins.affectedRows !== 'number') {
-    return { persistent: false, duplicate: false, fingerprint };
+    const err = new Error('Persistent logistics webhook claim returned invalid DB response.');
+    err.statusCode = 503;
+    throw err;
   }
 
-  return { persistent: true, duplicate: false, eventId: ins.insertId, fingerprint };
+  return { persistent: true, duplicate: false, eventId: ins.insertId, claimToken, fingerprint };
 };
 
-const finalizePersistentWebhookEvent = async ({ eventId, outcome }) => {
-  if (!eventId) return;
-  await pool.execute(
-    'UPDATE shiprocket_webhook_events SET processing_outcome = ?, processed_at = NOW() WHERE id = ?',
-    [String(outcome || 'processed').slice(0, 60), eventId]
-  ).catch(() => {});
+const finalizePersistentWebhookEvent = async ({ eventId, claimToken = null, outcome, txConn = null }) => {
+  if (!eventId) return { finalized: false };
+  const db = txConn || pool;
+  const whCols = await tableHasColumns('shiprocket_webhook_events', ['claim_token', 'lease_expires_at']);
+  if (!whCols.claim_token || !whCols.lease_expires_at) {
+    const err = new Error('Migration 028 columns claim_token and lease_expires_at are required on shiprocket_webhook_events.');
+    err.statusCode = 503;
+    err.code = 'MIGRATION_028_REQUIRED';
+    throw err;
+  }
+  if (!claimToken) {
+    const err = new Error('Webhook finalization requires a valid claimToken.');
+    err.statusCode = 409;
+    err.code = 'WEBHOOK_CLAIM_TOKEN_REQUIRED';
+    throw err;
+  }
+  const [res] = await db.execute(
+    `UPDATE shiprocket_webhook_events
+     SET processing_outcome = ?, processed_at = UTC_TIMESTAMP(), claim_token = NULL, lease_expires_at = NULL
+     WHERE id = ? AND claim_token = ?`,
+    [String(outcome || 'processed').slice(0, 60), eventId, claimToken]
+  );
+  const finalized = Number(res?.affectedRows || 0) > 0;
+  if (!finalized) {
+    const err = new Error('Webhook event claim lease lost or missing during finalization.');
+    err.statusCode = 409;
+    err.code = 'WEBHOOK_FINALIZE_LEASE_LOST';
+    throw err;
+  }
+  return { finalized: true };
 };
+
+const SHIPMENT_STAGE_RANK = Object.freeze({
+  NEW: 1,
+  AWB_ASSIGNED: 2,
+  LABEL_GENERATED: 2,
+  PICKUP_SCHEDULED: 3,
+  SHIPPED: 4,
+  IN_TRANSIT: 4,
+  OUT_FOR_DELIVERY: 5,
+  DELIVERY_FAILED: 5,
+  DELIVERED: 6,
+  RTO_INITIATED: 6,
+  RTO_DELIVERED: 7,
+  CANCELLED: 7
+});
 
 /**
- * Syncs live Shiprocket webhook status onto multi-parcel fulfillment_shipments + exceptions + WhatsApp notifications
+ * Syncs live Shiprocket webhook status onto single-parcel fulfillment_shipments row
+ * inside a transactional row lock (`FOR UPDATE`) and monotonic SQL CAS guard.
  */
-const syncWebhookStatusToShipments = async ({ storeId, payload }) => {
+const syncWebhookStatusToShipments = async ({
+  storeId,
+  payload,
+  isStaleDowngrade = false,
+  targetShipmentId = null,
+  txConn = null
+}) => {
   const sId = normalizeStoreId(storeId);
   if (!(await checkTableExists('fulfillment_shipments'))) return { synced: false };
 
+  const rawAwb = String(payload?.awb || payload?.awb_code || '').trim();
+  if (rawAwb && shiprocketService.isDummyOrInvalidAwb(rawAwb)) {
+    return { synced: false, dummy_awb_rejected: true };
+  }
+
   const srOrderId = String(payload?.order_id || payload?.sr_order_id || '').trim();
+  const srShipmentId = String(payload?.shipment_id || payload?.sr_shipment_id || '').trim();
   const channelOrderId = String(payload?.channel_order_id || payload?.order_number || '').trim();
-  const awbCode = String(payload?.awb || payload?.awb_code || '').trim();
+  const awbCode = shiprocketService.sanitizeAwbCode(rawAwb);
   const courierName = String(payload?.courier_name || '').trim();
+  const chanCheck = shiprocketService.parseStrictPositiveInt(payload?.channel_id);
+  const compCheck = shiprocketService.parseStrictPositiveInt(payload?.company_id);
+  if ((chanCheck.provided && !chanCheck.valid) || (compCheck.provided && !compCheck.valid)) {
+    return { synced: false, conflicting_identifiers: true, reason: 'Malformed channel_id or company_id during shipment sync.' };
+  }
+  const rawChan = chanCheck.value;
+  const rawComp = compCheck.value;
   const rawStatus = String(payload?.current_status || payload?.shipment_status || '').trim().toUpperCase();
   const norm = shiprocketService.normalizeShiprocketTrackingStatus(rawStatus);
 
-  const [rows] = await pool.execute(
-    `SELECT * FROM fulfillment_shipments
-     WHERE store_id = ?
-       AND (channel_order_id = ? OR awb_code = ? OR shiprocket_order_id = ?)
-     LIMIT 1`,
-    [sId, channelOrderId || '__NONE__', awbCode || '__NONE__', srOrderId || '__NONE__']
-  );
-  const ship = rows?.[0];
-  if (!ship) return { synced: false };
+  const shipMetaCols = await tableHasColumns('fulfillment_shipments', ['shiprocket_channel_id', 'shiprocket_company_id']);
 
-  await pool.execute(
-    `UPDATE fulfillment_shipments
-     SET awb_code = COALESCE(NULLIF(?, ''), awb_code),
-         courier_name = COALESCE(NULLIF(?, ''), courier_name),
-         shipment_status = COALESCE(?, shipment_status)
-     WHERE id = ?`,
-    [awbCode, courierName, norm.shippingState ? norm.shippingState.toUpperCase() : null, ship.id]
-  );
+  const runWithinLock = async (dbConn, inRealTx) => {
+    const lockSuffix = inRealTx ? ' FOR UPDATE' : '';
+    let list = [];
+    if (targetShipmentId) {
+      const [rows] = await dbConn.execute(
+        `SELECT * FROM fulfillment_shipments WHERE id = ? AND store_id = ? LIMIT 1${lockSuffix}`,
+        [targetShipmentId, sId]
+      );
+      list = Array.isArray(rows) ? rows : [];
+      if (list.length === 0) return { synced: false, target_vanished: true };
+    } else {
+      const [rows] = await dbConn.execute(
+        `SELECT * FROM fulfillment_shipments
+         WHERE store_id = ?
+           AND (channel_order_id = ? OR awb_code = ? OR shiprocket_order_id = ? OR shiprocket_shipment_id = ?)
+         LIMIT 5${lockSuffix}`,
+        [
+          sId,
+          channelOrderId || '__NONE__',
+          awbCode || '__NONE__',
+          srOrderId || '__NONE__',
+          srShipmentId || '__NONE__'
+        ]
+      );
+      list = Array.isArray(rows) ? rows : [];
+      if (list.length === 0) return { synced: false };
+    }
+    if (list.length > 1) {
+      return { synced: false, ambiguous_parcel: true, conflicting_identifiers: true };
+    }
+    const ship = list[0];
 
-  if (norm.shippingState === 'delivery_failed' || norm.shippingState === 'rto_initiated') {
-    await recordException({
-      storeId: sId,
-      shipmentId: ship.id,
-      orderId: ship.order_id,
-      isCustomForge: Boolean(ship.is_custom_forge),
-      orderNumber: ship.order_number,
-      awbCode: awbCode || ship.awb_code || null,
-      exceptionType: norm.shippingState === 'rto_initiated' ? 'RTO' : 'NDR',
-      severity: 'high',
-      summary: `Courier reported '${rawStatus || norm.shippingState}' for ${ship.channel_order_id}`
-    }).catch(() => {});
+    if (channelOrderId && ship.channel_order_id && String(ship.channel_order_id).trim() !== channelOrderId) {
+      if (!(!/-P\d+$/i.test(channelOrderId) && ship.parcel_index === 1 && String(ship.order_number || '').trim() === channelOrderId)) {
+        return { synced: false, conflicting_identifiers: true, reason: `Webhook channel_order_id ${channelOrderId} does not match parcel ${ship.channel_order_id}.` };
+      }
+    }
+    if (srOrderId && ship.shiprocket_order_id && String(ship.shiprocket_order_id).trim() !== srOrderId) {
+      return { synced: false, conflicting_identifiers: true };
+    }
+    if (srShipmentId && ship.shiprocket_shipment_id && String(ship.shiprocket_shipment_id).trim() !== srShipmentId) {
+      return { synced: false, conflicting_identifiers: true };
+    }
+    if (awbCode && ship.awb_code && String(ship.awb_code).trim() !== awbCode) {
+      return { synced: false, conflicting_identifiers: true };
+    }
+    if (shipMetaCols.shiprocket_channel_id && rawChan && ship.shiprocket_channel_id && Number(ship.shiprocket_channel_id) !== Number(rawChan)) {
+      return { synced: false, conflicting_identifiers: true };
+    }
+    if (shipMetaCols.shiprocket_company_id && rawComp && ship.shiprocket_company_id && Number(ship.shiprocket_company_id) !== Number(rawComp)) {
+      return { synced: false, conflicting_identifiers: true };
+    }
+
+    const incomingStatus = norm.shippingState ? norm.shippingState.toUpperCase() : null;
+    const existingStatusUpper = String(ship.shipment_status || '').toUpperCase();
+    const existingRank = SHIPMENT_STAGE_RANK[existingStatusUpper] || 0;
+    const incomingRank = incomingStatus ? (SHIPMENT_STAGE_RANK[incomingStatus] || 0) : 0;
+    const terminalLock = ['DELIVERED', 'CANCELLED', 'RTO_DELIVERED'].includes(existingStatusUpper);
+    const blockDowngrade = Boolean(isStaleDowngrade)
+      || (terminalLock && incomingStatus && incomingStatus !== existingStatusUpper && incomingRank <= existingRank)
+      || (existingRank > 0 && incomingRank > 0 && incomingRank < existingRank);
+
+    if (blockDowngrade) {
+      return { synced: false, stale_downgrade_blocked: true, shipment: ship, norm };
+    }
+
+    const isIncomingTerminal = ['DELIVERED', 'CANCELLED', 'RTO_DELIVERED'].includes(incomingStatus || '');
+    const rankGuardSql = incomingRank > 0
+      ? ` AND ${SHIPMENT_MONOTONIC_CASE_SQL} <= ?`
+      : '';
+    const updParams = [srOrderId, srShipmentId, awbCode, courierName, incomingStatus, ship.id];
+    if (incomingRank > 0) updParams.push(incomingRank);
+
+    const [updRes] = await dbConn.execute(
+      `UPDATE fulfillment_shipments
+       SET shiprocket_order_id = COALESCE(NULLIF(shiprocket_order_id, ''), NULLIF(?, '')),
+           shiprocket_shipment_id = COALESCE(NULLIF(shiprocket_shipment_id, ''), NULLIF(?, '')),
+           awb_code = COALESCE(NULLIF(awb_code, ''), NULLIF(?, '')),
+           courier_name = COALESCE(NULLIF(?, ''), courier_name),
+           shipment_status = COALESCE(?, shipment_status)
+       WHERE id = ?${!isIncomingTerminal ? " AND UPPER(COALESCE(shipment_status, '')) NOT IN ('DELIVERED', 'CANCELLED', 'RTO_DELIVERED')" : ''}${rankGuardSql}`,
+      updParams
+    );
+    if (!updRes || Number(updRes.affectedRows || 0) === 0) {
+      return { synced: false, stale_downgrade_blocked: true, shipment: ship, norm };
+    }
+
+    if (norm.shippingState === 'delivery_failed' || norm.shippingState === 'rto_initiated') {
+      await recordException({
+        storeId: sId,
+        shipmentId: ship.id,
+        orderId: ship.order_id,
+        isCustomForge: Boolean(ship.is_custom_forge),
+        orderNumber: ship.order_number,
+        awbCode: awbCode || ship.awb_code || null,
+        exceptionType: norm.shippingState === 'rto_initiated' ? 'RTO' : 'NDR',
+        severity: 'high',
+        summary: `Courier reported '${rawStatus || norm.shippingState}' for ${ship.channel_order_id}`,
+        txConn: inRealTx ? dbConn : null
+      });
+    }
+
+    return {
+      synced: true,
+      shipment: { ...ship, shipment_status: incomingStatus || ship.shipment_status },
+      updatedShipmentStatus: incomingStatus || existingStatusUpper,
+      norm
+    };
+  };
+
+  if (txConn) {
+    return runWithinLock(txConn, true);
   }
 
-  return { synced: true, shipment: ship, norm };
+  let connection = null;
+  try {
+    connection = await pool.getConnection();
+  } catch (connErr) {
+    const connRootCode = connErr?.code || connErr?.errors?.[0]?.code || '';
+    if (process.env.NODE_ENV === 'production' || !['ECONNREFUSED', 'ER_ACCESS_DENIED_ERROR', 'ENOTFOUND'].includes(connRootCode)) {
+      throw connErr;
+    }
+    return runWithinLock(pool, false);
+  }
+
+  try {
+    await connection.beginTransaction();
+    const out = await runWithinLock(connection, true);
+    if (out.synced) {
+      await connection.commit();
+    } else {
+      await connection.rollback();
+    }
+    return out;
+  } catch (txErr) {
+    await connection.rollback().catch(() => {});
+    throw txErr;
+  } finally {
+    if (connection) connection.release();
+  }
 };
 
 /**
@@ -1654,12 +2726,15 @@ const stopFulfillmentWorker = () => {
 module.exports = {
   STEP_ORDER,
   MUTATING_STEPS,
+  SHIPMENT_STAGE_RANK,
   normalizeStoreId,
+  validateAndExtractRemoteOrderMatch,
   isAutoFulfillEnabled,
   toRupeesAndPaise,
   validateAddressForDispatch,
   validateOrderReadinessStrict,
   getStoreLogisticsSettings,
+  getEffectiveStoreLogisticsSettings,
   updateStoreLogisticsSettings,
   getPackagingProfiles,
   selectCourierForShipment,

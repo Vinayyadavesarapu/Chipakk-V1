@@ -129,6 +129,8 @@ async function run() {
       const m027 = fs.readFileSync(path.join(__dirname, '../database/migration_027_unified_shipping_fulfillment.sql'), 'utf8');
       await directConn.query(m027);
       await directConn.query(m027);
+      const m028 = fs.readFileSync(path.join(__dirname, '../database/migration_028_shiprocket_channels_pickup_and_webhook_safety.sql'), 'utf8');
+      await directConn.query(m028);
 
       const [histCheck] = await pool.execute('SELECT ready_to_ship_approved, qc_passed, physically_packed, measurement_source FROM orders WHERE id = ?', [histOrderId]);
       assert.strictEqual(histCheck[0].ready_to_ship_approved, 0);
@@ -195,9 +197,25 @@ async function run() {
     await check('3. Multi-parcel Ready-to-Ship approval creates 2 non-duplicate parcels & runs official pipeline', async () => {
       process.env.MARSHANS_SHIPROCKET_ENABLED = 'true';
       process.env.MARSHANS_SHIPROCKET_PICKUP_PINCODE = '500090';
+      process.env.MARSHANS_SHIPROCKET_PICKUP_ID = '178820728';
+      process.env.MARSHANS_SHIPROCKET_PICKUP_ADDRESS = 'Villa No. 31 E, Hirise Meadows, Mallampet, Bachupally, Hyderabad, Telangana India PIN 500090';
+      process.env.MARSHANS_SHIPROCKET_COMPANY_ID = '12694584';
+      process.env.MARSHANS_SHIPROCKET_CHANNEL_ID = '13491252';
+      process.env.MARSHANS_SHIPROCKET_BRAND_NAME = 'THE MARSHANS';
+      process.env.MARSHANS_SHIPROCKET_API_ONLY_PICKUP_ALLOWED = 'true';
       process.env.MARSHANS_SHIPROCKET_AUTO_FULFILL_ON_RTS = 'true';
       process.env.MARSHANS_SHIPROCKET_REQUIRE_VERIFIED_PICKUP = 'true';
       shiprocketService.clearCaches();
+      await fulfillmentService.updateStoreLogisticsSettings(2, {
+        pickup_location_name: 'Primary',
+        pickup_location_id: 178820728,
+        pickup_address: 'Villa No. 31 E, Hirise Meadows, Mallampet, Bachupally, Hyderabad, Telangana India PIN 500090',
+        pickup_pincode: '500090',
+        api_only_pickup_allowed: true,
+        shiprocket_company_id: 12694584,
+        shiprocket_channel_id: 13491252,
+        brand_name: 'THE MARSHANS'
+      }, { email: 'ops@themarshans.shop' });
 
       // Pickup slot MUST NOT fabricate/infer dates when carrier dates are unavailable
       const noCarrierDates = shiprocketService.computeEligiblePickupDate({
@@ -222,9 +240,12 @@ async function run() {
       let srCounter = 500;
       shiprocketService.setShiprocketTransportForTest(async (url, opts) => {
         const u = String(url);
-        if (u.includes('/auth/login')) return { ok: true, status: 200, json: async () => ({ token: 'tok_b2_s2' }) };
+        if (u.includes('/auth/login')) return { ok: true, status: 200, json: async () => ({ token: 'tok_b2_s2', company_id: 12694584 }) };
         if (u.includes('/settings/company/pickup')) {
-          return { ok: true, status: 200, json: async () => ({ data: { shipping_address: [{ pickup_location: 'Primary', pin_code: '500090', phone_verified: 1, status: 1 }] } }) };
+          return { ok: true, status: 200, json: async () => ({ data: { shipping_address: [{ id: 178820728, company_id: 12694584, pickup_location: 'Primary', address: 'Villa No. 31 E, Hirise Meadows', address_2: 'Mallampet, Bachupally', city: 'Hyderabad', state: 'Telangana', country: 'India', pin_code: '500090', name: 'Marshans Warehouse', phone: '9876543210', phone_verified: 0, status: 2 }] } }) };
+        }
+        if (u.includes('/v1/external/channels')) {
+          return { ok: true, status: 200, json: async () => ({ data: [{ id: 13491252, name: 'THE MARSHANS', brand_name: 'THE MARSHANS', base_channel_code: 'CUSTOM', status: 'Active' }] }) };
         }
         if (u.includes('/courier/serviceability/')) {
           return {
@@ -327,11 +348,11 @@ async function run() {
       let adhocCalled = 0;
       shiprocketService.setShiprocketTransportForTest(async (url) => {
         const u = String(url);
-        if (u.includes('/auth/login')) return { ok: true, status: 200, json: async () => ({ token: 'tok_rec' }) };
+        if (u.includes('/auth/login')) return { ok: true, status: 200, json: async () => ({ token: 'tok_rec', company_id: 12694584 }) };
         if (u.includes('/orders?search=')) {
           return {
             ok: true, status: 200,
-            json: async () => ({ data: [{ id: 77123, channel_order_id: 'MRSH-B2-CRASH-1', shipments: [{ id: 66123, awb: 'AWB-REC-771', courier: 'BlueDart' }] }] })
+            json: async () => ({ data: [{ id: 77123, channel_id: 13491252, company_id: 12694584, channel_order_id: 'MRSH-B2-CRASH-1', shipments: [{ id: 66123, awb: 'AWB-REC-771', courier: 'BlueDart' }] }] })
           };
         }
         if (u.includes('/orders/create/adhoc')) { adhocCalled++; return { ok: true, status: 200, json: async () => ({}) }; }
@@ -413,12 +434,29 @@ async function run() {
 
       let capturedSubtotal = null;
       process.env.CHIPAKK_SHIPROCKET_PICKUP_PINCODE = '500090';
+      process.env.CHIPAKK_SHIPROCKET_PICKUP_ID = '9901';
+      process.env.CHIPAKK_SHIPROCKET_PICKUP_ADDRESS = '55 Banjara Hills Rd, Hyderabad, Telangana India 500090';
+      process.env.CHIPAKK_SHIPROCKET_COMPANY_ID = '12694584';
+      process.env.CHIPAKK_SHIPROCKET_CHANNEL_ID = '13491261';
+      process.env.CHIPAKK_SHIPROCKET_BRAND_NAME = 'CHIPAKK';
+      process.env.CHIPAKK_SHIPROCKET_API_ONLY_PICKUP_ALLOWED = 'true';
       process.env.CHIPAKK_SHIPROCKET_AUTO_FULFILL_ON_RTS = 'true';
       shiprocketService.clearCaches();
+      await fulfillmentService.updateStoreLogisticsSettings(1, {
+        pickup_location_name: 'Primary',
+        pickup_location_id: 9901,
+        pickup_address: '55 Banjara Hills Rd, Hyderabad, Telangana India 500090',
+        pickup_pincode: '500090',
+        api_only_pickup_allowed: true,
+        shiprocket_company_id: 12694584,
+        shiprocket_channel_id: 13491261,
+        brand_name: 'CHIPAKK'
+      }, { email: 'ops@chipakk.shop' });
       shiprocketService.setShiprocketTransportForTest(async (url, opts) => {
         const u = String(url);
-        if (u.includes('/auth/login')) return { ok: true, status: 200, json: async () => ({ token: 'tok_s1' }) };
-        if (u.includes('/settings/company/pickup')) return { ok: true, status: 200, json: async () => ({ data: { shipping_address: [{ pickup_location: 'Primary', pin_code: '500090', phone_verified: 1, status: 1 }] } }) };
+        if (u.includes('/auth/login')) return { ok: true, status: 200, json: async () => ({ token: 'tok_s1', company_id: 12694584 }) };
+        if (u.includes('/settings/company/pickup')) return { ok: true, status: 200, json: async () => ({ data: { shipping_address: [{ id: 9901, company_id: 12694584, pickup_location: 'Primary', address: '55 Banjara Hills Rd', city: 'Hyderabad', state: 'Telangana', country: 'India', pin_code: '500090', name: 'Chipakk Hub', phone: '9876543211', phone_verified: 0, status: 2 }] } }) };
+        if (u.includes('/v1/external/channels')) return { ok: true, status: 200, json: async () => ({ data: [{ id: 13491261, name: 'CHIPAKK', brand_name: 'CHIPAKK', base_channel_code: 'CUSTOM', status: 'Active' }] }) };
         if (u.includes('/courier/serviceability/')) return { ok: true, status: 200, json: async () => ({ data: { available_courier_companies: [{ courier_company_id: 11, courier_name: 'Xpressbees', freight_charge: 45, cod_charges: 0 }] } }) };
         if (u.includes('/orders/create/adhoc')) {
           capturedSubtotal = JSON.parse(opts.body).sub_total;
@@ -527,8 +565,9 @@ async function run() {
       let autoTickCalls = 0;
       shiprocketService.setShiprocketTransportForTest(async (url) => {
         const u = String(url);
-        if (u.includes('/auth/login')) return { ok: true, status: 200, json: async () => ({ token: 'tok_tick' }) };
-        if (u.includes('/settings/company/pickup')) return { ok: true, status: 200, json: async () => ({ data: { shipping_address: [{ pickup_location: 'Primary', pin_code: '500090', phone_verified: 1, status: 1 }] } }) };
+        if (u.includes('/auth/login')) return { ok: true, status: 200, json: async () => ({ token: 'tok_tick', company_id: 12694584 }) };
+        if (u.includes('/settings/company/pickup')) return { ok: true, status: 200, json: async () => ({ data: { shipping_address: [{ id: 178820728, company_id: 12694584, pickup_location: 'Primary', address: 'Villa No. 31 E, Hirise Meadows', address_2: 'Mallampet, Bachupally', city: 'Hyderabad', state: 'Telangana', country: 'India', pin_code: '500090', name: 'Marshans Warehouse', phone: '9876543210', phone_verified: 0, status: 2 }] } }) };
+        if (u.includes('/v1/external/channels')) return { ok: true, status: 200, json: async () => ({ data: [{ id: 13491252, name: 'THE MARSHANS', brand_name: 'THE MARSHANS', base_channel_code: 'CUSTOM', status: 'Active' }] }) };
         if (u.includes('/courier/serviceability/')) return { ok: true, status: 200, json: async () => ({ data: { available_courier_companies: [{ courier_company_id: 42, courier_name: 'Delhivery Surface', freight_charge: 70, cod_charges: 0 }] } }) };
         if (u.includes('/orders/create/adhoc')) { autoTickCalls++; return { ok: true, status: 200, json: async () => ({ order_id: 9811, shipment_id: 8811 }) }; }
         if (u.includes('/courier/assign/awb')) return { ok: true, status: 200, json: async () => ({ awb_assign_status: 1, response: { data: { awb_code: 'AWB-TICK-1', courier_name: 'Delhivery Surface' } } }) };
@@ -566,14 +605,14 @@ async function run() {
       const recFail = {
         order_id: 9501,
         channel_order_id: 'MRSH-B2-HIST-1',
-        awb: 'AWB-RECOVER-1',
+        awb: 'AWB-8501',
         courier_name: 'Delhivery Surface',
         current_status: 'OUT FOR DELIVERY',
         current_timestamp: '2026-12-26T14:00:00Z'
       };
       const firstClaim = await fulfillmentService.recordPersistentWebhookEvent({ storeId: 2, payload: recFail });
       assert.strictEqual(firstClaim.duplicate, false);
-      await fulfillmentService.finalizePersistentWebhookEvent({ eventId: firstClaim.eventId, outcome: 'failed' });
+      await fulfillmentService.finalizePersistentWebhookEvent({ eventId: firstClaim.eventId, claimToken: firstClaim.claimToken, outcome: 'failed' });
 
       // Retrying after 'failed' MUST recover cleanly (NOT be silently dropped as duplicate!)
       const recovered = await magicCheckoutService.handleShiprocketWebhook(recFail, 'sec_s2_wh', 2);

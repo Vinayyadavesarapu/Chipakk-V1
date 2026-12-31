@@ -144,7 +144,13 @@ const tableHasColumns = async (tableName, columnNames, connection = pool) => {
     for (const col of columnNames) map[col] = present.has(col);
     schemaCache[key] = map;
     return map;
-  } catch (_) {
+  } catch (err) {
+    const rootCode = err?.causeCode || err?.code || err?.errors?.[0]?.code || '';
+    const dbMissingInUnitTest = process.env.NODE_ENV !== 'production' &&
+      ['ECONNREFUSED', 'ER_ACCESS_DENIED_ERROR', 'ENOTFOUND'].includes(rootCode);
+    if (!dbMissingInUnitTest) {
+      throw err;
+    }
     const map = {};
     for (const col of columnNames) map[col] = false;
     return map;
@@ -1080,55 +1086,271 @@ const validateOrderForShiprocketDispatch = (ord, isCustomForge = false) => {
 };
 
 /**
- * Queries Shiprocket by channel_order_id (order_number) to reconcile uncertain shipments without creating duplicates.
+ * Queries Shiprocket by order_id / channel_order_id (order_number) to reconcile uncertain shipments
+ * without creating duplicates, enforcing exact seller/channel ownership, unique matches, bound ID checks,
+ * dummy AWB rejection, and fenced persistence without silent SQL fallbacks.
  */
 const reconcileRemoteShiprocketOrder = async ({ ord, table, isCustomForge = false } = {}) => {
   if (!ord?.order_number) return { found: false, ambiguous: false };
-  const lookup = await shiprocketService.lookupOrdersBySearch(ord.order_number, STORE_2_ID);
-  if (!lookup.ok) {
-    return { found: false, ambiguous: Boolean(lookup.ambiguous), error: lookup.error };
+  const fulfillmentService = require('./fulfillmentService');
+
+  let effectiveSettings = null;
+  let peerSettings = null;
+  try {
+    [effectiveSettings, peerSettings] = await Promise.all([
+      fulfillmentService.getEffectiveStoreLogisticsSettings(STORE_2_ID, { strict: true }),
+      fulfillmentService.getEffectiveStoreLogisticsSettings(1, { strict: true })
+    ]);
+  } catch (cfgErr) {
+    const rootCode = cfgErr?.causeCode || cfgErr?.code || cfgErr?.errors?.[0]?.code || '';
+    const dbMissingInUnitTest = process.env.NODE_ENV !== 'production' &&
+      ['ECONNREFUSED', 'ER_ACCESS_DENIED_ERROR', 'ENOTFOUND'].includes(rootCode);
+    if (!dbMissingInUnitTest) {
+      throw cfgErr;
+    }
+    const base2 = shiprocketService.getShiprocketConfig(STORE_2_ID);
+    const base1 = shiprocketService.getShiprocketConfig(1);
+    effectiveSettings = {
+      shiprocket_company_id: base2.companyId,
+      shiprocket_channel_id: base2.channelId,
+      settings_conflict: null
+    };
+    peerSettings = {
+      shiprocket_company_id: base1.companyId,
+      shiprocket_channel_id: base1.channelId,
+      settings_conflict: null
+    };
   }
 
-  const targetNum = String(ord.order_number).trim().toUpperCase();
-  const remoteMatch = (lookup.orders || []).find(
-    (r) => String(r?.channel_order_id || r?.order_id || '').trim().toUpperCase() === targetNum
-  );
-  if (!remoteMatch) {
+  if (effectiveSettings?.settings_conflict) {
+    return {
+      found: false,
+      ambiguous: false,
+      code: effectiveSettings.settings_conflict.code || 'SETTINGS_CONFLICT',
+      error: effectiveSettings.settings_conflict.message || 'Conflicting Store 2 logistics settings.'
+    };
+  }
+
+  let validated = null;
+  if (ord.shiprocket_order_id) {
+    const byId = await shiprocketService.getShiprocketOrderById(ord.shiprocket_order_id, STORE_2_ID);
+    if (!byId.ok || byId.ambiguous) {
+      return { found: false, ambiguous: Boolean(byId.ambiguous), error: byId.error || 'Shiprocket order lookup failed.' };
+    }
+    validated = fulfillmentService.validateAndExtractRemoteOrderMatch({
+      storeId: STORE_2_ID,
+      remoteOrder: byId.order,
+      expectedChannelOrderId: ord.order_number,
+      expectedSellerId: effectiveSettings.shiprocket_company_id,
+      expectedChannelId: effectiveSettings.shiprocket_channel_id,
+      peerChannelId: peerSettings?.shiprocket_channel_id || null,
+      boundSrOrderId: ord.shiprocket_order_id || null,
+      boundSrShipmentId: ord.shiprocket_shipment_id || null,
+      boundAwb: ord.awb_code || null,
+      persistedChannelId: ord.shiprocket_channel_id || null,
+      persistedCompanyId: ord.shiprocket_company_id || null,
+      authenticatedSellerId: byId.sellerCompanyId
+    });
+  } else {
+    const lookup = await shiprocketService.lookupOrdersBySearch(ord.order_number, STORE_2_ID);
+    if (!lookup.ok || lookup.ambiguous) {
+      return { found: false, ambiguous: Boolean(lookup.ambiguous), error: lookup.error || 'Shiprocket search lookup failed.' };
+    }
+    validated = fulfillmentService.validateAndExtractRemoteOrderMatch({
+      storeId: STORE_2_ID,
+      remoteOrders: lookup.orders || [],
+      expectedChannelOrderId: ord.order_number,
+      expectedSellerId: effectiveSettings.shiprocket_company_id,
+      expectedChannelId: effectiveSettings.shiprocket_channel_id,
+      peerChannelId: peerSettings?.shiprocket_channel_id || null,
+      boundSrOrderId: ord.shiprocket_order_id || null,
+      boundSrShipmentId: ord.shiprocket_shipment_id || null,
+      boundAwb: ord.awb_code || null,
+      persistedChannelId: ord.shiprocket_channel_id || null,
+      persistedCompanyId: ord.shiprocket_company_id || null,
+      authenticatedSellerId: lookup.sellerCompanyId
+    });
+  }
+
+  if (!validated.ok) {
+    return { found: false, ambiguous: Boolean(validated.ambiguous), code: validated.code, error: validated.reason };
+  }
+  if (!validated.found) {
     return { found: false, ambiguous: false };
   }
 
-  const remoteSrOrderId = remoteMatch.id || remoteMatch.order_id || null;
-  const firstShipment = Array.isArray(remoteMatch.shipments) ? remoteMatch.shipments[0] : (remoteMatch.shipment || {});
-  const remoteShipmentId = firstShipment?.id || remoteMatch.shipment_id || null;
-  const remoteAwb = firstShipment?.awb || remoteMatch.awb_code || null;
-  const remoteCourier = firstShipment?.courier || remoteMatch.courier_name || null;
-  const nextStatus = remoteAwb ? 'AWB_ASSIGNED' : 'NEW';
+  const remoteSrOrderId = validated.srOrderId;
+  const remoteShipmentId = validated.srShipmentId;
+  const remoteAwb = validated.awbCode;
+  const remoteCourier = validated.courierName;
+  const statusCol = isCustomForge ? 'production_status' : 'fulfillment_status';
 
-  const opsCols = await tableHasColumns(table, ['shiprocket_order_id', 'shiprocket_shipment_id', 'awb_code', 'courier_name', 'shiprocket_status']);
-  if (opsCols.shiprocket_order_id && remoteSrOrderId) {
-    await pool.execute(
-      `UPDATE ${table}
-       SET shiprocket_order_id = ?,
-           shiprocket_shipment_id = COALESCE(?, shiprocket_shipment_id),
-           awb_code = COALESCE(?, awb_code),
-           courier_name = COALESCE(?, courier_name)
-           ${opsCols.shiprocket_status ? ', shiprocket_status = ?' : ''}
-       WHERE id = ? AND store_id = 2`,
-      [remoteSrOrderId, remoteShipmentId, remoteAwb, remoteCourier, ...(opsCols.shiprocket_status ? [nextStatus] : []), ord.id]
-    ).catch(() => {});
+  const opsCols = await tableHasColumns(table, [
+    'shiprocket_order_id',
+    'shiprocket_shipment_id',
+    'awb_code',
+    'courier_name',
+    'shiprocket_status',
+    'shiprocket_channel_id',
+    'shiprocket_company_id'
+  ]);
+  if (!opsCols.shiprocket_order_id) {
+    throw Object.assign(new Error(`Required column shiprocket_order_id missing on ${table} during reconciliation.`), {
+      statusCode: 503,
+      code: 'RECONCILE_SCHEMA_INCOMPLETE'
+    });
   }
 
-  return {
-    found: true,
-    synced: true,
-    reconciled: true,
-    already_synced: true,
-    created: false,
-    shiprocket_order_id: remoteSrOrderId,
-    shiprocket_shipment_id: remoteShipmentId,
-    awb_code: remoteAwb,
-    courier_name: remoteCourier
+  const snapSrOrderId = ord.shiprocket_order_id ? String(ord.shiprocket_order_id) : null;
+  const snapSrShipId = ord.shiprocket_shipment_id ? String(ord.shiprocket_shipment_id) : null;
+  const snapAwb = ord.awb_code ? String(ord.awb_code).trim() : null;
+  const snapStatusUpper = String(ord.shiprocket_status || '').toUpperCase();
+  const allowedReconcileStates = new Set(['SYNC_UNCERTAIN', 'DISPATCHING', 'AWB_UNCERTAIN', '', 'NEW']);
+
+  const runLegacyReconcileUpdate = async (dbConn, inRealTx) => {
+    let lockedOrd = ord;
+    if (inRealTx) {
+      const selectExtras = [
+        'shiprocket_order_id',
+        opsCols.shiprocket_shipment_id ? 'shiprocket_shipment_id' : 'NULL AS shiprocket_shipment_id',
+        opsCols.awb_code ? 'awb_code' : 'NULL AS awb_code',
+        opsCols.courier_name ? 'courier_name' : 'NULL AS courier_name',
+        opsCols.shiprocket_status ? 'shiprocket_status' : 'NULL AS shiprocket_status',
+        opsCols.shiprocket_channel_id ? 'shiprocket_channel_id' : 'NULL AS shiprocket_channel_id',
+        opsCols.shiprocket_company_id ? 'shiprocket_company_id' : 'NULL AS shiprocket_company_id'
+      ].join(', ');
+      const [lockedRows] = await dbConn.execute(
+        `SELECT id, order_number, ${statusCol} AS current_stage, ${selectExtras}
+         FROM ${table} WHERE id = ? AND store_id = 2 LIMIT 1 FOR UPDATE`,
+        [ord.id]
+      );
+      if (!lockedRows || !lockedRows[0]) {
+        throw Object.assign(new Error(`Order ${ord.order_number} vanished under reconciliation lock.`), {
+          statusCode: 409,
+          code: 'TARGET_ORDER_VANISHED_UNDER_LOCK'
+        });
+      }
+      lockedOrd = lockedRows[0];
+    }
+
+    const curSrOrderId = lockedOrd.shiprocket_order_id ? String(lockedOrd.shiprocket_order_id) : null;
+    const curSrShipId = lockedOrd.shiprocket_shipment_id ? String(lockedOrd.shiprocket_shipment_id) : null;
+    const curAwb = lockedOrd.awb_code ? String(lockedOrd.awb_code).trim() : null;
+    const curStatusUpper = String(lockedOrd.shiprocket_status || '').toUpperCase();
+
+    if (
+      curSrOrderId !== snapSrOrderId ||
+      curSrShipId !== snapSrShipId ||
+      curAwb !== snapAwb ||
+      curStatusUpper !== snapStatusUpper ||
+      !allowedReconcileStates.has(curStatusUpper)
+    ) {
+      throw Object.assign(
+        new Error(`Reconciliation fence lost or concurrent state drift detected on order ${ord.order_number}.`),
+        { statusCode: 409, code: 'RECONCILE_PERSISTENCE_FAILED' }
+      );
+    }
+
+    if (
+      (curSrOrderId && String(curSrOrderId) !== String(remoteSrOrderId)) ||
+      (curSrShipId && remoteShipmentId && String(curSrShipId) !== String(remoteShipmentId)) ||
+      (curAwb && remoteAwb && String(curAwb) !== String(remoteAwb)) ||
+      (lockedOrd.shiprocket_channel_id && validated.channelId && Number(lockedOrd.shiprocket_channel_id) !== Number(validated.channelId)) ||
+      (lockedOrd.shiprocket_company_id && validated.companyId && Number(lockedOrd.shiprocket_company_id) !== Number(validated.companyId))
+    ) {
+      throw Object.assign(
+        new Error(`Locked order identity conflicts with Shiprocket reconciliation payload for ${ord.order_number}.`),
+        { statusCode: 409, code: 'RECONCILE_PERSISTENCE_FAILED' }
+      );
+    }
+
+    const effectiveAwb = remoteAwb || curAwb || null;
+    const effectiveCourier = remoteCourier || lockedOrd.courier_name || null;
+    const effectiveShipmentId = remoteShipmentId || curSrShipId || null;
+    const nextStatus = effectiveAwb ? 'AWB_ASSIGNED' : 'NEW';
+
+    const sets = [
+      'shiprocket_order_id = ?',
+      'shiprocket_shipment_id = COALESCE(?, shiprocket_shipment_id)',
+      'awb_code = COALESCE(?, awb_code)',
+      'courier_name = COALESCE(?, courier_name)'
+    ];
+    const params = [remoteSrOrderId, effectiveShipmentId, effectiveAwb, effectiveCourier];
+    if (opsCols.shiprocket_status) {
+      sets.push("shiprocket_status = CASE WHEN UPPER(COALESCE(shiprocket_status, '')) IN ('SHIPPED', 'IN_TRANSIT', 'OUT_FOR_DELIVERY', 'DELIVERED', 'RTO_INITIATED', 'RTO_DELIVERED', 'CANCELLED') THEN shiprocket_status ELSE ? END");
+      params.push(nextStatus);
+    }
+    if (opsCols.shiprocket_channel_id) {
+      sets.push('shiprocket_channel_id = COALESCE(shiprocket_channel_id, ?)');
+      params.push(validated.channelId || null);
+    }
+    if (opsCols.shiprocket_company_id) {
+      sets.push('shiprocket_company_id = COALESCE(shiprocket_company_id, ?)');
+      params.push(validated.companyId || null);
+    }
+    params.push(ord.id, remoteSrOrderId);
+    if (effectiveAwb) {
+      params.push(effectiveAwb);
+    }
+
+    const [updRes] = await dbConn.execute(
+      `UPDATE ${table}
+       SET ${sets.join(', ')}
+       WHERE id = ? AND store_id = 2
+         AND (shiprocket_order_id IS NULL OR shiprocket_order_id = ?)
+         ${effectiveAwb ? 'AND (awb_code IS NULL OR awb_code = ?)' : ''}
+         AND UPPER(COALESCE(shiprocket_status, '')) IN ('SYNC_UNCERTAIN', 'DISPATCHING', 'AWB_UNCERTAIN', '', 'NEW')`,
+      params
+    );
+
+    if (Number(updRes?.affectedRows || 0) !== 1) {
+      throw Object.assign(
+        new Error(`Fenced reconciliation persistence failed or lost state fence for order ${ord.order_number}.`),
+        { statusCode: 409, code: 'RECONCILE_PERSISTENCE_FAILED' }
+      );
+    }
+
+    return {
+      found: true,
+      reconciled: true,
+      synced: true,
+      shiprocket_order_id: remoteSrOrderId,
+      shiprocket_shipment_id: effectiveShipmentId,
+      awb_code: effectiveAwb,
+      courier_name: effectiveCourier,
+      channel_id: validated.channelId,
+      company_id: validated.companyId,
+      shiprocket_status: nextStatus
+    };
   };
+
+  let connection = null;
+  let usePoolFallback = false;
+  try {
+    connection = await pool.getConnection();
+  } catch (connErr) {
+    const connRootCode = connErr?.code || connErr?.errors?.[0]?.code || '';
+    if (process.env.NODE_ENV === 'production' || !['ECONNREFUSED', 'ER_ACCESS_DENIED_ERROR', 'ENOTFOUND'].includes(connRootCode)) {
+      throw connErr;
+    }
+    usePoolFallback = true;
+  }
+
+  if (usePoolFallback) {
+    return runLegacyReconcileUpdate(pool, false);
+  }
+
+  try {
+    await connection.beginTransaction();
+    const out = await runLegacyReconcileUpdate(connection, true);
+    await connection.commit();
+    return out;
+  } catch (txErr) {
+    await connection.rollback().catch(() => {});
+    throw txErr;
+  } finally {
+    if (connection) connection.release();
+  }
 };
 
 /**
@@ -1230,19 +1452,70 @@ const syncOrderToShiprocket = async ({
       }
     }
 
-    // Verify pickup location before claiming/creating remote order
-    const targetPickupLoc = pickupLocation || cfg.pickupLocation;
-    const pickupCheck = await shiprocketService.verifyPickupLocation({ storeId: STORE_2_ID, pickupLocation: targetPickupLoc });
-    const strictPickup = String(process.env.MARSHANS_SHIPROCKET_REQUIRE_VERIFIED_PICKUP || 'false').toLowerCase() === 'true';
-    if (pickupCheck.status === 'missing' || pickupCheck.status === 'unverified' || (strictPickup && !pickupCheck.verified)) {
+    // Verify pickup location + fresh seller/channel ownership before claiming/creating remote order
+    const fulfillmentService = require('./fulfillmentService');
+    const [effectiveSettings, peerSettings] = await Promise.all([
+      fulfillmentService.getEffectiveStoreLogisticsSettings(STORE_2_ID, { strict: true }),
+      fulfillmentService.getEffectiveStoreLogisticsSettings(1, { strict: false })
+    ]);
+    if (effectiveSettings.settings_conflict) {
       return {
         synced: false,
-        code: pickupCheck.reason || 'PICKUP_LOCATION_INVALID',
-        reason: pickupCheck.status === 'unverified'
+        code: effectiveSettings.settings_conflict.code || 'SETTINGS_CONFLICT',
+        reason: effectiveSettings.settings_conflict.message || 'Conflicting Store 2 logistics settings between DB and env.'
+      };
+    }
+
+    const targetPickupLoc = pickupLocation || effectiveSettings.pickup_location_name || cfg.pickupLocation;
+    const prereq = await shiprocketService.verifyDispatchPrerequisites({
+      storeId: STORE_2_ID,
+      pickupLocation: targetPickupLoc,
+      pickupLocationId: effectiveSettings.pickup_location_id ?? cfg.pickupLocationId ?? null,
+      pickupAddress: effectiveSettings.pickup_address ?? cfg.pickupAddress ?? null,
+      pickupPincode: effectiveSettings.pickup_pincode ?? cfg.pickupPincode ?? null,
+      apiOnlyPickupAllowed: Boolean(effectiveSettings.api_only_pickup_allowed),
+      sellerCompanyId: effectiveSettings.shiprocket_company_id ?? cfg.companyId ?? null,
+      channelId: effectiveSettings.shiprocket_channel_id ?? cfg.channelId ?? null,
+      brandName: effectiveSettings.brand_name || cfg.brandName || 'THE MARSHANS',
+      storeConfig: {
+        ...cfg,
+        pickupLocation: targetPickupLoc,
+        pickupLocationId: effectiveSettings.pickup_location_id ?? cfg.pickupLocationId,
+        pickupAddress: effectiveSettings.pickup_address ?? cfg.pickupAddress,
+        pickupPincode: effectiveSettings.pickup_pincode ?? cfg.pickupPincode,
+        companyId: effectiveSettings.shiprocket_company_id ?? cfg.companyId,
+        channelId: effectiveSettings.shiprocket_channel_id ?? cfg.channelId,
+        brandName: effectiveSettings.brand_name || cfg.brandName,
+        apiOnlyPickupAllowed: Boolean(effectiveSettings.api_only_pickup_allowed),
+        settings_conflict: effectiveSettings.settings_conflict || null
+      },
+      peerConfig: {
+        ...shiprocketService.getShiprocketConfig(1),
+        pickupLocation: peerSettings.pickup_location_name,
+        pickupLocationId: peerSettings.pickup_location_id,
+        pickupAddress: peerSettings.pickup_address,
+        pickupPincode: peerSettings.pickup_pincode,
+        companyId: peerSettings.shiprocket_company_id,
+        channelId: peerSettings.shiprocket_channel_id,
+        brandName: peerSettings.brand_name,
+        apiOnlyPickupAllowed: Boolean(peerSettings.api_only_pickup_allowed),
+        settings_conflict: peerSettings.settings_conflict || null
+      },
+      forceRefresh: true
+    });
+    const pickupCheck = prereq.pickupCheck || { status: 'unverified', verified: false, reason: prereq.reason };
+    if (!prereq.verified) {
+      return {
+        synced: false,
+        code: prereq.reason || 'PICKUP_LOCATION_INVALID',
+        pickup_status: pickupCheck.status || 'unverified',
+        phone_verified: Boolean(pickupCheck.phone_verified),
+        api_eligible: Boolean(pickupCheck.api_eligible),
+        reason: prereq.error || (pickupCheck.status === 'unverified'
           ? `Pickup location '${pickupCheck.pickupLocation}' is unverified/inactive in Shiprocket.`
           : (pickupCheck.status === 'missing'
               ? `Pickup location '${pickupCheck.pickupLocation}' was not found in Shiprocket pickup addresses.`
-              : (pickupCheck.error || 'Pickup location could not be verified in Shiprocket.'))
+              : 'Shiprocket pickup or channel verification failed.'))
       };
     }
 
@@ -1384,7 +1657,7 @@ const syncOrderToShiprocket = async ({
 
     const srResult = await shiprocketService.createAdhocOrder({
       order_number: ord.order_number,
-      pickup_location: pickupCheck.pickupLocation || targetPickupLoc,
+      buyer_company_name: ord.company_name || addr.company_name || null,
       billing_customer_name: buyerParts[0] || 'Customer',
       billing_last_name: buyerParts.slice(1).join(' '),
       billing_address: resolvedAddr1,
@@ -1415,9 +1688,10 @@ const syncOrderToShiprocket = async ({
       breadth_cm: Math.max(10, Number(packageDims.breadth) || 20),
       height_cm: Math.max(5, Number(packageDims.height) || 20),
       weight_kg: Math.max(0.5, Number((totalWeightGrams / 1000).toFixed(2)))
-    }, { storeId: STORE_2_ID });
+    }, { storeId: STORE_2_ID, verificationEvidence: prereq, authoritativeSettings: effectiveSettings });
 
     if (srResult.created) {
+      const createdAwbClean = shiprocketService.sanitizeAwbCode(srResult.awb_code || '') || null;
       if (srCols.shiprocket_order_id) {
         await pool.execute(
           `UPDATE ${table}
@@ -1430,32 +1704,69 @@ const syncOrderToShiprocket = async ({
           [
             srResult.shiprocket_order_id,
             srResult.shiprocket_shipment_id,
-            srResult.awb_code || null,
+            createdAwbClean,
             srResult.courier_name || null,
-            ...(opsCols.shiprocket_status ? [srResult.awb_code ? 'AWB_ASSIGNED' : 'NEW'] : []),
+            ...(opsCols.shiprocket_status ? [createdAwbClean ? 'AWB_ASSIGNED' : 'NEW'] : []),
             orderId
           ]
+        ).catch(() => {});
+      }
+
+      const shipMetaCols = await tableHasColumns('fulfillment_shipments', ['shiprocket_order_id', 'courier_name', 'shipment_status', 'shiprocket_company_id', 'shiprocket_channel_id', 'brand_name']);
+      if (shipMetaCols.shiprocket_order_id) {
+        const metaSets = [
+          'shiprocket_order_id = COALESCE(?, shiprocket_order_id)',
+          'shiprocket_shipment_id = COALESCE(?, shiprocket_shipment_id)',
+          'awb_code = COALESCE(?, awb_code)'
+        ];
+        const metaParams = [
+          srResult.shiprocket_order_id || null,
+          srResult.shiprocket_shipment_id || null,
+          createdAwbClean
+        ];
+        if (shipMetaCols.courier_name && srResult.courier_name) {
+          metaSets.push('courier_name = COALESCE(?, courier_name)');
+          metaParams.push(srResult.courier_name);
+        }
+        if (shipMetaCols.shipment_status && createdAwbClean) {
+          metaSets.push("shipment_status = CASE WHEN UPPER(COALESCE(shipment_status, 'NEW')) IN ('NEW', '') THEN 'AWB_ASSIGNED' ELSE shipment_status END");
+        }
+        if (shipMetaCols.shiprocket_company_id) {
+          metaSets.push('shiprocket_company_id = COALESCE(?, shiprocket_company_id)');
+          metaParams.push(srResult.seller_company_id || pickupCheck.sellerCompanyId || effectiveSettings.shiprocket_company_id || cfg.companyId || null);
+        }
+        if (shipMetaCols.shiprocket_channel_id) {
+          metaSets.push('shiprocket_channel_id = COALESCE(?, shiprocket_channel_id)');
+          metaParams.push(srResult.channel_id || prereq.channelCheck?.channelId || effectiveSettings.shiprocket_channel_id || cfg.channelId || null);
+        }
+        if (shipMetaCols.brand_name) {
+          metaSets.push('brand_name = COALESCE(?, brand_name)');
+          metaParams.push(srResult.brand_name || effectiveSettings.brand_name || cfg.brandName || 'THE MARSHANS');
+        }
+        await pool.execute(
+          `UPDATE fulfillment_shipments SET ${metaSets.join(', ')} WHERE store_id = 2 AND is_custom_forge = ? AND order_id = ?`,
+          [...metaParams, isCustomForge ? 1 : 0, orderId]
         ).catch(() => {});
       }
 
       if (isCustomForge) {
         await pool.execute(
           'INSERT INTO custom_forge_order_status_history (order_id, new_status, note, changed_by, created_at) VALUES (?, ?, ?, ?, NOW())',
-          [orderId, ord.production_status || 'ready_to_ship', `Shiprocket shipment created (SR #${srResult.shiprocket_order_id}) — awaiting AWB & pickup booking`, 'Shiprocket']
+          [orderId, ord.production_status || 'ready_to_ship', `Shiprocket shipment created (SR #${srResult.shiprocket_order_id})${createdAwbClean ? ` — AWB ${createdAwbClean}` : ' — awaiting AWB & pickup booking'}`, 'Shiprocket']
         );
       } else {
         await pool.execute(
           'INSERT INTO order_status_history (order_id, status, changed_by, note, created_at) VALUES (?, ?, ?, ?, NOW())',
-          [orderId, ord.fulfillment_status || 'PROCESSING', 'Shiprocket', `Shiprocket shipment created (SR #${srResult.shiprocket_order_id}) — awaiting AWB & pickup booking`]
+          [orderId, ord.fulfillment_status || 'PROCESSING', 'Shiprocket', `Shiprocket shipment created (SR #${srResult.shiprocket_order_id})${createdAwbClean ? ` — AWB ${createdAwbClean}` : ' — awaiting AWB & pickup booking'}`]
         );
       }
 
-      if (srResult.awb_code) {
+      if (createdAwbClean) {
         dispatchStore2TrackingLifecycleAfterAwb({
           orderId,
           isCustomForge,
           courierName: srResult.courier_name || ord.courier_name || ord.courier || null,
-          awbCode: srResult.awb_code
+          awbCode: createdAwbClean
         }).catch(() => {});
       }
       return srResult;
@@ -1606,12 +1917,13 @@ const assignShiprocketAwbForOrder = async ({ orderId, isCustomForge = false, cou
         shiprocket_shipment_id: rec.shiprocket_shipment_id || ord.shiprocket_shipment_id
       };
     }
-    if (!rec.found || rec.ambiguous) {
+    if (!rec.found || rec.ambiguous || !rec.reconciled) {
       throw Object.assign(
         new Error('Previous AWB assignment had an ambiguous response; reconcile remotely before retrying.'),
         { statusCode: 409, code: 'AWB_UNCERTAIN_REQUIRES_RECONCILE' }
       );
     }
+    ord.shiprocket_shipment_id = rec.shiprocket_shipment_id || ord.shiprocket_shipment_id;
   }
 
   const res = await shiprocketService.assignAwb({ shipmentId: ord.shiprocket_shipment_id, courierId, storeId: sId });
@@ -3240,205 +3552,1178 @@ const finalizeMagicCheckoutOrder = async ({
  * Inbound Shiprocket Tracking Webhook Handler (authenticated via per-store x-api-key).
  * Persistent SHA-256 deduplication survives worker restarts and multi-worker scaling.
  */
-const handleShiprocketWebhook = async (payload = {}, headerToken = '', storeId = 2) => {
-  const sId = parseInt(storeId, 10) === 1 ? 1 : 2;
-  if (!shiprocketService.verifyWebhookToken(headerToken, sId)) {
-    throw Object.assign(new Error('Invalid Shiprocket webhook token.'), { statusCode: 401 });
+const WEBHOOK_STAGE_RANK = Object.freeze({
+  NEW: 1,
+  PROCESSING: 1,
+  READY_TO_SHIP: 1,
+  ORDER_PLACED: 1,
+  QUALITY_CHECK: 1,
+  POST_PROCESSING: 1,
+  NAMEPLATE_FABRICATION: 1,
+  '3D_PRINTING': 1,
+  AWB_ASSIGNED: 2,
+  LABEL_GENERATED: 2,
+  PICKUP_SCHEDULED: 3,
+  SHIPPED: 4,
+  IN_TRANSIT: 4,
+  OUT_FOR_DELIVERY: 5,
+  DELIVERY_FAILED: 5,
+  DELIVERED: 6,
+  RTO_INITIATED: 6,
+  RTO_DELIVERED: 7,
+  RETURNED: 7,
+  CANCELLED: 7,
+  CANCELED: 7,
+  REFUNDED: 7
+});
+
+const buildOrderStageRankSql = (statusCol, srColExists) => {
+  const colExpr = srColExists
+    ? `GREATEST(
+        CASE UPPER(COALESCE(${statusCol}, ''))
+          WHEN 'NEW' THEN 1 WHEN 'PROCESSING' THEN 1 WHEN 'READY_TO_SHIP' THEN 1 WHEN 'ORDER_PLACED' THEN 1
+          WHEN 'QUALITY_CHECK' THEN 1 WHEN 'POST_PROCESSING' THEN 1 WHEN 'NAMEPLATE_FABRICATION' THEN 1 WHEN '3D_PRINTING' THEN 1
+          WHEN 'AWB_ASSIGNED' THEN 2 WHEN 'LABEL_GENERATED' THEN 2 WHEN 'PICKUP_SCHEDULED' THEN 3
+          WHEN 'SHIPPED' THEN 4 WHEN 'IN_TRANSIT' THEN 4
+          WHEN 'OUT_FOR_DELIVERY' THEN 5 WHEN 'DELIVERY_FAILED' THEN 5
+          WHEN 'DELIVERED' THEN 6 WHEN 'RTO_INITIATED' THEN 6
+          WHEN 'RTO_DELIVERED' THEN 7 WHEN 'RETURNED' THEN 7 WHEN 'CANCELLED' THEN 7 WHEN 'CANCELED' THEN 7 WHEN 'REFUNDED' THEN 7
+          ELSE 0
+        END,
+        CASE UPPER(COALESCE(shiprocket_status, ''))
+          WHEN 'NEW' THEN 1 WHEN 'PROCESSING' THEN 1 WHEN 'READY_TO_SHIP' THEN 1
+          WHEN 'AWB_ASSIGNED' THEN 2 WHEN 'LABEL_GENERATED' THEN 2 WHEN 'PICKUP_SCHEDULED' THEN 3
+          WHEN 'SHIPPED' THEN 4 WHEN 'IN_TRANSIT' THEN 4
+          WHEN 'OUT_FOR_DELIVERY' THEN 5 WHEN 'DELIVERY_FAILED' THEN 5
+          WHEN 'DELIVERED' THEN 6 WHEN 'RTO_INITIATED' THEN 6
+          WHEN 'RTO_DELIVERED' THEN 7 WHEN 'RETURNED' THEN 7 WHEN 'CANCELLED' THEN 7 WHEN 'CANCELED' THEN 7 WHEN 'REFUNDED' THEN 7
+          ELSE 0
+        END
+      )`
+    : `CASE UPPER(COALESCE(${statusCol}, ''))
+        WHEN 'NEW' THEN 1 WHEN 'PROCESSING' THEN 1 WHEN 'READY_TO_SHIP' THEN 1 WHEN 'ORDER_PLACED' THEN 1
+        WHEN 'QUALITY_CHECK' THEN 1 WHEN 'POST_PROCESSING' THEN 1 WHEN 'NAMEPLATE_FABRICATION' THEN 1 WHEN '3D_PRINTING' THEN 1
+        WHEN 'AWB_ASSIGNED' THEN 2 WHEN 'LABEL_GENERATED' THEN 2 WHEN 'PICKUP_SCHEDULED' THEN 3
+        WHEN 'SHIPPED' THEN 4 WHEN 'IN_TRANSIT' THEN 4
+        WHEN 'OUT_FOR_DELIVERY' THEN 5 WHEN 'DELIVERY_FAILED' THEN 5
+        WHEN 'DELIVERED' THEN 6 WHEN 'RTO_INITIATED' THEN 6
+        WHEN 'RTO_DELIVERED' THEN 7 WHEN 'RETURNED' THEN 7 WHEN 'CANCELLED' THEN 7 WHEN 'CANCELED' THEN 7 WHEN 'REFUNDED' THEN 7
+        ELSE 0
+      END`;
+  return colExpr;
+};
+
+/**
+ * Strictly validates mutually exclusive webhook alias pairs and rejects any malformed
+ * or non-integer identifiers before any DB lookup or mutation.
+ */
+const parseAndValidateWebhookAliases = (payload = {}) => {
+  const normText = (v) => (v !== undefined && v !== null ? String(v).trim() : '');
+  const assertPair = (v1, v2, label, { numeric = false, upper = false } = {}) => {
+    const s1 = normText(v1);
+    const s2 = normText(v2);
+    if (numeric) {
+      const p1 = shiprocketService.parseStrictPositiveInt(v1);
+      const p2 = shiprocketService.parseStrictPositiveInt(v2);
+      if ((p1.provided && !p1.valid) || (p2.provided && !p2.valid)) {
+        throw Object.assign(
+          new Error(`Malformed numeric webhook ${label} identifier ('${s1 || s2}').`),
+          { statusCode: 400, outcome: 'conflicting_identifiers', code: 'MALFORMED_WEBHOOK_IDENTIFIER' }
+        );
+      }
+      if (p1.provided && p2.provided && p1.value !== p2.value) {
+        throw Object.assign(
+          new Error(`Conflicting Shiprocket webhook ${label} aliases ('${s1}' vs '${s2}').`),
+          { statusCode: 409, outcome: 'conflicting_identifiers', code: 'CONFLICTING_WEBHOOK_ALIASES' }
+        );
+      }
+      return String(p1.value || p2.value || '');
+    }
+    if (s1 && s2) {
+      const a = upper ? s1.toUpperCase() : s1;
+      const b = upper ? s2.toUpperCase() : s2;
+      if (a !== b) {
+        throw Object.assign(
+          new Error(`Conflicting Shiprocket webhook ${label} aliases ('${s1}' vs '${s2}').`),
+          { statusCode: 409, outcome: 'conflicting_identifiers', code: 'CONFLICTING_WEBHOOK_ALIASES' }
+        );
+      }
+    }
+    return s1 || s2;
+  };
+
+  const srOrderRaw = assertPair(payload?.order_id, payload?.sr_order_id, 'order_id/sr_order_id', { numeric: true });
+  const srShipmentRaw = assertPair(payload?.shipment_id, payload?.sr_shipment_id, 'shipment_id/sr_shipment_id', { numeric: true });
+  const rawAwb = assertPair(payload?.awb, payload?.awb_code, 'awb/awb_code');
+  const orderNumber = assertPair(payload?.channel_order_id, payload?.order_number, 'channel_order_id/order_number');
+  const currentStatus = assertPair(payload?.current_status, payload?.shipment_status, 'current_status/shipment_status', { upper: true });
+
+  const chanCheck = shiprocketService.parseStrictPositiveInt(payload?.channel_id);
+  if (chanCheck.provided && !chanCheck.valid) {
+    throw Object.assign(
+      new Error(`Malformed webhook channel_id '${String(payload?.channel_id ?? '').trim()}'.`),
+      { statusCode: 400, outcome: 'conflicting_identifiers', code: 'MALFORMED_WEBHOOK_IDENTIFIER' }
+    );
+  }
+  const compCheck = shiprocketService.parseStrictPositiveInt(payload?.company_id);
+  if (compCheck.provided && !compCheck.valid) {
+    throw Object.assign(
+      new Error(`Malformed webhook company_id '${String(payload?.company_id ?? '').trim()}'.`),
+      { statusCode: 400, outcome: 'conflicting_identifiers', code: 'MALFORMED_WEBHOOK_IDENTIFIER' }
+    );
   }
 
-  const fulfillmentService = require('./fulfillmentService');
-  const srOrderId = parseInt(payload.order_id || payload.sr_order_id || 0, 10);
-  const orderNumber = String(payload.channel_order_id || payload.order_number || '').trim();
-  const baseOrderNumber = orderNumber.replace(/-P\d+$/i, '');
-  const awbCode = String(payload.awb || payload.awb_code || '').trim();
-  const courierName = String(payload.courier_name || '').trim();
-  const currentStatus = String(payload.current_status || payload.shipment_status || '').trim().toUpperCase();
+  const srOrderId = srOrderRaw ? Number(srOrderRaw) : 0;
+  const srShipmentId = srShipmentRaw ? Number(srShipmentRaw) : 0;
+  const hasDummyAwb = Boolean(rawAwb && shiprocketService.isDummyOrInvalidAwb(rawAwb));
+  const awbCode = shiprocketService.sanitizeAwbCode(rawAwb);
 
-  if (!srOrderId && !orderNumber && !awbCode) {
-    return { updated: false, reason: 'No matching order identifier in Shiprocket webhook' };
+  return {
+    srOrderId,
+    srShipmentId,
+    rawAwb,
+    hasDummyAwb,
+    awbCode,
+    orderNumber,
+    currentStatus,
+    rawChan: chanCheck.value,
+    payloadCompanyId: compCheck.value
+  };
+};
+
+const isHistoricalChannel13324889AllowedForTarget = ({
+  rawChan,
+  storeId,
+  orderRow,
+  targetShipment,
+  srOrderId = 0,
+  awbCode = ''
+}) => {
+  if (Number(rawChan) !== shiprocketService.HISTORICAL_DEFAULT_CHANNEL_ID) return false;
+  if (parseInt(storeId, 10) !== 2) return false;
+
+  const explicitShipmentMatch = Boolean(
+    targetShipment &&
+    targetShipment.shiprocket_channel_id !== undefined &&
+    targetShipment.shiprocket_channel_id !== null &&
+    Number(targetShipment.shiprocket_channel_id) === shiprocketService.HISTORICAL_DEFAULT_CHANNEL_ID
+  );
+  const explicitOrderMatch = Boolean(
+    orderRow &&
+    orderRow.shiprocket_channel_id !== undefined &&
+    orderRow.shiprocket_channel_id !== null &&
+    Number(orderRow.shiprocket_channel_id) === shiprocketService.HISTORICAL_DEFAULT_CHANNEL_ID
+  );
+  if (explicitShipmentMatch || explicitOrderMatch) return true;
+
+  // Legacy pre-channel historical order ONLY when exact remote shipment/order identifiers already exist
+  // AND channel columns are unset AND operator explicitly enabled historical 13324889 tracking compatibility
+  const allowLegacyFlag = shiprocketService.parseStrictBoolean(process.env.MARSHANS_ALLOW_HISTORICAL_CHANNEL_13324889_WEBHOOK);
+  if (!allowLegacyFlag) return false;
+  const noBoundChannel = (!targetShipment || !targetShipment.shiprocket_channel_id) && (!orderRow || !orderRow.shiprocket_channel_id);
+  const matchesHistoricalIds = Boolean(
+    orderRow &&
+    ((srOrderId > 0 && orderRow.shiprocket_order_id && Number(orderRow.shiprocket_order_id) === srOrderId) ||
+     (awbCode && orderRow.awb_code && String(orderRow.awb_code).trim() === awbCode))
+  );
+  return noBoundChannel && matchesHistoricalIds;
+};
+
+const resolveAuthoritativeWebhookTarget = async ({
+  candidateStores = [1, 2],
+  orderNumber = '',
+  awbCode = '',
+  srOrderId = 0,
+  srShipmentId = 0,
+  rawChan = null,
+  payloadCompanyId = null,
+  effectiveChannels = null
+}) => {
+  const matchedEntities = new Map();
+  const matchedStores = new Set();
+  let hasMigratedShipmentSchema = false;
+
+  const inspectOrderTable = async (table, storeCandidate) => {
+    const statusSelectCol = table === 'custom_forge_orders' ? 'production_status' : 'fulfillment_status';
+    const cols = await tableHasColumns(table, ['shiprocket_order_id', 'shiprocket_shipment_id', 'awb_code', 'shiprocket_status', 'shiprocket_channel_id']);
+    const optSelect = [
+      cols.awb_code ? 'awb_code' : 'NULL AS awb_code',
+      cols.shiprocket_order_id ? 'shiprocket_order_id' : 'NULL AS shiprocket_order_id',
+      cols.shiprocket_shipment_id ? 'shiprocket_shipment_id' : 'NULL AS shiprocket_shipment_id',
+      cols.shiprocket_status ? 'shiprocket_status' : 'NULL AS shiprocket_status',
+      cols.shiprocket_channel_id ? 'shiprocket_channel_id' : 'NULL AS shiprocket_channel_id'
+    ].join(', ');
+    const condParts = ['order_number = ?'];
+    const params = [storeCandidate, orderNumber || '__NONE__'];
+    if (cols.awb_code) {
+      condParts.push('awb_code = ?');
+      params.push(awbCode || '__NONE__');
+    }
+    if (cols.shiprocket_order_id) {
+      condParts.push('shiprocket_order_id = ?');
+      params.push(srOrderId || 0);
+    }
+    if (cols.shiprocket_shipment_id) {
+      condParts.push('shiprocket_shipment_id = ?');
+      params.push(srShipmentId || 0);
+    }
+    let rows = [];
+    try {
+      const [execRows] = await pool.execute(
+        `SELECT id, order_number, store_id, customer_email, customer_name, customer_phone, shipping_address, ${statusSelectCol} AS current_fulfillment_status, ${optSelect}
+         FROM ${table}
+         WHERE store_id = ? AND (${condParts.join(' OR ')})
+         LIMIT 10`,
+        params
+      );
+      rows = Array.isArray(execRows) ? execRows : [];
+    } catch (qErr) {
+      if (table === 'custom_forge_orders' && qErr?.code === 'ER_NO_SUCH_TABLE') {
+        rows = [];
+      } else {
+        throw qErr;
+      }
+    }
+    for (const row of (Array.isArray(rows) ? rows : [])) {
+      const entityStore = parseInt(row.store_id || storeCandidate, 10) === 1 ? 1 : 2;
+      const isCf = table === 'custom_forge_orders';
+      const key = `${entityStore}:${isCf ? 'cf' : 'retail'}:${row.id}`;
+      matchedStores.add(entityStore);
+      const existing = matchedEntities.get(key) || { storeId: entityStore, isCf, table, orderRow: null, shipments: [] };
+      existing.table = table;
+      existing.orderRow = row;
+      matchedEntities.set(key, existing);
+    }
+  };
+
+  const inspectShipmentTable = async (storeCandidate) => {
+    const fsCols = await tableHasColumns('fulfillment_shipments', [
+      'parcel_index',
+      'channel_order_id',
+      'order_number',
+      'awb_code',
+      'shiprocket_order_id',
+      'shiprocket_shipment_id',
+      'shiprocket_channel_id',
+      'shiprocket_company_id'
+    ]);
+    if (!fsCols.order_number || !fsCols.channel_order_id) {
+      if (process.env.NODE_ENV === 'production') {
+        throw Object.assign(
+          new Error('Migration 027 fulfillment_shipments schema is required in production webhook resolution.'),
+          { statusCode: 503, code: 'MIGRATION_027_REQUIRED', outcome: 'failed' }
+        );
+      }
+      return;
+    }
+    hasMigratedShipmentSchema = true;
+    let fsRows = [];
+    try {
+      const [execFsRows] = await pool.execute(
+        `SELECT id, store_id, order_id, is_custom_forge${fsCols.parcel_index ? ', parcel_index' : ''}, channel_order_id, order_number, awb_code, shiprocket_order_id${fsCols.shiprocket_shipment_id ? ', shiprocket_shipment_id' : ''}${fsCols.shiprocket_channel_id ? ', shiprocket_channel_id' : ''}${fsCols.shiprocket_company_id ? ', shiprocket_company_id' : ''}
+         FROM fulfillment_shipments
+         WHERE store_id = ?
+           AND (channel_order_id = ? OR order_number = ? OR awb_code = ? OR shiprocket_order_id = ?${fsCols.shiprocket_shipment_id ? ' OR shiprocket_shipment_id = ?' : ''})
+         LIMIT 10`,
+        [
+          storeCandidate,
+          orderNumber || '__NONE__',
+          orderNumber || '__NONE__',
+          awbCode || '__NONE__',
+          srOrderId ? String(srOrderId) : '__NONE__',
+          ...(fsCols.shiprocket_shipment_id ? [srShipmentId ? String(srShipmentId) : '__NONE__'] : [])
+        ]
+      );
+      fsRows = Array.isArray(execFsRows) ? execFsRows : [];
+    } catch (fsErr) {
+      if (fsErr?.code !== 'ER_NO_SUCH_TABLE') throw fsErr;
+    }
+    for (const fs of (Array.isArray(fsRows) ? fsRows : [])) {
+      const entityStore = parseInt(fs.store_id || storeCandidate, 10) === 1 ? 1 : 2;
+      const isCf = Boolean(fs.is_custom_forge);
+      const key = `${entityStore}:${isCf ? 'cf' : 'retail'}:${fs.order_id}`;
+      matchedStores.add(entityStore);
+      const existing = matchedEntities.get(key) || {
+        storeId: entityStore,
+        isCf,
+        table: isCf ? 'custom_forge_orders' : 'orders',
+        orderRow: null,
+        shipments: []
+      };
+      if (!existing.shipments.some((s) => Number(s.id) === Number(fs.id))) {
+        existing.shipments.push(fs);
+      }
+      matchedEntities.set(key, existing);
+    }
+  };
+
+  for (const sc of candidateStores) {
+    await inspectOrderTable('orders', sc);
+    if (sc === 2) {
+      await inspectOrderTable('custom_forge_orders', 2);
+    }
+    await inspectShipmentTable(sc);
   }
 
-  // Persistent database-level deduplication (survives server restarts & multiple Node workers)
-  const persistentWh = await fulfillmentService.recordPersistentWebhookEvent({ storeId: sId, payload }).catch(() => ({ persistent: false, duplicate: false }));
-  if (persistentWh.duplicate) {
-    const normDup = shiprocketService.normalizeShiprocketTrackingStatus(currentStatus);
+  if (matchedStores.size > 1) {
+    throw Object.assign(new Error('Ambiguous webhook identifier matched both Store 1 and Store 2.'), {
+      statusCode: 409,
+      outcome: 'conflicting_identifiers'
+    });
+  }
+  if (matchedEntities.size > 1) {
+    throw Object.assign(new Error('Conflicting Shiprocket webhook identifiers matched multiple orders within the same store.'), {
+      statusCode: 409,
+      outcome: 'conflicting_identifiers'
+    });
+  }
+
+  if (matchedEntities.size === 1) {
+    const match = Array.from(matchedEntities.values())[0];
+    if (!match.orderRow && match.shipments.length > 0) {
+      const refOrderId = match.shipments[0].order_id;
+      const statusSelectCol = match.isCf ? 'production_status' : 'fulfillment_status';
+      const cols = await tableHasColumns(match.table, ['shiprocket_order_id', 'shiprocket_shipment_id', 'awb_code', 'shiprocket_status', 'shiprocket_channel_id']);
+      const optSelect = [
+        cols.awb_code ? 'awb_code' : 'NULL AS awb_code',
+        cols.shiprocket_order_id ? 'shiprocket_order_id' : 'NULL AS shiprocket_order_id',
+        cols.shiprocket_shipment_id ? 'shiprocket_shipment_id' : 'NULL AS shiprocket_shipment_id',
+        cols.shiprocket_status ? 'shiprocket_status' : 'NULL AS shiprocket_status',
+        cols.shiprocket_channel_id ? 'shiprocket_channel_id' : 'NULL AS shiprocket_channel_id'
+      ].join(', ');
+      const [oRows] = await pool.execute(
+        `SELECT id, order_number, store_id, customer_email, customer_name, customer_phone, shipping_address, ${statusSelectCol} AS current_fulfillment_status, ${optSelect}
+         FROM ${match.table} WHERE id = ? AND store_id = ? LIMIT 1`,
+        [refOrderId, match.storeId]
+      );
+      if (!oRows || !oRows[0]) {
+        throw Object.assign(new Error(`Orphaned shipment row references missing ${match.table} id=${refOrderId}.`), {
+          statusCode: 409,
+          outcome: 'conflicting_identifiers',
+          code: 'ORPHANED_SHIPMENT_ORDER'
+        });
+      }
+      match.orderRow = oRows[0];
+    }
+
+    if (match.orderRow) {
+      const o = match.orderRow;
+      let targetShipment = null;
+
+      let allowUnboundAdoption = false;
+      if (match.shipments.length > 0) {
+        allowUnboundAdoption = true;
+        const hasParcelSuffix = Boolean(orderNumber && /-P\d+$/i.test(orderNumber));
+        // Load all shipments belonging to this order without swallowing SQL failures
+        const fsColsAll = await tableHasColumns('fulfillment_shipments', ['parcel_index', 'shiprocket_shipment_id', 'shiprocket_channel_id', 'shiprocket_company_id']);
+        const [allOrderShips] = await pool.execute(
+          `SELECT id, store_id, order_id, is_custom_forge${fsColsAll.parcel_index ? ', parcel_index' : ''}, channel_order_id, order_number, awb_code, shiprocket_order_id, shipment_status${fsColsAll.shiprocket_shipment_id ? ', shiprocket_shipment_id' : ''}${fsColsAll.shiprocket_channel_id ? ', shiprocket_channel_id' : ''}${fsColsAll.shiprocket_company_id ? ', shiprocket_company_id' : ''}
+           FROM fulfillment_shipments WHERE store_id = ? AND order_id = ? AND is_custom_forge = ? ORDER BY parcel_index ASC, id ASC LIMIT 20`,
+          [match.storeId, o.id, match.isCf ? 1 : 0]
+        );
+        if (!Array.isArray(allOrderShips) || allOrderShips.length === 0) {
+          throw Object.assign(new Error(`Incomplete or missing shipment sibling set for order ${o.order_number}.`), {
+            statusCode: 503,
+            outcome: 'failed',
+            code: 'INCOMPLETE_SHIPMENT_SIBLINGS'
+          });
+        }
+        const parcelPool = allOrderShips;
+        const multiParcel = parcelPool.length > 1;
+
+        const parcelMatches = parcelPool.filter((sh) => {
+          const orderNumMatches = !orderNumber || (
+            String(sh.channel_order_id || '').trim() === orderNumber ||
+            (!hasParcelSuffix && !multiParcel && String(sh.order_number || '').trim() === orderNumber)
+          );
+          const srOrderMatches = !(srOrderId > 0) || (sh.shiprocket_order_id && Number(sh.shiprocket_order_id) === srOrderId);
+          const srShipMatches = !(srShipmentId > 0) || (sh.shiprocket_shipment_id && Number(sh.shiprocket_shipment_id) === srShipmentId);
+          const awbMatches = !awbCode || (sh.awb_code && String(sh.awb_code).trim() === awbCode);
+          return orderNumMatches && srOrderMatches && srShipMatches && awbMatches;
+        });
+
+        if (parcelMatches.length === 0) {
+          throw Object.assign(new Error(`Webhook identifiers failed strict single-parcel agreement on order ${o.order_number}.`), {
+            statusCode: 409,
+            outcome: 'conflicting_identifiers'
+          });
+        }
+        if (parcelMatches.length > 1) {
+          throw Object.assign(new Error(`Ambiguous webhook identifiers matched ${parcelMatches.length} parcels on order ${o.order_number}.`), {
+            statusCode: 409,
+            outcome: 'conflicting_identifiers'
+          });
+        }
+        targetShipment = parcelMatches[0];
+
+        const parcelHasLinkage = Boolean(
+          targetShipment.shiprocket_order_id ||
+          targetShipment.shiprocket_shipment_id ||
+          targetShipment.awb_code
+        );
+        if (!parcelHasLinkage) {
+          throw Object.assign(
+            new Error(`Shipment ${targetShipment.channel_order_id} has no bound Shiprocket IDs or AWB; refusing remote adoption by local order number alone.`),
+            { statusCode: 409, outcome: 'conflicting_identifiers', code: 'UNLINKED_REMOTE_SHIPMENT_REJECTED' }
+          );
+        }
+
+        if (orderNumber && targetShipment.channel_order_id && String(targetShipment.channel_order_id).trim() !== orderNumber) {
+          if (hasParcelSuffix || multiParcel || String(targetShipment.order_number || '').trim() !== orderNumber) {
+            throw Object.assign(new Error(`Conflicting parcel order identifier ${orderNumber} vs ${targetShipment.channel_order_id}.`), {
+              statusCode: 409,
+              outcome: 'conflicting_identifiers'
+            });
+          }
+        }
+        if (rawChan && targetShipment.shiprocket_channel_id && Number(targetShipment.shiprocket_channel_id) !== Number(rawChan)) {
+          throw Object.assign(new Error(`Conflicting channel_id ${rawChan} on shipment ${targetShipment.channel_order_id}.`), {
+            statusCode: 409,
+            outcome: 'conflicting_identifiers'
+          });
+        }
+        if (payloadCompanyId && targetShipment.shiprocket_company_id && Number(targetShipment.shiprocket_company_id) !== Number(payloadCompanyId)) {
+          throw Object.assign(new Error(`Conflicting company_id ${payloadCompanyId} on shipment ${targetShipment.channel_order_id}.`), {
+            statusCode: 409,
+            outcome: 'conflicting_identifiers'
+          });
+        }
+        if (!multiParcel) {
+          if (srOrderId > 0 && o.shiprocket_order_id && Number(o.shiprocket_order_id) !== srOrderId) {
+            throw Object.assign(new Error(`Conflicting Shiprocket order_id ${srOrderId} for order ${o.order_number}.`), { statusCode: 409, outcome: 'conflicting_identifiers' });
+          }
+          if (srShipmentId > 0 && o.shiprocket_shipment_id && Number(o.shiprocket_shipment_id) !== srShipmentId) {
+            throw Object.assign(new Error(`Conflicting Shiprocket shipment_id ${srShipmentId} for order ${o.order_number}.`), { statusCode: 409, outcome: 'conflicting_identifiers' });
+          }
+          if (awbCode && o.awb_code && String(o.awb_code).trim() !== awbCode) {
+            throw Object.assign(new Error(`Conflicting AWB ${awbCode} for order ${o.order_number}.`), { statusCode: 409, outcome: 'conflicting_identifiers' });
+          }
+        }
+      } else {
+        // Legacy order without fulfillment_shipments row: require exact order_number and strict remote agreement
+        if (orderNumber && o.order_number && String(o.order_number).trim() !== orderNumber) {
+          throw Object.assign(new Error(`Conflicting order number ${orderNumber} for order ${o.order_number}.`), {
+            statusCode: 409,
+            outcome: 'conflicting_identifiers'
+          });
+        }
+        if (srOrderId > 0 && o.shiprocket_order_id && Number(o.shiprocket_order_id) !== srOrderId) {
+          throw Object.assign(new Error(`Conflicting Shiprocket order_id ${srOrderId} for order ${o.order_number} (bound to ${o.shiprocket_order_id}).`), {
+            statusCode: 409,
+            outcome: 'conflicting_identifiers'
+          });
+        }
+        if (srShipmentId > 0 && o.shiprocket_shipment_id && Number(o.shiprocket_shipment_id) !== srShipmentId) {
+          throw Object.assign(new Error(`Conflicting Shiprocket shipment_id ${srShipmentId} for order ${o.order_number} (bound to ${o.shiprocket_shipment_id}).`), {
+            statusCode: 409,
+            outcome: 'conflicting_identifiers'
+          });
+        }
+        if (awbCode && o.awb_code && String(o.awb_code).trim() !== awbCode) {
+          throw Object.assign(new Error(`Conflicting AWB ${awbCode} for order ${o.order_number} (bound to ${o.awb_code}).`), {
+            statusCode: 409,
+            outcome: 'conflicting_identifiers'
+          });
+        }
+        if (rawChan && o.shiprocket_channel_id && Number(o.shiprocket_channel_id) !== Number(rawChan)) {
+          throw Object.assign(new Error(`Conflicting channel_id ${rawChan} for order ${o.order_number}.`), {
+            statusCode: 409,
+            outcome: 'conflicting_identifiers'
+          });
+        }
+        const matchedSrOrder = Boolean(srOrderId > 0 && o.shiprocket_order_id && Number(o.shiprocket_order_id) === srOrderId);
+        const matchedSrShip = Boolean(srShipmentId > 0 && o.shiprocket_shipment_id && Number(o.shiprocket_shipment_id) === srShipmentId);
+        const matchedAwb = Boolean(awbCode && o.awb_code && String(o.awb_code).trim() === awbCode);
+        const matchedPersistedRemote = matchedSrOrder || matchedSrShip || matchedAwb;
+        if (!matchedPersistedRemote) {
+          throw Object.assign(
+            new Error(`Order ${o.order_number} did not match any supplied persisted Shiprocket order_id, shipment_id, or AWB; refusing order_number-only correlation.`),
+            { statusCode: 409, outcome: 'conflicting_identifiers', code: 'UNLINKED_REMOTE_SHIPMENT_REJECTED' }
+          );
+        }
+
+        const storeChan = match.storeId === 1 ? effectiveChannels?.chan1 : effectiveChannels?.chan2;
+        const storeComp = match.storeId === 1 ? effectiveChannels?.comp1 : effectiveChannels?.comp2;
+        const hasUnboundSuppliedRemote = Boolean(
+          (srOrderId > 0 && !o.shiprocket_order_id) ||
+          (srShipmentId > 0 && !o.shiprocket_shipment_id) ||
+          (awbCode && !o.awb_code)
+        );
+        const channelVerifiedMatch = Boolean(
+          rawChan &&
+          storeChan &&
+          Number(rawChan) === Number(storeChan) &&
+          (!storeComp || !payloadCompanyId || Number(payloadCompanyId) === Number(storeComp)) &&
+          (!orderNumber || !o.order_number || String(o.order_number).trim() === orderNumber)
+        );
+        if (hasUnboundSuppliedRemote && !channelVerifiedMatch && (hasMigratedShipmentSchema || process.env.NODE_ENV === 'production')) {
+          throw Object.assign(
+            new Error(`Refusing adoption of unbound Shiprocket identifier(s) on legacy order ${o.order_number} without verified store channel and seller ownership.`),
+            { statusCode: 409, outcome: 'conflicting_identifiers', code: 'UNBOUND_REMOTE_ID_REJECTED' }
+          );
+        }
+        allowUnboundAdoption = channelVerifiedMatch;
+      }
+
+      return {
+        found: true,
+        storeId: match.storeId,
+        table: match.table,
+        orderRow: match.orderRow,
+        shipments: match.shipments,
+        targetShipment,
+        allowUnboundAdoption
+      };
+    }
+  }
+
+  return { found: false, storeId: null, table: null, orderRow: null, shipments: [], targetShipment: null };
+};
+
+const loadEffectiveWebhookStoreChannels = async (fulfillmentService) => {
+  const [s1, s2] = await Promise.all([
+    fulfillmentService.getEffectiveStoreLogisticsSettings(1, { strict: true }),
+    fulfillmentService.getEffectiveStoreLogisticsSettings(2, { strict: true })
+  ]);
+  if (s1?.settings_conflict) {
+    throw Object.assign(new Error(s1.settings_conflict.message || 'Store 1 logistics settings conflict.'), {
+      statusCode: 409,
+      code: s1.settings_conflict.code || 'SETTINGS_CONFLICT',
+      outcome: 'conflicting_identifiers'
+    });
+  }
+  if (s2?.settings_conflict) {
+    throw Object.assign(new Error(s2.settings_conflict.message || 'Store 2 logistics settings conflict.'), {
+      statusCode: 409,
+      code: s2.settings_conflict.code || 'SETTINGS_CONFLICT',
+      outcome: 'conflicting_identifiers'
+    });
+  }
+  const chan1 = s1?.shiprocket_channel_id || shiprocketService.getShiprocketConfig(1).channelId || null;
+  const chan2 = s2?.shiprocket_channel_id || shiprocketService.getShiprocketConfig(2).channelId || null;
+  const comp1 = s1?.shiprocket_company_id || shiprocketService.getShiprocketConfig(1).companyId || null;
+  const comp2 = s2?.shiprocket_company_id || shiprocketService.getShiprocketConfig(2).companyId || null;
+  if (chan1 && chan2 && Number(chan1) === Number(chan2)) {
+    throw Object.assign(new Error('Ambiguous shared channel_id configuration across stores.'), {
+      statusCode: 409,
+      code: 'SHARED_SELLER_CHANNEL_CONFLICT',
+      outcome: 'conflicting_identifiers'
+    });
+  }
+  return { s1, s2, chan1, chan2, comp1, comp2 };
+};
+
+const aggregateMultiParcelOrderStatus = (siblings = [], priorStageUpper = '', priorSrUpper = '', incomingStateUpper = '', isCf = false) => {
+  const statuses = (siblings || []).map((s) => String(s?.shipment_status || 'NEW').toUpperCase());
+  const allDelivered = statuses.length > 0 && statuses.every((st) => st === 'DELIVERED');
+  const allCancelled = statuses.length > 0 && statuses.every((st) => st === 'CANCELLED');
+  const allRtoDelivered = statuses.length > 0 && statuses.every((st) => st === 'RTO_DELIVERED');
+  const allCancelledOrRto = statuses.length > 0 && statuses.every((st) => st === 'CANCELLED' || st === 'RTO_DELIVERED');
+  const terminalPriorNonDelivered =
+    ['CANCELLED', 'CANCELED', 'RETURNED', 'REFUNDED', 'RTO_DELIVERED'].includes(priorStageUpper) ||
+    ['CANCELLED', 'CANCELED', 'RETURNED', 'REFUNDED', 'RTO_DELIVERED'].includes(priorSrUpper);
+
+  if (terminalPriorNonDelivered) {
     return {
-      updated: true,
+      isMultiParcel: siblings.length > 1,
+      allDelivered: false,
+      blockedByTerminalParent: true,
+      fulfillmentStatus: priorStageUpper || 'CANCELLED',
+      cfStatus: (priorStageUpper || 'cancelled').toLowerCase(),
+      shiprocketStatus: priorSrUpper || 'CANCELLED'
+    };
+  }
+  if (allDelivered && ['RETURNED', 'REFUNDED'].includes(incomingStateUpper)) {
+    return {
+      isMultiParcel: siblings.length > 1,
+      allDelivered: false,
+      fulfillmentStatus: incomingStateUpper,
+      cfStatus: incomingStateUpper === 'REFUNDED' ? 'cancelled' : 'shipped',
+      shiprocketStatus: incomingStateUpper
+    };
+  }
+  if (allDelivered) {
+    return {
+      isMultiParcel: siblings.length > 1,
+      allDelivered: true,
+      fulfillmentStatus: 'DELIVERED',
+      cfStatus: 'delivered',
+      shiprocketStatus: 'DELIVERED'
+    };
+  }
+  if (allRtoDelivered || allCancelled || allCancelledOrRto) {
+    return {
+      isMultiParcel: siblings.length > 1,
+      allDelivered: false,
+      fulfillmentStatus: 'CANCELLED',
+      cfStatus: 'cancelled',
+      shiprocketStatus: allRtoDelivered ? 'RTO_DELIVERED' : 'CANCELLED'
+    };
+  }
+
+  // Pick highest active non-delivered progression among incomplete parcels without ever downgrading
+  // an already SHIPPED/partially delivered multi-parcel parent back to PROCESSING/ready_to_ship
+  const nonDelivered = statuses.filter((st) => !['DELIVERED', 'CANCELLED', 'RTO_DELIVERED'].includes(st));
+  const RANK = {
+    NEW: 1,
+    AWB_ASSIGNED: 2,
+    LABEL_GENERATED: 2,
+    PICKUP_SCHEDULED: 3,
+    SHIPPED: 4,
+    IN_TRANSIT: 4,
+    OUT_FOR_DELIVERY: 5,
+    DELIVERY_FAILED: 5,
+    RTO_INITIATED: 6
+  };
+  let bestSr = nonDelivered[0] || 'IN_TRANSIT';
+  let bestRank = RANK[bestSr] || 0;
+  for (const st of nonDelivered) {
+    const r = RANK[st] || 0;
+    if (r >= bestRank) {
+      bestRank = r;
+      bestSr = st;
+    }
+  }
+  const anyProgressedShipped =
+    statuses.some((st) => ['PICKUP_SCHEDULED', 'SHIPPED', 'IN_TRANSIT', 'OUT_FOR_DELIVERY', 'DELIVERY_FAILED', 'RTO_INITIATED', 'DELIVERED'].includes(st)) ||
+    ['SHIPPED', 'OUT_FOR_DELIVERY', 'DELIVERED'].includes(priorStageUpper) ||
+    ['SHIPPED', 'IN_TRANSIT', 'OUT_FOR_DELIVERY', 'DELIVERY_FAILED', 'RTO_INITIATED', 'DELIVERED'].includes(priorSrUpper);
+  const keepParentShipped = bestRank >= 2 || anyProgressedShipped;
+  return {
+    isMultiParcel: siblings.length > 1,
+    allDelivered: false,
+    fulfillmentStatus: keepParentShipped ? 'SHIPPED' : (isCf ? 'ready_to_ship' : 'PROCESSING'),
+    cfStatus: keepParentShipped ? 'shipped' : 'ready_to_ship',
+    shiprocketStatus: bestSr
+  };
+};
+
+/**
+ * Inbound Shiprocket Tracking Webhook Core (store-scoped, atomic journal & transactional CAS).
+ */
+const handleShiprocketWebhookCore = async (payload = {}, storeId = 2, payloadChannelId = null, preloadedSettings = null, preResolvedTarget = null) => {
+  const sId = parseInt(storeId, 10) === 1 ? 1 : 2;
+  const fulfillmentService = require('./fulfillmentService');
+  const parsed = parseAndValidateWebhookAliases(payload);
+  const {
+    srOrderId,
+    srShipmentId,
+    rawAwb,
+    hasDummyAwb,
+    awbCode,
+    orderNumber,
+    currentStatus,
+    payloadCompanyId
+  } = parsed;
+  const courierName = String(payload.courier_name || '').trim();
+  const rawChan = payloadChannelId !== null && payloadChannelId !== undefined ? Number(payloadChannelId) : parsed.rawChan;
+
+  if (['TEST', 'PING', 'WEBHOOK_TEST'].includes(currentStatus) || hasDummyAwb || (!srOrderId && !srShipmentId && !orderNumber && !awbCode)) {
+    return {
+      updated: false,
+      ignored: true,
+      dummy_awb: hasDummyAwb,
+      dummy_awb_ignored: hasDummyAwb,
+      reason: hasDummyAwb ? 'dummy_awb_rejected' : 'No matching order identifier in Shiprocket webhook'
+    };
+  }
+
+  // Load authoritative store settings cleanly before claiming journal or mutating orders
+  const effectiveChannels = preloadedSettings || await loadEffectiveWebhookStoreChannels(fulfillmentService);
+  const myChan = sId === 1 ? effectiveChannels.chan1 : effectiveChannels.chan2;
+  const otherChan = sId === 1 ? effectiveChannels.chan2 : effectiveChannels.chan1;
+  const myComp = sId === 1 ? effectiveChannels.comp1 : effectiveChannels.comp2;
+
+  if (payloadCompanyId && myComp && Number(myComp) !== Number(payloadCompanyId)) {
+    throw Object.assign(new Error(`Webhook company_id ${payloadCompanyId} mismatches Store ${sId} configured seller ${myComp}.`), {
+      statusCode: 403,
+      code: 'CONFLICTING_COMPANY_ID',
+      outcome: 'conflicting_identifiers'
+    });
+  }
+
+  if (rawChan) {
+    if (otherChan && Number(otherChan) === Number(rawChan)) {
+      throw Object.assign(new Error(`Channel ID ${rawChan} belongs to Store ${sId === 1 ? 2 : 1}, rejected on Store ${sId} webhook.`), {
+        statusCode: 403,
+        outcome: 'conflicting_identifiers'
+      });
+    }
+    const isMyChan = Boolean(myChan && Number(myChan) === Number(rawChan));
+    const isHistoricalCandidate = Number(rawChan) === shiprocketService.HISTORICAL_DEFAULT_CHANNEL_ID && sId === 2;
+    if (!isMyChan && !isHistoricalCandidate) {
+      throw Object.assign(new Error(`Channel ID ${rawChan} is unknown, unmatched, or not configured for Store ${sId}.`), {
+        statusCode: 403,
+        code: 'UNKNOWN_OR_UNCONFIGURED_CHANNEL_ID',
+        outcome: 'conflicting_identifiers'
+      });
+    }
+  }
+
+  // Persistent database-level deduplication (fail closed if DB recording fails or in-progress)
+  const persistentWh = await fulfillmentService.recordPersistentWebhookEvent({
+    storeId: sId,
+    channelId: rawChan,
+    companyId: payloadCompanyId,
+    payload
+  });
+  if (persistentWh.duplicate) {
+    if (persistentWh.outcome === 'quarantined_unknown_ownership') {
+      throw Object.assign(new Error('Previously quarantined webhook event has unresolved ownership and cannot be acknowledged.'), {
+        statusCode: 422,
+        code: 'UNKNOWN_WEBHOOK_OWNERSHIP',
+        quarantined: true,
+        alreadyFinalized: true,
+        outcome: 'quarantined_unknown_ownership'
+      });
+    }
+    const normDup = shiprocketService.normalizeShiprocketTrackingStatus(currentStatus);
+    if (persistentWh.outcome === 'ignored_stale') {
+      return {
+        updated: false,
+        duplicate: true,
+        stale_downgrade_blocked: true,
+        stale_ignored: true,
+        persistent: true,
+        store_id: sId,
+        order_number: orderNumber,
+        shipping_state: normDup.shippingState,
+        status: normDup.fulfillmentStatus || currentStatus
+      };
+    }
+    return {
+      updated: persistentWh.outcome !== 'order_not_found',
       duplicate: true,
       persistent: true,
-      order_number: baseOrderNumber || orderNumber,
+      store_id: sId,
+      order_number: orderNumber,
       shipping_state: normDup.shippingState,
       status: normDup.fulfillmentStatus || currentStatus
     };
   }
 
-  // Determine Store order across orders & custom_forge_orders safely (strict store_id scoping)
   let targetTable = null;
   let orderRow = null;
-
-  const findIn = async (table) => {
-    const statusSelectCol = table === 'custom_forge_orders' ? 'production_status' : 'fulfillment_status';
-    const [rows] = await pool.execute(
-      `SELECT id, order_number, store_id, customer_email, customer_name, customer_phone, shipping_address, ${statusSelectCol} AS current_fulfillment_status
-       FROM ${table}
-       WHERE store_id = ? AND (order_number = ? OR order_number = ? OR awb_code = ? OR shiprocket_order_id = ?)
-       LIMIT 1`,
-      [sId, orderNumber || '__NONE__', baseOrderNumber || '__NONE__', awbCode || '__NONE__', srOrderId || 0]
-    ).catch(() => [[]]);
-    return rows?.[0] || null;
-  };
-
+  let targetShipment = null;
   let isStaleWebhookDowngrade = false;
   let norm = null;
   let mappedStatus = null;
   let priorStageUpper = '';
+  let postTxOutcome = null;
+  let allowDeliveredWa = true;
+
+  let allowUnboundAdoption = Boolean(preResolvedTarget?.allowUnboundAdoption);
 
   try {
-    if (sId === 2 && orderNumber.startsWith('CF-')) {
-      orderRow = await findIn('custom_forge_orders');
-      targetTable = 'custom_forge_orders';
+    const resolvedTarget = preResolvedTarget || await resolveAuthoritativeWebhookTarget({
+      candidateStores: [sId],
+      orderNumber,
+      awbCode,
+      srOrderId,
+      srShipmentId,
+      rawChan,
+      payloadCompanyId,
+      effectiveChannels
+    });
+    if (resolvedTarget.found) {
+      targetTable = resolvedTarget.table;
+      orderRow = resolvedTarget.orderRow;
+      targetShipment = resolvedTarget.targetShipment || null;
+      allowUnboundAdoption = Boolean(resolvedTarget.allowUnboundAdoption || resolvedTarget.targetShipment);
     }
+
     if (!orderRow) {
-      orderRow = await findIn('orders');
-      if (orderRow) targetTable = 'orders';
+      await fulfillmentService.finalizePersistentWebhookEvent({
+        eventId: persistentWh.eventId,
+        claimToken: persistentWh.claimToken,
+        outcome: 'quarantined_unknown_ownership'
+      });
+      throw Object.assign(new Error(`Quarantined unknown Store ${sId} webhook target; zero order or parcel mutations performed.`), {
+        statusCode: 422,
+        code: 'UNKNOWN_WEBHOOK_OWNERSHIP',
+        quarantined: true,
+        alreadyFinalized: true,
+        outcome: 'quarantined_unknown_ownership'
+      });
     }
-    if (!orderRow && sId === 2) {
-      orderRow = await findIn('custom_forge_orders');
-      if (orderRow) targetTable = 'custom_forge_orders';
-    }
-    if (!orderRow) {
-      await fulfillmentService.finalizePersistentWebhookEvent({ eventId: persistentWh.eventId, outcome: 'order_not_found' });
-      return { updated: false, reason: `Store ${sId} order not found` };
+
+    if (rawChan) {
+      const isMyChan = Boolean(myChan && Number(myChan) === Number(rawChan));
+      const allowedHistorical = isHistoricalChannel13324889AllowedForTarget({
+        rawChan,
+        storeId: sId,
+        orderRow,
+        targetShipment,
+        srOrderId,
+        awbCode
+      });
+      if (!isMyChan && !allowedHistorical) {
+        throw Object.assign(new Error(`Historical or unknown channel_id ${rawChan} is not permitted for Store ${sId} order ${orderRow.order_number}.`), {
+          statusCode: 403,
+          code: 'UNKNOWN_OR_UNCONFIGURED_CHANNEL_ID',
+          outcome: 'conflicting_identifiers'
+        });
+      }
     }
 
     norm = shiprocketService.normalizeShiprocketTrackingStatus(currentStatus);
     mappedStatus = targetTable === 'custom_forge_orders' ? norm.cfStatus : norm.fulfillmentStatus;
     const opsCols = await tableHasColumns(targetTable, [
+      'shiprocket_order_id',
+      'shiprocket_shipment_id',
       'awb_code',
       'tracking_no',
       'tracking_number',
       'courier_name',
       'courier',
-      'shiprocket_status'
+      'shiprocket_status',
+      'shiprocket_channel_id'
     ]);
-    priorStageUpper = String(orderRow.current_fulfillment_status || orderRow.fulfillment_status || orderRow.production_status || '').trim().toUpperCase();
-    let priorSrUpper = '';
-    if (opsCols.shiprocket_status) {
-      const [srRows] = await pool.execute(
-        `SELECT shiprocket_status FROM ${targetTable} WHERE id = ? LIMIT 1`,
-        [orderRow.id]
-      ).catch(() => [[]]);
-      priorSrUpper = String(srRows?.[0]?.shiprocket_status || '').trim().toUpperCase();
-    }
+    const statusCol = targetTable === 'custom_forge_orders' ? 'production_status' : 'fulfillment_status';
     const eventTimeKey = String(payload.current_timestamp || payload.timestamp || payload.etd || '').trim();
     const webhookEventFingerprint = crypto
       .createHash('sha256')
-      .update(`${sId}|${orderRow.id}|${targetTable}|${awbCode}|${currentStatus}|${eventTimeKey}`)
+      .update(`${sId}|${orderRow.id}|${targetTable}|${srShipmentId || ''}|${awbCode || rawAwb}|${currentStatus}|${eventTimeKey}`)
       .digest('hex');
 
-    if (!persistentWh.persistent && processedShiprocketWebhooks.has(webhookEventFingerprint)) {
+    if (!persistentWh.persistent && process.env.NODE_ENV !== 'production' && processedShiprocketWebhooks.has(webhookEventFingerprint)) {
       return {
         updated: true,
         duplicate: true,
+        store_id: sId,
         order_number: orderRow.order_number,
         shipping_state: norm.shippingState,
         status: mappedStatus || currentStatus
       };
     }
 
-    const isTerminalStage =
-      ['DELIVERED', 'CANCELLED', 'CANCELED', 'RETURNED', 'REFUNDED', 'RTO_DELIVERED'].includes(priorStageUpper) ||
-      ['DELIVERED', 'CANCELLED', 'CANCELED', 'RTO_DELIVERED'].includes(priorSrUpper);
-    isStaleWebhookDowngrade =
-      (isTerminalStage && norm.shippingState !== 'delivered' && norm.shippingState !== 'rto_delivered' && norm.shippingState !== 'cancelled') ||
-      (norm.shippingState === 'in_transit' && (
-        ['OUT_FOR_DELIVERY', 'DELIVERY_FAILED', 'RTO_INITIATED'].includes(priorStageUpper) ||
-        ['OUT_FOR_DELIVERY', 'DELIVERY_FAILED', 'RTO_INITIATED'].includes(priorSrUpper)
-      )) ||
-      (norm.shippingState === 'out_for_delivery' && (
-        ['RTO_INITIATED'].includes(priorSrUpper)
-      ));
+    const isCfOrder = targetTable === 'custom_forge_orders';
 
-    const statusCol = targetTable === 'custom_forge_orders' ? 'production_status' : 'fulfillment_status';
-    const whUpdates = [];
-    const whParams = [];
-    if (opsCols.awb_code) {
-      whUpdates.push("awb_code = COALESCE(NULLIF(?, ''), awb_code)");
-      whParams.push(awbCode);
-    }
-    if (opsCols.tracking_no) {
-      whUpdates.push("tracking_no = COALESCE(NULLIF(?, ''), tracking_no)");
-      whParams.push(awbCode);
-    }
-    if (opsCols.tracking_number) {
-      whUpdates.push("tracking_number = COALESCE(NULLIF(?, ''), tracking_number)");
-      whParams.push(awbCode);
-    }
-    if (opsCols.courier_name) {
-      whUpdates.push("courier_name = COALESCE(NULLIF(?, ''), courier_name)");
-      whParams.push(courierName);
-    }
-    if (opsCols.courier) {
-      whUpdates.push("courier = COALESCE(NULLIF(?, ''), courier)");
-      whParams.push(courierName);
-    }
-    if (opsCols.shiprocket_status && norm.shippingState && !isStaleWebhookDowngrade) {
-      whUpdates.push('shiprocket_status = ?');
-      whParams.push(norm.shippingState.toUpperCase());
-    }
-    if (mappedStatus && !isStaleWebhookDowngrade) {
-      whUpdates.push(`${statusCol} = ?`);
-      whParams.push(mappedStatus);
-    }
-    if (whUpdates.length > 0) {
-      await pool.execute(
-        `UPDATE ${targetTable} SET ${whUpdates.join(', ')} WHERE id = ? AND store_id = ?`,
-        [...whParams, orderRow.id, sId]
+    const runOrderAndShipmentTx = async (dbConn, inRealTx) => {
+      const lockSuffix = inRealTx ? ' FOR UPDATE' : '';
+      const lockedSelectExtras = [
+        opsCols.shiprocket_status ? 'shiprocket_status' : 'NULL AS shiprocket_status',
+        opsCols.shiprocket_order_id ? 'shiprocket_order_id' : 'NULL AS shiprocket_order_id',
+        opsCols.shiprocket_shipment_id ? 'shiprocket_shipment_id' : 'NULL AS shiprocket_shipment_id',
+        opsCols.awb_code ? 'awb_code' : 'NULL AS awb_code',
+        opsCols.shiprocket_channel_id ? 'shiprocket_channel_id' : 'NULL AS shiprocket_channel_id'
+      ].join(', ');
+      const [lockedRows] = await dbConn.execute(
+        `SELECT id, order_number, store_id, ${statusCol} AS current_fulfillment_status, ${lockedSelectExtras}
+         FROM ${targetTable} WHERE store_id = ? AND id = ? LIMIT 1${lockSuffix}`,
+        [sId, orderRow.id]
       );
-    }
+      if (inRealTx && (!lockedRows || lockedRows.length === 0)) {
+        throw Object.assign(new Error(`Order ${orderRow.order_number} vanished under transaction lock.`), {
+          statusCode: 409,
+          code: 'TARGET_ORDER_VANISHED_UNDER_LOCK',
+          outcome: 'conflicting_identifiers'
+        });
+      }
+      const lockedOrd = lockedRows?.[0] || orderRow;
 
-    await fulfillmentService.syncWebhookStatusToShipments({ storeId: sId, payload }).catch(() => {});
+      // Recheck all persisted identity & ownership columns under the locked row
+      const hasMultiParcelTarget = Boolean(targetShipment && targetShipment.id);
+      if (!hasMultiParcelTarget && lockedRows && lockedRows[0]) {
+        if (srOrderId > 0 && lockedOrd.shiprocket_order_id && Number(lockedOrd.shiprocket_order_id) !== srOrderId) {
+          throw Object.assign(new Error(`Locked Shiprocket order_id mismatch (${lockedOrd.shiprocket_order_id} vs ${srOrderId}) for order ${orderRow.order_number}.`), {
+            statusCode: 409,
+            outcome: 'conflicting_identifiers'
+          });
+        }
+        if (srShipmentId > 0 && lockedOrd.shiprocket_shipment_id && Number(lockedOrd.shiprocket_shipment_id) !== srShipmentId) {
+          throw Object.assign(new Error(`Locked Shiprocket shipment_id mismatch (${lockedOrd.shiprocket_shipment_id} vs ${srShipmentId}) for order ${orderRow.order_number}.`), {
+            statusCode: 409,
+            outcome: 'conflicting_identifiers'
+          });
+        }
+        if (awbCode && lockedOrd.awb_code && String(lockedOrd.awb_code).trim() !== awbCode) {
+          throw Object.assign(new Error(`Locked AWB mismatch (${lockedOrd.awb_code} vs ${awbCode}) for order ${orderRow.order_number}.`), {
+            statusCode: 409,
+            outcome: 'conflicting_identifiers'
+          });
+        }
+        if (rawChan && lockedOrd.shiprocket_channel_id && Number(lockedOrd.shiprocket_channel_id) !== Number(rawChan)) {
+          throw Object.assign(new Error(`Locked channel_id mismatch (${lockedOrd.shiprocket_channel_id} vs ${rawChan}) for order ${orderRow.order_number}.`), {
+            statusCode: 409,
+            outcome: 'conflicting_identifiers'
+          });
+        }
+      }
 
-    // Append timeline milestone idempotently (deduplicated against DB + persistent webhook table)
-    const milestoneNote = `Courier update: ${currentStatus || norm.shippingState}${awbCode ? ` (AWB: ${awbCode})` : ''}`;
-    const historyTable = targetTable === 'custom_forge_orders' ? 'custom_forge_order_status_history' : 'order_status_history';
-    let dupHist = [];
+      priorStageUpper = String(lockedOrd.current_fulfillment_status || lockedOrd.fulfillment_status || lockedOrd.production_status || '').trim().toUpperCase();
+      const priorSrUpper = String(lockedOrd.shiprocket_status || '').trim().toUpperCase();
+      const incomingStateUpper = norm.shippingState ? norm.shippingState.toUpperCase() : '';
+      const existingStageRank = Math.max(
+        WEBHOOK_STAGE_RANK[priorStageUpper] || 0,
+        WEBHOOK_STAGE_RANK[priorSrUpper] || 0
+      );
+      const incomingStageRank = WEBHOOK_STAGE_RANK[incomingStateUpper] || WEBHOOK_STAGE_RANK[String(mappedStatus || '').toUpperCase()] || 0;
+      const terminalNonDeliveredParent =
+        ['CANCELLED', 'CANCELED', 'RETURNED', 'REFUNDED', 'RTO_DELIVERED'].includes(priorStageUpper) ||
+        ['CANCELLED', 'CANCELED', 'RETURNED', 'REFUNDED', 'RTO_DELIVERED'].includes(priorSrUpper);
+      if (terminalNonDeliveredParent) {
+        allowDeliveredWa = false;
+        const allowPostTerminalRefundOrReturn =
+          (['RETURNED', 'REFUNDED'].includes(priorStageUpper) && incomingStateUpper === 'REFUNDED');
+        if (!allowPostTerminalRefundOrReturn) {
+          return { staleBlocked: true };
+        }
+      }
+
+      const isTerminalStage =
+        ['DELIVERED', 'CANCELLED', 'CANCELED', 'RETURNED', 'REFUNDED', 'RTO_DELIVERED'].includes(priorStageUpper) ||
+        ['DELIVERED', 'CANCELLED', 'CANCELED', 'RTO_DELIVERED'].includes(priorSrUpper);
+      const allowedTerminalFollowups = priorStageUpper === 'DELIVERED' || priorSrUpper === 'DELIVERED'
+        ? new Set(['DELIVERED', 'RETURNED', 'REFUNDED'])
+        : new Set(['DELIVERED', 'RTO_DELIVERED', 'CANCELLED', 'CANCELED', 'RETURNED', 'REFUNDED']);
+      const staleOrder =
+        (isTerminalStage && incomingStateUpper && !allowedTerminalFollowups.has(incomingStateUpper)) ||
+        (existingStageRank > 0 && incomingStageRank > 0 && incomingStageRank < existingStageRank);
+
+      let lockedSiblings = [];
+      if (hasMultiParcelTarget && inRealTx) {
+        const [sibRows] = await dbConn.execute(
+          `SELECT id, parcel_index, shipment_status FROM fulfillment_shipments
+           WHERE store_id = ? AND order_id = ? AND is_custom_forge = ?
+           ORDER BY id ASC FOR UPDATE`,
+          [sId, orderRow.id, isCfOrder ? 1 : 0]
+        );
+        lockedSiblings = Array.isArray(sibRows) ? sibRows : [];
+        if (!lockedSiblings.some((s) => Number(s.id) === Number(targetShipment.id))) {
+          throw Object.assign(new Error(`Target shipment ${targetShipment.id} vanished under lock.`), {
+            statusCode: 409,
+            code: 'TARGET_SHIPMENT_VANISHED_UNDER_LOCK',
+            outcome: 'conflicting_identifiers'
+          });
+        }
+      }
+
+      // Independent parcel progression: never apply another sibling's or parent order's rank
+      // to suppress a sibling parcel in multi-parcel shipments
+      const syncRes = await fulfillmentService.syncWebhookStatusToShipments({
+        storeId: sId,
+        payload,
+        isStaleDowngrade: hasMultiParcelTarget ? false : staleOrder,
+        targetShipmentId: targetShipment?.id || null,
+        txConn: inRealTx ? dbConn : null
+      });
+      if (syncRes?.dummy_awb_rejected) {
+        throw Object.assign(new Error('Dummy AWB rejected during shipment synchronization.'), {
+          statusCode: 400,
+          outcome: 'dummy_awb_rejected'
+        });
+      }
+      if (syncRes?.conflicting_identifiers || syncRes?.ambiguous_parcel || syncRes?.target_vanished || syncRes?.error) {
+        throw Object.assign(new Error(syncRes.reason || syncRes.error || 'Shipment synchronization conflict during webhook.'), {
+          statusCode: 409,
+          code: syncRes?.target_vanished ? 'TARGET_SHIPMENT_VANISHED_UNDER_LOCK' : 'CONFLICTING_SHIPMENT_SYNC',
+          outcome: 'conflicting_identifiers'
+        });
+      }
+      if (syncRes?.stale_downgrade_blocked) {
+        return { staleBlocked: true };
+      }
+      if (hasMultiParcelTarget && !syncRes?.synced) {
+        throw Object.assign(new Error(`Target shipment ${targetShipment.id} failed to sync safely.`), {
+          statusCode: 409,
+          code: 'SHIPMENT_SYNC_FAILED',
+          outcome: 'conflicting_identifiers'
+        });
+      }
+
+      let effectiveMappedStatus = mappedStatus;
+      let effectiveSrState = norm.shippingState ? norm.shippingState.toUpperCase() : null;
+      let useRankGuard = true;
+
+      if (hasMultiParcelTarget && lockedSiblings.length > 1) {
+        const updatedSiblings = lockedSiblings.map((sb) => (
+          Number(sb.id) === Number(targetShipment.id)
+            ? { ...sb, shipment_status: syncRes.updatedShipmentStatus || sb.shipment_status }
+            : sb
+        ));
+        const agg = aggregateMultiParcelOrderStatus(updatedSiblings, priorStageUpper, priorSrUpper, incomingStateUpper, isCfOrder);
+        if (agg.blockedByTerminalParent) {
+          allowDeliveredWa = false;
+          return { staleBlocked: true };
+        }
+        effectiveMappedStatus = isCfOrder ? agg.cfStatus : agg.fulfillmentStatus;
+        effectiveSrState = agg.shiprocketStatus;
+        allowDeliveredWa = agg.allDelivered;
+        useRankGuard = false;
+      } else if (!hasMultiParcelTarget && staleOrder) {
+        return { staleBlocked: true };
+      }
+
+      const whUpdates = [];
+      const whParams = [];
+      if (opsCols.shiprocket_order_id && srOrderId > 0 && allowUnboundAdoption) {
+        whUpdates.push('shiprocket_order_id = COALESCE(shiprocket_order_id, ?)');
+        whParams.push(srOrderId);
+      }
+      if (opsCols.shiprocket_shipment_id && srShipmentId > 0 && allowUnboundAdoption) {
+        whUpdates.push('shiprocket_shipment_id = COALESCE(shiprocket_shipment_id, ?)');
+        whParams.push(srShipmentId);
+      }
+      if (opsCols.awb_code && allowUnboundAdoption) {
+        whUpdates.push("awb_code = COALESCE(NULLIF(awb_code, ''), NULLIF(?, ''))");
+        whParams.push(awbCode);
+      }
+      if (opsCols.tracking_no && allowUnboundAdoption) {
+        whUpdates.push("tracking_no = COALESCE(NULLIF(tracking_no, ''), NULLIF(?, ''))");
+        whParams.push(awbCode);
+      }
+      if (opsCols.tracking_number && allowUnboundAdoption) {
+        whUpdates.push("tracking_number = COALESCE(NULLIF(tracking_number, ''), NULLIF(?, ''))");
+        whParams.push(awbCode);
+      }
+      if (opsCols.courier_name) {
+        whUpdates.push("courier_name = COALESCE(NULLIF(?, ''), courier_name)");
+        whParams.push(courierName);
+      }
+      if (opsCols.courier) {
+        whUpdates.push("courier = COALESCE(NULLIF(?, ''), courier)");
+        whParams.push(courierName);
+      }
+      if (opsCols.shiprocket_status && effectiveSrState) {
+        whUpdates.push('shiprocket_status = ?');
+        whParams.push(effectiveSrState);
+      }
+      if (effectiveMappedStatus) {
+        whUpdates.push(`${statusCol} = ?`);
+        whParams.push(effectiveMappedStatus);
+      }
+
+      if (whUpdates.length > 0) {
+        const allowOverwriteDelivered = !terminalNonDeliveredParent && (
+          ['RETURNED', 'REFUNDED', 'RTO_DELIVERED', 'CANCELLED', 'CANCELED'].includes(incomingStateUpper) ||
+          (hasMultiParcelTarget && lockedSiblings.length > 1 && priorStageUpper !== 'DELIVERED')
+        );
+        const extraWhere = !allowOverwriteDelivered
+          ? ` AND UPPER(COALESCE(${statusCol}, '')) NOT IN ('DELIVERED', 'CANCELLED', 'CANCELED', 'RETURNED', 'REFUNDED', 'RTO_DELIVERED')`
+          : ` AND UPPER(COALESCE(${statusCol}, '')) NOT IN ('CANCELLED', 'CANCELED', 'RETURNED', 'REFUNDED', 'RTO_DELIVERED')`;
+        let rankGuardSql = '';
+        const finalParams = [...whParams];
+        if (useRankGuard && incomingStageRank > 0 && !['RETURNED', 'REFUNDED', 'RTO_DELIVERED', 'CANCELLED', 'CANCELED'].includes(incomingStateUpper)) {
+          rankGuardSql = ` AND ${buildOrderStageRankSql(statusCol, opsCols.shiprocket_status)} <= ?`;
+          finalParams.push(incomingStageRank);
+        }
+        finalParams.push(orderRow.id, sId);
+        const [updRes] = await dbConn.execute(
+          `UPDATE ${targetTable} SET ${whUpdates.join(', ')} WHERE 1=1${extraWhere}${rankGuardSql} AND id = ? AND store_id = ?`,
+          finalParams
+        );
+        if (inRealTx && (!updRes || Number(updRes.affectedRows || 0) === 0)) {
+          return { staleBlocked: true };
+        }
+      }
+
+      const milestoneNote = `Courier update: ${currentStatus || norm.shippingState}${awbCode ? ` (AWB: ${awbCode})` : ''}`;
+      const historyTable = isCfOrder ? 'custom_forge_order_status_history' : 'order_status_history';
+      let dupHist = [];
+      try {
+        const [dupRows] = await dbConn.execute(
+          `SELECT id FROM ${historyTable} WHERE order_id = ? AND changed_by = 'Shiprocket Webhook' AND note = ? LIMIT 1`,
+          [orderRow.id, milestoneNote]
+        );
+        dupHist = dupRows || [];
+      } catch (dupErr) {
+        if (dupErr?.code !== 'ER_NO_SUCH_TABLE') throw dupErr;
+      }
+      if (!dupHist || dupHist.length === 0) {
+        if (isCfOrder) {
+          await dbConn.execute(
+            'INSERT INTO custom_forge_order_status_history (order_id, new_status, note, changed_by, created_at) VALUES (?, ?, ?, ?, NOW())',
+            [orderRow.id, effectiveMappedStatus || 'shipped', milestoneNote, 'Shiprocket Webhook']
+          );
+        } else {
+          await dbConn.execute(
+            'INSERT INTO order_status_history (order_id, status, changed_by, note, created_at) VALUES (?, ?, ?, ?, NOW())',
+            [orderRow.id, effectiveMappedStatus || 'SHIPPED', 'Shiprocket Webhook', milestoneNote]
+          );
+        }
+      }
+
+      if (inRealTx && persistentWh?.eventId) {
+        await fulfillmentService.finalizePersistentWebhookEvent({
+          eventId: persistentWh.eventId,
+          claimToken: persistentWh.claimToken,
+          outcome: 'processed',
+          txConn: dbConn
+        });
+      }
+      return { staleBlocked: false, effectiveMappedStatus, effectiveSrState };
+    };
+
+    let connection = null;
+    let usePoolFallback = false;
     try {
-      const [dupRows] = await pool.execute(
-        `SELECT id FROM ${historyTable} WHERE order_id = ? AND changed_by = 'Shiprocket Webhook' AND note = ? LIMIT 1`,
-        [orderRow.id, milestoneNote]
-      );
-      dupHist = dupRows || [];
-    } catch (dupErr) {
-      if (dupErr?.code !== 'ER_NO_SUCH_TABLE') throw dupErr;
+      connection = await pool.getConnection();
+    } catch (connErr) {
+      const connRootCode = connErr?.code || connErr?.errors?.[0]?.code || '';
+      if (process.env.NODE_ENV === 'production' || !['ECONNREFUSED', 'ER_ACCESS_DENIED_ERROR', 'ENOTFOUND'].includes(connRootCode)) {
+        throw connErr;
+      }
+      usePoolFallback = true;
     }
-    if (!dupHist || dupHist.length === 0) {
-      if (targetTable === 'custom_forge_orders') {
-        await pool.execute(
-          'INSERT INTO custom_forge_order_status_history (order_id, new_status, note, changed_by, created_at) VALUES (?, ?, ?, ?, NOW())',
-          [orderRow.id, mappedStatus || 'shipped', milestoneNote, 'Shiprocket Webhook']
-        );
-      } else {
-        await pool.execute(
-          'INSERT INTO order_status_history (order_id, status, changed_by, note, created_at) VALUES (?, ?, ?, ?, NOW())',
-          [orderRow.id, mappedStatus || 'SHIPPED', 'Shiprocket Webhook', milestoneNote]
-        );
+
+    if (usePoolFallback) {
+      postTxOutcome = await runOrderAndShipmentTx(pool, false);
+      if (!postTxOutcome.staleBlocked && persistentWh?.eventId) {
+        await fulfillmentService.finalizePersistentWebhookEvent({
+          eventId: persistentWh.eventId,
+          claimToken: persistentWh.claimToken,
+          outcome: 'processed'
+        });
+      }
+    } else {
+      try {
+        await connection.beginTransaction();
+        postTxOutcome = await runOrderAndShipmentTx(connection, true);
+        if (postTxOutcome.staleBlocked) {
+          await connection.rollback();
+        } else {
+          await connection.commit();
+        }
+      } catch (txErr) {
+        await connection.rollback().catch(() => {});
+        throw txErr;
+      } finally {
+        if (connection) connection.release();
       }
     }
+
+    if (postTxOutcome?.staleBlocked) {
+      isStaleWebhookDowngrade = true;
+      await fulfillmentService.finalizePersistentWebhookEvent({
+        eventId: persistentWh.eventId,
+        claimToken: persistentWh.claimToken,
+        outcome: 'ignored_stale'
+      });
+      return {
+        updated: false,
+        stale_downgrade_blocked: true,
+        stale_ignored: true,
+        store_id: sId,
+        order_number: orderRow.order_number,
+        shipping_state: norm.shippingState,
+        status: priorStageUpper || mappedStatus || currentStatus
+      };
+    }
+
     if (processedShiprocketWebhooks.size >= MAX_SHIPROCKET_WH_CACHE) {
       const oldestKey = processedShiprocketWebhooks.keys().next().value;
       processedShiprocketWebhooks.delete(oldestKey);
     }
     processedShiprocketWebhooks.set(webhookEventFingerprint, Date.now());
-    await fulfillmentService.finalizePersistentWebhookEvent({
-      eventId: persistentWh.eventId,
-      outcome: isStaleWebhookDowngrade ? 'ignored_stale' : 'processed'
-    });
   } catch (whErr) {
-    await fulfillmentService.finalizePersistentWebhookEvent({
-      eventId: persistentWh.eventId,
-      outcome: 'failed'
-    });
+    if (persistentWh?.eventId && !whErr?.alreadyFinalized && whErr?.code !== 'WEBHOOK_FINALIZE_LEASE_LOST') {
+      await fulfillmentService.finalizePersistentWebhookEvent({
+        eventId: persistentWh.eventId,
+        claimToken: persistentWh.claimToken,
+        outcome: whErr?.outcome || 'failed'
+      }).catch(() => {});
+    }
     throw whErr;
   }
 
@@ -3460,7 +4745,7 @@ const handleShiprocketWebhook = async (payload = {}, headerToken = '', storeId =
         else targetOrder.fulfillment_status = priorStageUpper;
       }
       const trackUrl = awbCode ? `https://shiprocket.co/tracking/${encodeURIComponent(awbCode)}` : undefined;
-      if (norm.shippingState === 'out_for_delivery') {
+      if (norm.shippingState === 'out_for_delivery' && awbCode) {
         const ofdExtra = {
           courier: courierName,
           tracking_no: awbCode,
@@ -3480,7 +4765,7 @@ const handleShiprocketWebhook = async (payload = {}, headerToken = '', storeId =
           isCustomForge: isCf,
           extraData: ofdExtra
         });
-      } else if (norm.shippingState === 'delivered') {
+      } else if (norm.shippingState === 'delivered' && allowDeliveredWa) {
         await whatsappNotificationService.notifyOrderDelivered({
           order: targetOrder,
           orderId: orderRow.id,
@@ -3505,10 +4790,153 @@ const handleShiprocketWebhook = async (payload = {}, headerToken = '', storeId =
   return {
     updated: true,
     store_id: sId,
+    channel_id: rawChan || null,
     order_number: orderRow.order_number,
     shipping_state: norm.shippingState,
-    status: mappedStatus || currentStatus
+    status: postTxOutcome?.effectiveMappedStatus || mappedStatus || currentStatus,
+    shiprocket_status: postTxOutcome?.effectiveSrState || (norm.shippingState ? norm.shippingState.toUpperCase() : null),
+    delivered_notification_suppressed: norm.shippingState === 'delivered' && !allowDeliveredWa,
+    awb_code: awbCode || null,
+    dummy_awb_ignored: hasDummyAwb
   };
+};
+
+const handleShiprocketWebhook = async (payload = {}, headerToken = '', storeId = 2) => {
+  const sId = parseInt(storeId, 10) === 1 ? 1 : 2;
+  if (!shiprocketService.verifyWebhookToken(headerToken, sId)) {
+    throw Object.assign(new Error('Invalid Shiprocket webhook token.'), { statusCode: 401 });
+  }
+  return handleShiprocketWebhookCore(payload, sId, null);
+};
+
+/**
+ * Neutral Shared Logistics Webhook Handler (POST /api/logistics/webhook)
+ */
+const handleNeutralLogisticsWebhook = async (payload = {}, headerToken = '') => {
+  const auth = shiprocketService.verifyNeutralWebhookToken(headerToken);
+  if (!auth.valid) {
+    throw Object.assign(new Error('Invalid logistics webhook token.'), { statusCode: 401 });
+  }
+
+  const {
+    srOrderId,
+    srShipmentId,
+    hasDummyAwb,
+    awbCode,
+    orderNumber,
+    currentStatus,
+    rawChan,
+    payloadCompanyId
+  } = parseAndValidateWebhookAliases(payload);
+
+  if (['TEST', 'PING', 'WEBHOOK_TEST'].includes(currentStatus) || hasDummyAwb || (!srOrderId && !srShipmentId && !orderNumber && !awbCode)) {
+    return {
+      updated: false,
+      ignored: true,
+      dummy_awb: hasDummyAwb,
+      dummy_awb_ignored: hasDummyAwb,
+      reason: hasDummyAwb ? 'dummy_awb_rejected' : 'No matching order identifier in logistics webhook'
+    };
+  }
+
+  const fulfillmentService = require('./fulfillmentService');
+  const effectiveChannels = await loadEffectiveWebhookStoreChannels(fulfillmentService);
+  const { chan1, chan2 } = effectiveChannels;
+
+  let channelStoreId = null;
+  let isHistoricalCandidate = false;
+  if (rawChan) {
+    if (chan1 && Number(chan1) === rawChan) channelStoreId = 1;
+    else if (chan2 && Number(chan2) === rawChan) channelStoreId = 2;
+    else if (Number(rawChan) === shiprocketService.HISTORICAL_DEFAULT_CHANNEL_ID) {
+      isHistoricalCandidate = true;
+    } else {
+      throw Object.assign(new Error(`Channel ID ${rawChan} is unknown, unmatched, or not configured for either store.`), {
+        statusCode: 403,
+        code: 'UNKNOWN_OR_UNCONFIGURED_CHANNEL_ID',
+        outcome: 'conflicting_identifiers'
+      });
+    }
+  }
+
+  const resolvedTarget = await resolveAuthoritativeWebhookTarget({
+    candidateStores: [1, 2],
+    orderNumber,
+    awbCode,
+    srOrderId,
+    srShipmentId,
+    rawChan,
+    payloadCompanyId,
+    effectiveChannels
+  });
+
+  let resolvedStoreId = null;
+  if (resolvedTarget.found) {
+    resolvedStoreId = resolvedTarget.storeId;
+    if (channelStoreId && channelStoreId !== resolvedStoreId) {
+      throw Object.assign(new Error(`Channel ID ${rawChan} belongs to Store ${channelStoreId}, conflicting with Store ${resolvedStoreId} order.`), {
+        statusCode: 403,
+        outcome: 'conflicting_identifiers'
+      });
+    }
+    if (isHistoricalCandidate && !isHistoricalChannel13324889AllowedForTarget({
+      rawChan,
+      storeId: resolvedStoreId,
+      orderRow: resolvedTarget.orderRow,
+      targetShipment: resolvedTarget.targetShipment,
+      srOrderId,
+      awbCode
+    })) {
+      throw Object.assign(new Error(`Historical default channel ${rawChan} is not authorized for order ${resolvedTarget.orderRow?.order_number || orderNumber}.`), {
+        statusCode: 403,
+        code: 'UNKNOWN_OR_UNCONFIGURED_CHANNEL_ID',
+        outcome: 'conflicting_identifiers'
+      });
+    }
+  } else if (channelStoreId) {
+    resolvedStoreId = channelStoreId;
+    const expectedComp = resolvedStoreId === 1 ? effectiveChannels.comp1 : effectiveChannels.comp2;
+    if (payloadCompanyId && expectedComp && Number(expectedComp) !== Number(payloadCompanyId)) {
+      throw Object.assign(new Error(`Webhook company_id ${payloadCompanyId} mismatches Store ${resolvedStoreId} seller ${expectedComp}.`), {
+        statusCode: 403,
+        code: 'CONFLICTING_COMPANY_ID',
+        outcome: 'conflicting_identifiers'
+      });
+    }
+  } else if (isHistoricalCandidate) {
+    throw Object.assign(new Error(`Historical default channel ${rawChan} cannot be processed without an exact matching historical shipment/order.`), {
+      statusCode: 403,
+      code: 'UNKNOWN_OR_UNCONFIGURED_CHANNEL_ID',
+      outcome: 'conflicting_identifiers'
+    });
+  } else {
+    // Unknown ownership across Store 1 & Store 2: quarantine with zero order/parcel mutations, do NOT ACK as valid
+    const journalStoreId = auth.matchedStoreIds[0] || 2;
+    const unknownWh = await fulfillmentService.recordPersistentWebhookEvent({
+      storeId: journalStoreId,
+      channelId: rawChan,
+      companyId: payloadCompanyId,
+      payload
+    });
+    if (!unknownWh.duplicate && unknownWh.eventId) {
+      await fulfillmentService.finalizePersistentWebhookEvent({
+        eventId: unknownWh.eventId,
+        claimToken: unknownWh.claimToken,
+        outcome: 'quarantined_unknown_ownership'
+      });
+    }
+    throw Object.assign(new Error('Webhook target ownership could not be resolved; quarantined without mutating orders or parcels.'), {
+      statusCode: 422,
+      code: 'UNKNOWN_WEBHOOK_OWNERSHIP',
+      quarantined: true
+    });
+  }
+
+  if (!auth.matchedStoreIds.includes(resolvedStoreId)) {
+    throw Object.assign(new Error(`Logistics webhook token is not authorized for Store ${resolvedStoreId}.`), { statusCode: 401 });
+  }
+
+  return handleShiprocketWebhookCore(payload, resolvedStoreId, rawChan, effectiveChannels, resolvedTarget);
 };
 
 /**
@@ -3866,7 +5294,9 @@ module.exports = {
   generateShiprocketManifestForOrder,
   cancelShiprocketForOrder,
   reconcileShiprocketTrackingForOrder,
+  resolveAuthoritativeWebhookTarget,
   handleShiprocketWebhook,
+  handleNeutralLogisticsWebhook,
   getCheckoutConfirmationOrder,
   trackStore2GuestOrder,
   optOutStore2GuestOrder

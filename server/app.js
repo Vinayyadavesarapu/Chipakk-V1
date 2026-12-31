@@ -18,7 +18,7 @@ const customForgeRoutes = require('./routes/customForge');
 const adminRoutes = require('./routes/admin');
 const alertRoutes = require('./routes/alerts');
 const whatsappRoutes = require('./routes/whatsapp');
-const { marshansRouter, razorpayMagicRouter, shiprocketRouter } = require('./routes/magicCheckout');
+const { marshansRouter, razorpayMagicRouter, shiprocketRouter, logisticsWebhookRouter } = require('./routes/magicCheckout');
 
 // Import Middlewares
 const { resolveStoreContext } = require('./middleware/storeContext');
@@ -264,6 +264,7 @@ app.use('/api/whatsapp', whatsappRoutes);
 app.use('/api/marshans', marshansRouter);
 app.use('/api/razorpay/magic', razorpayMagicRouter);
 app.use('/api/shiprocket', shiprocketRouter);
+app.use('/api/logistics', logisticsWebhookRouter);
 app.use('/api/admin', adminRoutes);
 
 // 404 Route Not Found Handler
