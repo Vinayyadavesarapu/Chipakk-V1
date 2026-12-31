@@ -603,68 +603,47 @@ async function loadOrderForFulfillment({ storeId, orderId, isCustomForge = false
 /**
  * Selects optimal Shiprocket courier using store preferences, preferred/blocked lists, and live rates.
  */
-async function selectCourierForShipment({ storeId, pickupPincode, pickupLocation, deliveryPincode, weightKg, lengthCm, breadthCm, heightCm, declaredValueRupees, isCod, settings }) {
+async function selectCourierForShipment({ storeId, pickupPincode, pickupLocation, deliveryPincode, weightGrams, weightKg, lengthCm, breadthCm, heightCm, declaredValueRupees, isCod, settings, approvedCourierId = null }) {
+  const grams = Number(weightGrams ?? Number(weightKg) * 1000);
+  const dims = [Number(lengthCm), Number(breadthCm), Number(heightCm)];
+  if (!Number.isFinite(grams) || grams < 10 || grams > 100000 || dims.some(d => !Number.isFinite(d) || d <= 0) || !/^\d{6}$/.test(String(pickupPincode || ''))) {
+    return { ok: false, error: 'Verified physical measurements and pickup PIN required.' };
+  }
   const srRes = await shiprocketService.checkServiceabilityAndRate({
-    storeId,
-    pickupPincode,
-    pickupLocation,
-    deliveryPincode,
-    weightKg,
-    lengthCm,
-    breadthCm,
-    heightCm,
-    declaredValueRupees,
-    cod: Boolean(isCod)
+    storeId, pickupPincode, pickupLocation, deliveryPincode, weightGrams: grams,
+    dimensionsCm: { length: dims[0], breadth: dims[1], height: dims[2] },
+    declaredValueRupees, cod: Boolean(isCod), includeCourierCandidates: true, forceRefresh: true
   });
-
-  if (!srRes.ok || !srRes.serviceable || !Array.isArray(srRes.couriers) || srRes.couriers.length === 0) {
-    return { ok: false, error: srRes.error || 'No serviceable courier available', couriers: [] };
+  if (!srRes.available || !srRes.serviceable || !Array.isArray(srRes.couriers) || String(srRes.pickup_pincode) !== String(pickupPincode)) {
+    return { ok: false, error: srRes.error || srRes.reason || 'No serviceable courier available' };
   }
-
-  const blocked = new Set((settings?.blocked_courier_ids || []).map((n) => Number(n)));
-  const preferred = new Set((settings?.preferred_courier_ids || []).map((n) => Number(n)));
+  const blocked = new Set((settings?.blocked_courier_ids || []).map(Number));
+  const preferred = new Set((settings?.preferred_courier_ids || []).map(Number));
   const mode = settings?.courier_selection_mode || 'cheapest_eligible';
-
-  let candidates = srRes.couriers.filter((c) => {
-    const cid = Number(c.courier_company_id);
-    if (blocked.has(cid)) return false;
-    if (isCod && Number(c.cod) !== 1 && Number(c.cod_charges || 0) < 0) return false;
-    return true;
-  });
-  if (candidates.length === 0) {
-    candidates = srRes.couriers.filter((c) => !blocked.has(Number(c.courier_company_id)));
-  }
-  if (candidates.length === 0) {
-    return { ok: false, error: 'All serviceable couriers are blocked by store courier rules', couriers: [] };
-  }
-
-  const totalCost = (c) => (Number(c.freight_charge || c.rate || 0) + (isCod ? Number(c.cod_charges || 0) : 0));
-  const etdDays = (c) => parseInt(c.estimated_delivery_days, 10) || 99;
-
-  candidates.sort((a, b) => {
+  const money = v => v === null || v === undefined || String(v).trim() === '' ? NaN : Number(v);
+  const candidates = srRes.couriers.map(c => ({
+    courier: c, courier_id: Number(c.courier_company_id), courier_name: c.courier_name,
+    freight_paise: Math.round(money(c.freight_charge ?? c.rate) * 100),
+    cod_paise: isCod ? Math.round(money(c.cod_charges) * 100) : 0
+  })).filter(c => Number.isSafeInteger(c.courier_id) && c.courier_id > 0 && c.courier_name &&
+    !blocked.has(c.courier_id) && (!approvedCourierId || c.courier_id === approvedCourierId) &&
+    (!isCod || Number(c.courier.cod) === 1) && Number.isSafeInteger(c.freight_paise) && c.freight_paise > 0 &&
+    Number.isSafeInteger(c.cod_paise) && (isCod ? c.cod_paise > 0 : c.cod_paise === 0));
+  if (new Set(candidates.map(c => c.courier_id)).size !== candidates.length) return { ok: false, error: 'Ambiguous courier quotes' };
+  if (!candidates.length) return { ok: false, error: 'No eligible courier with valid positive quoted charge' };
+  candidates.sort((a,b) => {
     if (mode === 'preferred_first') {
-      const aPref = preferred.has(Number(a.courier_company_id)) ? 0 : 1;
-      const bPref = preferred.has(Number(b.courier_company_id)) ? 0 : 1;
-      if (aPref !== bPref) return aPref - bPref;
+      const difference = Number(preferred.has(b.courier_id)) - Number(preferred.has(a.courier_id));
+      if (difference) return difference;
     }
     if (mode === 'fastest') {
-      const dDiff = etdDays(a) - etdDays(b);
-      if (dDiff !== 0) return dDiff;
+      const difference = (parseInt(a.courier.estimated_delivery_days,10)||99) - (parseInt(b.courier.estimated_delivery_days,10)||99);
+      if (difference) return difference;
     }
-    return totalCost(a) - totalCost(b);
+    return (a.freight_paise + a.cod_paise) - (b.freight_paise + b.cod_paise);
   });
-
   const best = candidates[0];
-  return {
-    ok: true,
-    courier: best,
-    courier_id: Number(best.courier_company_id),
-    courier_name: best.courier_name || 'Courier Partner',
-    freight_paise: Math.round(Number(best.freight_charge || best.rate || 0) * 100),
-    cod_paise: isCod ? Math.round(Number(best.cod_charges || 0) * 100) : 0,
-    pickup_dates: Array.isArray(best.available_pickup_dates) ? best.available_pickup_dates : null,
-    raw_couriers: candidates
-  };
+  return { ok: true, ...best, pickup_dates: best.courier.available_pickup_dates || null };
 }
 
 /**
@@ -1284,6 +1263,7 @@ const validateAndExtractRemoteOrderMatch = ({
     srShipmentId: remSrShipId,
     awbCode: remAwb,
     courierName: courier,
+    courierId: shiprocketService.parseStrictPositiveInt(selectedShip?.courier_company_id ?? selectedShip?.courier_id ?? match.courier_company_id ?? match.courier_id).value,
     pickupToken: pickupTok,
     remoteStatusRaw,
     channelId: remChanId,
@@ -1318,6 +1298,9 @@ const reconcileUncertainJob = async ({ storeId, jobId, confirmRetryIfAbsent = fa
     const err = new Error('Fulfillment job not found.');
     err.statusCode = 404;
     throw err;
+  }
+  if (String(job.last_error || '').startsWith('UNVERIFIED_AUTO_ASSIGNED_COURIER:')) {
+    return { reconciled: false, found: null, blocked: true, code: 'UNVERIFIED_AUTO_ASSIGNED_COURIER', reason: 'Manual provider investigation required; no automatic reconciliation or pickup.' };
   }
   const [sRows] = await pool.execute('SELECT * FROM fulfillment_shipments WHERE id = ? AND store_id = ? LIMIT 1', [job.shipment_id, sId]);
   const shipment = sRows?.[0];
@@ -1474,6 +1457,12 @@ const reconcileUncertainJob = async ({ storeId, jobId, confirmRetryIfAbsent = fa
         });
       }
 
+      // A controlled job with a persisted approved quote must not adopt a recovered AWB
+      // unless the carrier supplies the exact approved courier identity.
+      if ((lookupPayload.awbCode || lockedS.awb_code) && Number(lockedS.courier_id)>0 && Number(lockedS.freight_charge_paise)>0 &&
+          Number(lookupPayload.courierId)!==Number(lockedS.courier_id)) {
+        throw Object.assign(new Error('Recovered AWB courier ID missing or differs from approved courier; manual investigation required.'), {code:'UNVERIFIED_AUTO_ASSIGNED_COURIER',statusCode:409});
+      }
       const finalSrOrderId = String(lookupPayload.srOrderId);
       const finalSrShipId = lookupPayload.srShipmentId
         ? String(lookupPayload.srShipmentId)
@@ -1655,7 +1644,7 @@ const reconcileUncertainJob = async ({ storeId, jobId, confirmRetryIfAbsent = fa
 /**
  * Executes a durable Ready-to-Ship fulfillment pipeline job under an exclusive DB lease.
  */
-const processFulfillmentJob = async ({ storeId, jobId, workerOwner = 'worker' } = {}) => {
+const processFulfillmentJob = async ({ storeId, jobId, workerOwner = 'worker', approvedCourierId = null, approvedMaxChargePaise = null } = {}) => {
   const sId = normalizeStoreId(storeId);
   const leaseToken = crypto.randomBytes(16).toString('hex');
 
@@ -1677,7 +1666,7 @@ const processFulfillmentJob = async ({ storeId, jobId, workerOwner = 'worker' } 
   }
 
   const assertLeaseHeld = async () => {
-    const [rows] = await pool.execute('SELECT * FROM fulfillment_jobs WHERE id = ? AND store_id = ? AND lease_token = ? LIMIT 1', [jobId, sId, leaseToken]);
+    const [rows] = await pool.execute("SELECT * FROM fulfillment_jobs WHERE id = ? AND store_id = ? AND lease_token = ? AND status = 'running' AND lease_expires_at > NOW() LIMIT 1", [jobId, sId, leaseToken]);
     return rows?.[0] || null;
   };
 
@@ -1723,6 +1712,61 @@ const processFulfillmentJob = async ({ storeId, jobId, workerOwner = 'worker' } 
       };
     }
     const peerSettings = await getEffectiveStoreLogisticsSettings(sId === 1 ? 2 : 1, { strict: false });
+    const strictPositiveInteger = v => (typeof v === 'number' || typeof v === 'string') && /^[1-9]\d*$/.test(String(v)) && Number.isSafeInteger(Number(v)) ? Number(v) : null;
+    const approvedCourier = strictPositiveInteger(approvedCourierId);
+    const approvedLimit = strictPositiveInteger(approvedMaxChargePaise);
+    const holdForApproval = async (code, reason) => {
+      await pool.execute("UPDATE fulfillment_jobs SET status = 'retry_wait', lease_token = NULL, lease_expires_at = NULL, last_error = ? WHERE id = ? AND lease_token = ?", [reason, jobId, leaseToken]);
+      return { processed: false, blocked: true, code, reason };
+    };
+    const getApprovedQuote = async (parcel, addr, isCod, declaredValueRupees) => {
+      if (!Number.isSafeInteger(approvedCourier) || approvedCourier <= 0 || !Number.isSafeInteger(approvedLimit) || approvedLimit <= 0) {
+        return { ok: false, code: 'EXPLICIT_COURIER_APPROVAL_REQUIRED', error: 'Approve exact courier ID and maximum charge in paise for this job.' };
+      }
+      const q = await selectCourierForShipment({
+        storeId: sId, pickupPincode: settings.pickup_pincode, pickupLocation: settings.pickup_location_name,
+        deliveryPincode: addr.pincode, weightGrams: parcel.weight_grams, lengthCm: parcel.length_cm,
+        breadthCm: parcel.breadth_cm, heightCm: parcel.height_cm, declaredValueRupees, isCod, settings, approvedCourierId: approvedCourier
+      });
+      if (!q.ok) return { ...q, code: 'COURIER_QUOTE_UNAVAILABLE' };
+      if (q.courier_id !== approvedCourier || (q.freight_paise + q.cod_paise) > approvedLimit) return { ok: false, code: 'COURIER_QUOTE_EXCEEDS_APPROVAL', error: 'Fresh quote exceeds approved charge or courier ID.' };
+      const [saved] = await pool.execute(
+        `UPDATE fulfillment_shipments fs JOIN fulfillment_jobs fj ON fj.shipment_id = fs.id AND fj.store_id = fs.store_id
+         SET fs.courier_id = ?, fs.courier_name = ?, fs.freight_charge_paise = ?, fs.cod_fee_paise = ?
+         WHERE fs.id = ? AND fs.store_id = ? AND fj.id = ? AND fj.lease_token = ? AND fj.status = 'running' AND fj.lease_expires_at > NOW()`,
+        [q.courier_id, q.courier_name, q.freight_paise, q.cod_paise, parcel.id, sId, jobId, leaseToken]
+      );
+      if (Number(saved?.affectedRows || 0) !== 1 || !(await assertLeaseHeld())) throw new Error('Could not persist approved quote under held lease');
+      Object.assign(parcel,{courier_id:q.courier_id,courier_name:q.courier_name,freight_charge_paise:q.freight_paise,cod_fee_paise:q.cod_paise});
+      return q;
+    };
+    const shipmentIdentity = row => JSON.stringify([row.id, row.store_id, row.order_id, row.is_custom_forge, row.parcel_index, row.channel_order_id, row.shiprocket_order_id, row.shiprocket_shipment_id, row.awb_code, row.shipment_status, row.weight_grams, row.length_cm, row.breadth_cm, row.height_cm, row.label_url, row.pickup_status, row.pickup_scheduled_date, row.manifest_url, Number(row.courier_id||0),String(row.courier_name||''),Number(row.freight_charge_paise||0),Number(row.cod_fee_paise||0)]);
+    const assertSnapshotBeforeTransport = async (expectedOrder, parcel, step) => {
+      const { order: latestOrder } = await loadOrderForFulfillment({ storeId: sId, orderId: parcel.order_id, isCustomForge: isCf });
+      const [[latestParcel]] = await pool.execute('SELECT * FROM fulfillment_shipments WHERE id = ? AND store_id = ?', [parcel.id,sId]);
+      const active = await assertLeaseHeld();
+      const latestGate = validateOrderReadinessStrict(latestOrder,{storeId:sId,isCustomForge:isCf,requireReadyToShipApproval:true});
+      if (!active || active.current_step !== step || !latestGate.eligible || !latestParcel || shipmentIdentity(latestParcel) !== shipmentIdentity(parcel) ||
+        JSON.stringify(latestOrder) !== JSON.stringify(expectedOrder)) throw new Error('Fulfillment snapshot or lease changed before carrier mutation');
+    };
+    const withResultFence = async (parcel, step, work) => {
+      const conn = await pool.getConnection();
+      try {
+        await conn.beginTransaction();
+        const [[parent]] = await conn.execute(`SELECT * FROM ${table} WHERE id=? AND store_id=? FOR UPDATE`,[parcel.order_id,sId]);
+        const [[locked]] = await conn.execute('SELECT * FROM fulfillment_shipments WHERE id=? AND store_id=? FOR UPDATE',[parcel.id,sId]);
+        const [[active]] = await conn.execute("SELECT * FROM fulfillment_jobs WHERE id=? AND shipment_id=? AND store_id=? AND lease_token=? AND status='running' AND lease_expires_at>NOW() FOR UPDATE",[jobId,parcel.id,sId,leaseToken]);
+        if (!parent || !locked || !active || active.current_step !== step || shipmentIdentity(locked)!==shipmentIdentity(parcel)) throw new Error('Remote result not persisted: shipment or active lease changed; reconcile before retry');
+        const updateJob = async (sql, params) => {
+          const [r]=await conn.execute(sql+" AND store_id = ? AND status = 'running' AND lease_expires_at > NOW()",[...params,sId]);
+          if (Number(r?.affectedRows||0)!==1) throw new Error('Lost lease during remote result persistence');
+        };
+        await work(conn,updateJob,parent);
+        await conn.commit();
+      } catch(err) { await conn.rollback().catch(()=>{}); throw err; }
+      finally { conn.release(); }
+    };
+    const holdUncertain = async (conn,updateJob,step,reason) => updateJob("UPDATE fulfillment_jobs SET status='uncertain', uncertain_step=?, lease_token=NULL, lease_expires_at=NULL, last_error=? WHERE id=? AND lease_token=?",[step,reason,jobId,leaseToken]);
     const startIdx = Math.max(0, STEP_ORDER.indexOf(job.current_step));
 
     for (let i = startIdx; i < STEP_ORDER.length; i++) {
@@ -1744,10 +1788,14 @@ const processFulfillmentJob = async ({ storeId, jobId, workerOwner = 'worker' } 
       // Reload latest shipment state before step
       const [latestSRows] = await pool.execute('SELECT * FROM fulfillment_shipments WHERE id = ? LIMIT 1', [shipment.id]);
       shipment = latestSRows[0];
+      if (!shipment || Number(shipment.store_id)!==sId || Number(shipment.id)!==Number(job.shipment_id)) throw new Error('Shipment ownership changed');
+      if (!approvedCourier || !approvedLimit) return holdForApproval('EXPLICIT_COURIER_APPROVAL_REQUIRED','Approve exact courier ID and maximum charge in paise for this job.');
+      if (step !== 'create_order' && (Number(shipment.courier_id)!==approvedCourier || !Number.isSafeInteger(Number(shipment.freight_charge_paise)) || Number(shipment.freight_charge_paise)<=0 ||
+          Number(shipment.freight_charge_paise)+Number(shipment.cod_fee_paise||0)>approvedLimit)) return holdForApproval('COURIER_APPROVAL_MISMATCH','Resumed job requires persisted approved courier and positive charge within current approval.');
 
       if (step === 'create_order') {
         if (shipment.shiprocket_order_id) {
-          await pool.execute("UPDATE fulfillment_jobs SET current_step = 'assign_awb' WHERE id = ? AND lease_token = ?", [jobId, leaseToken]);
+          await withResultFence(shipment,step,async(conn,updateJob)=>updateJob("UPDATE fulfillment_jobs SET current_step='assign_awb' WHERE id=? AND lease_token=?",[jobId,leaseToken]));
           continue;
         }
 
@@ -1818,7 +1866,7 @@ const processFulfillmentJob = async ({ storeId, jobId, workerOwner = 'worker' } 
         if (isCf) {
           const [cfItems] = await pool.execute(
             'SELECT product_name_snapshot, size_label_snapshot, variant_sku_snapshot, quantity, unit_price FROM custom_forge_order_items WHERE order_id = ?',
-            [ord.id]
+            [freshOrd.id]
           );
           orderItems = (cfItems || []).map((it) => ({
             name: `${it.product_name_snapshot} (${it.size_label_snapshot || 'Custom'})`.slice(0, 120),
@@ -1829,7 +1877,7 @@ const processFulfillmentJob = async ({ storeId, jobId, workerOwner = 'worker' } 
         } else {
           const [retItems] = await pool.execute(
             'SELECT product_name, sku, quantity, unit_price FROM order_items WHERE order_id = ?',
-            [ord.id]
+            [freshOrd.id]
           );
           orderItems = (retItems || []).map((it) => ({
             name: String(it.product_name || 'Item').slice(0, 120),
@@ -1839,41 +1887,24 @@ const processFulfillmentJob = async ({ storeId, jobId, workerOwner = 'worker' } 
           }));
         }
         if (orderItems.length === 0) {
-          orderItems = [{ name: `Order ${ord.order_number}`, sku: shipment.channel_order_id, units: 1, selling_price: toRupeesAndPaise(ord.subtotal, sId, isCf).rupees }];
+          orderItems = [{ name: `Order ${freshOrd.order_number}`, sku: shipment.channel_order_id, units: 1, selling_price: toRupeesAndPaise(freshOrd.subtotal, sId, isCf).rupees }];
         }
 
-        const totalMoney = toRupeesAndPaise(ord.total_price, sId, isCf);
-        const parcelCount = Number(safeJsonParse(ord.verified_dimensions_cm, {})?.parcel_count || 1);
-        const subRupees = shipment.parcel_index === 1 ? toRupeesAndPaise(ord.subtotal, sId, isCf).rupees : Math.max(1, Math.round(toRupeesAndPaise(ord.subtotal, sId, isCf).rupees / parcelCount));
-        const shipRupees = shipment.parcel_index === 1 ? toRupeesAndPaise(ord.shipping_charge, sId, isCf).rupees : 0;
-        const codRupees = (shipment.parcel_index === 1 && strictGate.isCod) ? toRupeesAndPaise(ord.cod_fee || 0, sId, isCf).rupees : 0;
-        const discRupees = shipment.parcel_index === 1 ? toRupeesAndPaise(ord.discount_total || 0, sId, isCf).rupees : 0;
+        const totalMoney = toRupeesAndPaise(freshOrd.total_price, sId, isCf);
+        const parcelCount = Number(safeJsonParse(freshOrd.verified_dimensions_cm, {})?.parcel_count || 1);
+        const subRupees = shipment.parcel_index === 1 ? toRupeesAndPaise(freshOrd.subtotal, sId, isCf).rupees : Math.max(1, Math.round(toRupeesAndPaise(freshOrd.subtotal, sId, isCf).rupees / parcelCount));
+        const shipRupees = shipment.parcel_index === 1 ? toRupeesAndPaise(freshOrd.shipping_charge, sId, isCf).rupees : 0;
+        const codRupees = (shipment.parcel_index === 1 && stepGate.isCod) ? toRupeesAndPaise(freshOrd.cod_fee || 0, sId, isCf).rupees : 0;
+        const discRupees = shipment.parcel_index === 1 ? toRupeesAndPaise(freshOrd.discount_total || 0, sId, isCf).rupees : 0;
 
-        // Courier selection via rate check
-        const ratePick = await selectCourierForShipment({
-          storeId: sId,
-          pickupPincode: settings.pickup_pincode,
-          pickupLocation: pickupCheck.pickupLocation || settings.pickup_location_name,
-          deliveryPincode: strictGate.addr.pincode,
-          weightKg: Math.max(0.1, Number(shipment.weight_grams || 500) / 1000),
-          lengthCm: Number(shipment.length_cm || 18),
-          breadthCm: Number(shipment.breadth_cm || 15),
-          heightCm: Number(shipment.height_cm || 15),
-          declaredValueRupees: totalMoney.rupees,
-          isCod: strictGate.isCod,
-          settings
-        }).catch(() => ({ ok: false }));
+        // Fresh quote using actual packed measurements; never create a remote order on quote failure.
+        const ratePick = await getApprovedQuote(shipment, stepGate.addr, stepGate.isCod, totalMoney.rupees);
+        if (!ratePick.ok) return holdForApproval(ratePick.code, ratePick.error || 'Fresh approved courier quote unavailable');
 
-        if (ratePick.ok && ratePick.courier_id) {
-          await pool.execute(
-            'UPDATE fulfillment_shipments SET courier_id = ?, courier_name = ?, freight_charge_paise = ?, cod_fee_paise = ? WHERE id = ?',
-            [ratePick.courier_id, ratePick.courier_name, ratePick.freight_paise, ratePick.cod_paise, shipment.id]
-          ).catch(() => {});
-        }
+        const buyerParts = String(freshOrd.customer_name || stepGate.addr.name || 'Customer').trim().split(/\s+/);
+        const shipParts = String(stepGate.addr.name || freshOrd.customer_name || 'Customer').trim().split(/\s+/);
 
-        const buyerParts = String(ord.customer_name || strictGate.addr.name || 'Customer').trim().split(/\s+/);
-        const shipParts = String(strictGate.addr.name || ord.customer_name || 'Customer').trim().split(/\s+/);
-
+        await assertSnapshotBeforeTransport(freshOrd, shipment, step);
         const srCreate = await shiprocketService.createAdhocOrder({
           order_number: shipment.channel_order_id,
           pickup_location: pickupCheck.pickupLocation || settings.pickup_location_name,
@@ -1886,26 +1917,26 @@ const processFulfillmentJob = async ({ storeId, jobId, workerOwner = 'worker' } 
           brand_name: settings.brand_name || null,
           billing_customer_name: buyerParts[0] || 'Customer',
           billing_last_name: buyerParts.slice(1).join(' '),
-          billing_address: strictGate.addr.address_line1,
-          billing_address_2: strictGate.addr.address_line2,
-          billing_city: strictGate.addr.city,
-          billing_pincode: strictGate.addr.pincode,
-          billing_state: strictGate.addr.state,
-          billing_country: strictGate.addr.country,
-          billing_email: ord.customer_email || strictGate.addr.email || '',
-          billing_phone: ord.customer_phone || strictGate.addr.phone || '',
+          billing_address: stepGate.addr.address_line1,
+          billing_address_2: stepGate.addr.address_line2,
+          billing_city: stepGate.addr.city,
+          billing_pincode: stepGate.addr.pincode,
+          billing_state: stepGate.addr.state,
+          billing_country: stepGate.addr.country,
+          billing_email: freshOrd.customer_email || stepGate.addr.email || '',
+          billing_phone: freshOrd.customer_phone || stepGate.addr.phone || '',
           shipping_is_billing: false,
           shipping_customer_name: shipParts[0] || 'Customer',
           shipping_last_name: shipParts.slice(1).join(' '),
-          shipping_address: strictGate.addr.address_line1,
-          shipping_address_2: strictGate.addr.address_line2,
-          shipping_city: strictGate.addr.city,
-          shipping_pincode: strictGate.addr.pincode,
-          shipping_state: strictGate.addr.state,
-          shipping_country: strictGate.addr.country,
-          shipping_phone: strictGate.addr.phone || ord.customer_phone || '',
+          shipping_address: stepGate.addr.address_line1,
+          shipping_address_2: stepGate.addr.address_line2,
+          shipping_city: stepGate.addr.city,
+          shipping_pincode: stepGate.addr.pincode,
+          shipping_state: stepGate.addr.state,
+          shipping_country: stepGate.addr.country,
+          shipping_phone: stepGate.addr.phone || freshOrd.customer_phone || '',
           order_items: orderItems,
-          payment_method: strictGate.isCod ? 'COD' : 'Prepaid',
+          payment_method: stepGate.isCod ? 'COD' : 'Prepaid',
           sub_total_rupees: subRupees,
           shipping_charges_rupees: shipRupees,
           cod_fee_rupees: codRupees,
@@ -1917,159 +1948,131 @@ const processFulfillmentJob = async ({ storeId, jobId, workerOwner = 'worker' } 
         }, { storeId: sId, verificationEvidence: prereq, authoritativeSettings: settings });
 
         if (!srCreate.created) {
-          if (srCreate.ambiguous) {
-            await pool.execute(
-              "UPDATE fulfillment_jobs SET status = 'uncertain', uncertain_step = 'create_order', lease_token = NULL, lease_expires_at = NULL, last_error = ? WHERE id = ? AND lease_token = ?",
-              [srCreate.error || 'Ambiguous Shiprocket createOrder response', jobId, leaseToken]
-            );
-            await pool.execute("UPDATE fulfillment_shipments SET shipment_status = 'SYNC_UNCERTAIN', last_error = ? WHERE id = ?", [srCreate.error || 'Ambiguous timeout', shipment.id]);
-            return { processed: false, uncertain: true, step: 'create_order', reason: srCreate.error };
-          }
-          await pool.execute(
-            "UPDATE fulfillment_jobs SET status = 'failed', lease_token = NULL, lease_expires_at = NULL, last_error = ? WHERE id = ? AND lease_token = ?",
-            [srCreate.error || 'Shiprocket createOrder rejected', jobId, leaseToken]
-          );
-          return { processed: false, code: srCreate.reason || 'CREATE_ORDER_REJECTED', step: 'create_order', error: srCreate.error };
+          await withResultFence(shipment,step,async(conn,updateJob)=>{
+            if (srCreate.ambiguous) {
+              await conn.execute("UPDATE fulfillment_shipments SET shipment_status = 'SYNC_UNCERTAIN', last_error=? WHERE id=? AND store_id=?",[srCreate.error||'Ambiguous timeout',shipment.id,sId]);
+              await holdUncertain(conn,updateJob,step,srCreate.error||'Ambiguous create response');
+            } else await updateJob("UPDATE fulfillment_jobs SET status='failed', lease_token=NULL, lease_expires_at=NULL,last_error=? WHERE id=? AND lease_token=?",[srCreate.error||'Create rejected',jobId,leaseToken]);
+          });
+          return {processed:false,...(srCreate.ambiguous?{uncertain:true}:{code:srCreate.reason||'CREATE_ORDER_REJECTED'}),step,error:srCreate.error};
         }
-
         const createdAwbClean = shiprocketService.sanitizeAwbCode(srCreate.awb_code || '') || null;
-        const shipMetaCols = await tableHasColumns('fulfillment_shipments', ['shiprocket_company_id', 'shiprocket_channel_id', 'brand_name']);
-        const resolvedCompanyId = srCreate.seller_company_id || pickupCheck.sellerCompanyId || settings.shiprocket_company_id || null;
-        const resolvedChannelId = srCreate.channel_id || prereq.channelCheck?.channelId || settings.shiprocket_channel_id || null;
-        const resolvedBrandName = srCreate.brand_name || settings.brand_name || null;
-        const extraShipSets = [];
-        const extraShipParams = [];
-        if (shipMetaCols.shiprocket_company_id) {
-          extraShipSets.push('shiprocket_company_id = ?');
-          extraShipParams.push(resolvedCompanyId);
-        }
-        if (shipMetaCols.shiprocket_channel_id) {
-          extraShipSets.push('shiprocket_channel_id = ?');
-          extraShipParams.push(resolvedChannelId);
-        }
-        if (shipMetaCols.brand_name) {
-          extraShipSets.push('brand_name = ?');
-          extraShipParams.push(resolvedBrandName);
-        }
-        await pool.execute(
-          `UPDATE fulfillment_shipments
-           SET shiprocket_order_id = ?, shiprocket_shipment_id = ?,
-               awb_code = COALESCE(?, awb_code), courier_name = COALESCE(?, courier_name),
-               shipment_status = ?${extraShipSets.length ? ', ' + extraShipSets.join(', ') : ''}
-           WHERE id = ?`,
-          [
-            srCreate.shiprocket_order_id,
-            srCreate.shiprocket_shipment_id,
-            createdAwbClean,
-            srCreate.courier_name || null,
-            createdAwbClean ? 'AWB_ASSIGNED' : 'NEW',
-            ...extraShipParams,
-            shipment.id
-          ]
-        );
-        if (shipment.parcel_index === 1) {
-          const parentCols = await tableHasColumns(table, ['shiprocket_order_id', 'shiprocket_shipment_id', 'awb_code', 'courier_name', 'shiprocket_status']);
-          if (parentCols.shiprocket_order_id) {
-            await pool.execute(
-              `UPDATE ${table} SET shiprocket_order_id = ?, shiprocket_shipment_id = ?, awb_code = COALESCE(?, awb_code), courier_name = COALESCE(?, courier_name)${parentCols.shiprocket_status ? ', shiprocket_status = ?' : ''} WHERE id = ?`,
-              [srCreate.shiprocket_order_id, srCreate.shiprocket_shipment_id, createdAwbClean, srCreate.courier_name || null, ...(parentCols.shiprocket_status ? [createdAwbClean ? 'AWB_ASSIGNED' : 'NEW'] : []), ord.id]
-            ).catch(() => {});
+        const badCourier = Boolean(createdAwbClean && Number(srCreate.raw?.courier_company_id || srCreate.raw?.courier_id || 0)!==approvedCourier);
+        const mismatchReason='UNVERIFIED_AUTO_ASSIGNED_COURIER: provider auto-assigned AWB without verifiable approved courier identity; do not dispatch.';
+        let quarantined = false;
+        await withResultFence(shipment,step,async(conn,updateJob,parent)=>{
+          const changedOrder=JSON.stringify(parent)!==JSON.stringify(freshOrd);
+          quarantined=badCourier||changedOrder;
+          const shipStatus=quarantined?'SYNC_UNCERTAIN':(createdAwbClean?'AWB_ASSIGNED':'NEW');
+          const resolvedCompanyId=srCreate.seller_company_id||pickupCheck.sellerCompanyId||settings.shiprocket_company_id||null;
+          const resolvedChannelId=srCreate.channel_id||prereq.channelCheck?.channelId||settings.shiprocket_channel_id||null;
+          const [r]=await conn.execute(`UPDATE fulfillment_shipments SET shiprocket_order_id=?, shiprocket_shipment_id=?, awb_code=COALESCE(?,awb_code), courier_name=COALESCE(?,courier_name), shipment_status=?, shiprocket_company_id=?, shiprocket_channel_id=?, brand_name=? WHERE id=? AND store_id=?`,[srCreate.shiprocket_order_id,srCreate.shiprocket_shipment_id,createdAwbClean,srCreate.courier_name||null,shipStatus,resolvedCompanyId,resolvedChannelId,srCreate.brand_name||settings.brand_name||null,shipment.id,sId]);
+          if(Number(r?.affectedRows||0)!==1)throw new Error('Shipment result write failed');
+          if(quarantined){
+            await holdUncertain(conn,updateJob,badCourier?'assign_awb':'create_order',badCourier?mismatchReason:'UNVERIFIED_AUTO_ASSIGNED_COURIER: order changed during remote create; manual reconciliation required.');
+            return;
           }
-        }
-        await pool.execute(
-          "UPDATE fulfillment_jobs SET current_step = ? WHERE id = ? AND lease_token = ?",
-          [createdAwbClean ? 'generate_label' : 'assign_awb', jobId, leaseToken]
-        );
+          if(shipment.parcel_index===1){
+            const cols=await tableHasColumns(table,['shiprocket_order_id','shiprocket_shipment_id','awb_code','courier_name','shiprocket_status'],conn);
+            if(cols.shiprocket_order_id){
+              const [p]=await conn.execute(`UPDATE ${table} SET shiprocket_order_id=?,shiprocket_shipment_id=?,awb_code=COALESCE(?,awb_code),courier_name=COALESCE(?,courier_name)${cols.shiprocket_status?',shiprocket_status=?':''} WHERE id=? AND store_id=?`,[srCreate.shiprocket_order_id,srCreate.shiprocket_shipment_id,createdAwbClean,srCreate.courier_name||null,...(cols.shiprocket_status?[shipStatus]:[]),freshOrd.id,sId]);
+              if(Number(p?.affectedRows||0)!==1)throw new Error('Parent result write failed');
+            }
+          }
+          await updateJob("UPDATE fulfillment_jobs SET current_step=? WHERE id=? AND lease_token=?",[createdAwbClean?'generate_label':'assign_awb',jobId,leaseToken]);
+        });
+        if(quarantined)return {processed:false,uncertain:true,step:'assign_awb',code:'UNVERIFIED_AUTO_ASSIGNED_COURIER'};
       } else if (step === 'assign_awb') {
         if (shipment.awb_code) {
-          await pool.execute("UPDATE fulfillment_jobs SET current_step = 'generate_label' WHERE id = ? AND lease_token = ?", [jobId, leaseToken]);
+          if(job.current_step===step)await withResultFence(shipment,step,async(conn,updateJob)=>updateJob("UPDATE fulfillment_jobs SET current_step='generate_label' WHERE id=? AND lease_token=?",[jobId,leaseToken]));
+          else if(job.current_step!=='generate_label')return {processed:false,lost_lease:true};
           continue;
         }
-        const awbRes = await shiprocketService.assignAwb({
-          shipmentId: shipment.shiprocket_shipment_id,
-          courierId: shipment.courier_id || null,
-          storeId: sId
+        if (Number(shipment.courier_id) !== approvedCourier) return holdForApproval('COURIER_APPROVAL_MISMATCH', 'Approved courier must match the persisted courier for the remote order.');
+        const awbQuote = await getApprovedQuote(shipment, stepGate.addr, stepGate.isCod, toRupeesAndPaise(freshOrd.total_price, sId, isCf).rupees);
+        if (!awbQuote.ok) return holdForApproval(awbQuote.code, awbQuote.error || 'Fresh approved courier quote unavailable');
+        await assertSnapshotBeforeTransport(freshOrd,shipment,step);
+        const awbRes=await shiprocketService.assignAwb({shipmentId:shipment.shiprocket_shipment_id,courierId:awbQuote.courier_id,storeId:sId});
+        if(!awbRes.assigned){
+          await withResultFence(shipment,step,async(conn,updateJob)=>{
+            if(awbRes.ambiguous) await holdUncertain(conn,updateJob,step,awbRes.error||'Ambiguous assignAwb response');
+            else await updateJob("UPDATE fulfillment_jobs SET status='failed', lease_token=NULL,lease_expires_at=NULL,last_error=? WHERE id=? AND lease_token=?",[awbRes.error||'AWB rejected',jobId,leaseToken]);
+          });
+          return {processed:false,uncertain:!!awbRes.ambiguous,step,error:awbRes.error};
+        }
+        const d=awbRes.data?.response?.data||{};
+        const awbCode=shiprocketService.sanitizeAwbCode(d.awb_code||awbRes.data?.awb_code||'');
+        const responseCourierId=d.courier_company_id??d.courier_id??awbRes.data?.courier_company_id??awbRes.data?.courier_id;
+        const badCourier=Boolean(!awbCode||(responseCourierId!=null&&Number(responseCourierId)!==approvedCourier));
+        let quarantined=false;
+        await withResultFence(shipment,step,async(conn,updateJob,parent)=>{
+          quarantined=badCourier||JSON.stringify(parent)!==JSON.stringify(freshOrd);
+          const cName=d.courier_name||awbRes.data?.courier_name||shipment.courier_name||null;
+          const [r]=await conn.execute("UPDATE fulfillment_shipments SET awb_code=COALESCE(?,awb_code),courier_name=COALESCE(?,courier_name),shipment_status=? WHERE id=? AND store_id=?",[awbCode||null,cName,quarantined?'SYNC_UNCERTAIN':'AWB_ASSIGNED',shipment.id,sId]);
+          if(Number(r?.affectedRows||0)!==1)throw new Error('AWB result write failed');
+          if(quarantined){await holdUncertain(conn,updateJob,step,'UNVERIFIED_AUTO_ASSIGNED_COURIER: AWB or order identity mismatch; manual reconciliation required.');return;}
+          if(shipment.parcel_index===1){
+            const cols=await tableHasColumns(table,['awb_code','courier_name','courier','tracking_no','shiprocket_status'],conn);
+            const sets=[],vals=[];
+            if(cols.awb_code){sets.push('awb_code=COALESCE(?,awb_code)');vals.push(awbCode);}
+            if(cols.tracking_no){sets.push('tracking_no=COALESCE(?,tracking_no)');vals.push(awbCode);}
+            if(cols.courier_name){sets.push('courier_name=COALESCE(?,courier_name)');vals.push(cName);}
+            if(cols.courier){sets.push('courier=COALESCE(?,courier)');vals.push(cName);}
+            if(cols.shiprocket_status)sets.push("shiprocket_status='AWB_ASSIGNED'");
+            if(sets.length){
+              const [p]=await conn.execute(`UPDATE ${table} SET ${sets.join(',')} WHERE id=? AND store_id=?`,[...vals,freshOrd.id,sId]);
+              if(Number(p?.affectedRows||0)!==1)throw new Error('Parent AWB write failed');
+            }
+          }
+          await updateJob("UPDATE fulfillment_jobs SET current_step='generate_label' WHERE id=? AND lease_token=?",[jobId,leaseToken]);
         });
-        if (!awbRes.assigned) {
-          if (awbRes.ambiguous) {
-            await pool.execute(
-              "UPDATE fulfillment_jobs SET status = 'uncertain', uncertain_step = 'assign_awb', lease_token = NULL, lease_expires_at = NULL, last_error = ? WHERE id = ? AND lease_token = ?",
-              [awbRes.error || 'Ambiguous assignAwb response', jobId, leaseToken]
-            );
-            return { processed: false, uncertain: true, step: 'assign_awb', reason: awbRes.error };
-          }
-          await pool.execute(
-            "UPDATE fulfillment_jobs SET status = 'failed', lease_token = NULL, lease_expires_at = NULL, last_error = ? WHERE id = ? AND lease_token = ?",
-            [awbRes.error || 'assignAwb failed', jobId, leaseToken]
-          );
-          return { processed: false, step: 'assign_awb', error: awbRes.error };
-        }
-        const d = awbRes.data?.response?.data || {};
-        const awbCode = d.awb_code || awbRes.data?.awb_code || null;
-        const cName = d.courier_name || awbRes.data?.courier_name || shipment.courier_name || null;
-        await pool.execute(
-          "UPDATE fulfillment_shipments SET awb_code = ?, courier_name = COALESCE(?, courier_name), shipment_status = 'AWB_ASSIGNED' WHERE id = ?",
-          [awbCode, cName, shipment.id]
-        );
-        if (shipment.parcel_index === 1) {
-          const parentCols = await tableHasColumns(table, ['awb_code', 'courier_name', 'courier', 'tracking_no', 'shiprocket_status']);
-          const pSets = [];
-          const pVals = [];
-          if (parentCols.awb_code) { pSets.push('awb_code = COALESCE(?, awb_code)'); pVals.push(awbCode); }
-          if (parentCols.tracking_no) { pSets.push('tracking_no = COALESCE(?, tracking_no)'); pVals.push(awbCode); }
-          if (parentCols.courier_name) { pSets.push('courier_name = COALESCE(?, courier_name)'); pVals.push(cName); }
-          if (parentCols.courier) { pSets.push('courier = COALESCE(?, courier)'); pVals.push(cName); }
-          if (parentCols.shiprocket_status) pSets.push("shiprocket_status = 'AWB_ASSIGNED'");
-          if (pSets.length > 0) {
-            await pool.execute(`UPDATE ${table} SET ${pSets.join(', ')} WHERE id = ?`, [...pVals, ord.id]).catch(() => {});
-          }
-        }
-        await pool.execute("UPDATE fulfillment_jobs SET current_step = 'generate_label' WHERE id = ? AND lease_token = ?", [jobId, leaseToken]);
+        if(quarantined)return {processed:false,uncertain:true,step,code:'UNVERIFIED_AUTO_ASSIGNED_COURIER'};
       } else if (step === 'generate_label') {
+        let lbl=null;
         if (!shipment.label_url && shipment.shiprocket_shipment_id) {
-          const lbl = await shiprocketService.generateLabel({ shipmentIds: [shipment.shiprocket_shipment_id], storeId: sId });
-          if (lbl.generated && lbl.label_url) {
-            await pool.execute('UPDATE fulfillment_shipments SET label_url = ? WHERE id = ?', [lbl.label_url, shipment.id]);
-          }
+          await assertSnapshotBeforeTransport(freshOrd,shipment,step);
+          lbl=await shiprocketService.generateLabel({shipmentIds:[shipment.shiprocket_shipment_id],storeId:sId});
+          if(!lbl.generated||!lbl.label_url)throw new Error('Provider label not confirmed');
         }
-        await pool.execute("UPDATE fulfillment_jobs SET current_step = 'request_pickup' WHERE id = ? AND lease_token = ?", [jobId, leaseToken]);
+        await withResultFence(shipment,step,async(conn,updateJob,parent)=>{
+          if(JSON.stringify(parent)!==JSON.stringify(freshOrd))throw new Error('Parent changed during label generation');
+          if(lbl)await conn.execute('UPDATE fulfillment_shipments SET label_url=? WHERE id=? AND store_id=?',[lbl.label_url,shipment.id,sId]);
+          await updateJob("UPDATE fulfillment_jobs SET current_step='request_pickup' WHERE id=? AND lease_token=?",[jobId,leaseToken]);
+        });
       } else if (step === 'request_pickup') {
-        if (shipment.pickup_status === 'scheduled' && shipment.pickup_scheduled_date) {
-          await pool.execute("UPDATE fulfillment_jobs SET current_step = 'generate_manifest' WHERE id = ? AND lease_token = ?", [jobId, leaseToken]);
-          continue;
+        let pk=null,slot=null, quarantined=false;
+        if (shipment.pickup_status !== 'scheduled' || !shipment.pickup_scheduled_date) {
+          await assertSnapshotBeforeTransport(freshOrd,shipment,step);
+          slot=shiprocketService.computeEligiblePickupDate({cutoffIst:settings.pickup_cutoff_ist});
+          pk=await shiprocketService.requestPickup({shipmentId:shipment.shiprocket_shipment_id,pickupDate:slot.pickupDate,storeId:sId});
         }
-        const slot = shiprocketService.computeEligiblePickupDate({ cutoffIst: settings.pickup_cutoff_ist });
-        const pk = await shiprocketService.requestPickup({ shipmentId: shipment.shiprocket_shipment_id, pickupDate: slot.pickupDate, storeId: sId });
-        if (!pk.scheduled) {
-          if (pk.ambiguous) {
-            await pool.execute(
-              "UPDATE fulfillment_jobs SET status = 'uncertain', uncertain_step = 'request_pickup', lease_token = NULL, lease_expires_at = NULL, last_error = ? WHERE id = ? AND lease_token = ?",
-              [pk.error || 'Ambiguous requestPickup response', jobId, leaseToken]
-            );
-            return { processed: false, uncertain: true, step: 'request_pickup', reason: pk.error };
+        await withResultFence(shipment,step,async(conn,updateJob,parent)=>{
+          if(pk&&!pk.scheduled){
+            if(pk.ambiguous)await holdUncertain(conn,updateJob,step,pk.error||'Ambiguous pickup');
+            else await updateJob("UPDATE fulfillment_jobs SET status='failed',lease_token=NULL,lease_expires_at=NULL,last_error=? WHERE id=? AND lease_token=?",[pk.error||'Pickup rejected',jobId,leaseToken]);
+            return;
           }
-          await pool.execute(
-            "UPDATE fulfillment_jobs SET status = 'failed', lease_token = NULL, lease_expires_at = NULL, last_error = ? WHERE id = ? AND lease_token = ?",
-            [pk.error || 'requestPickup failed', jobId, leaseToken]
-          );
-          return { processed: false, step: 'request_pickup', error: pk.error };
-        }
-        await pool.execute(
-          "UPDATE fulfillment_shipments SET pickup_status = 'scheduled', pickup_scheduled_date = ?, pickup_token_number = ?, shipment_status = 'PICKUP_SCHEDULED' WHERE id = ?",
-          [pk.pickup_scheduled_date || slot.pickupDate, pk.pickup_token_number || null, shipment.id]
-        );
-        await pool.execute("UPDATE fulfillment_jobs SET current_step = 'generate_manifest' WHERE id = ? AND lease_token = ?", [jobId, leaseToken]);
-      } else if (step === 'generate_manifest') {
+          if(pk){
+            await conn.execute("UPDATE fulfillment_shipments SET pickup_status='scheduled',pickup_scheduled_date=?,pickup_token_number=?,shipment_status='PICKUP_SCHEDULED' WHERE id=? AND store_id=?",[pk.pickup_scheduled_date||slot.pickupDate,pk.pickup_token_number||null,shipment.id,sId]);
+          }
+          if(JSON.stringify(parent)!==JSON.stringify(freshOrd)){
+            quarantined=true;await holdUncertain(conn,updateJob,step,'UNVERIFIED_AUTO_ASSIGNED_COURIER: order changed during pickup; manual investigation required.');return;
+          }
+          await updateJob("UPDATE fulfillment_jobs SET current_step='generate_manifest' WHERE id=? AND lease_token=?",[jobId,leaseToken]);
+        });
+        if(quarantined||(pk&&!pk.scheduled))return {processed:false,uncertain:quarantined||!!pk?.ambiguous,step,error:pk?.error};
+      } else if(step==='generate_manifest'){
+        let mf=null;
         if (!shipment.manifest_url && shipment.shiprocket_shipment_id) {
-          const mf = await shiprocketService.generateManifest({ shipmentIds: [shipment.shiprocket_shipment_id], storeId: sId });
-          if (mf.generated && mf.manifest_url) {
-            await pool.execute("UPDATE fulfillment_shipments SET manifest_url = ?, shipment_status = 'MANIFEST_GENERATED' WHERE id = ?", [mf.manifest_url, shipment.id]);
-          }
+          await assertSnapshotBeforeTransport(freshOrd,shipment,step);
+          mf=await shiprocketService.generateManifest({shipmentIds:[shipment.shiprocket_shipment_id],storeId:sId});
+          if(!mf.generated||!mf.manifest_url)throw new Error('Provider manifest not confirmed');
         }
-        await pool.execute(
-          "UPDATE fulfillment_jobs SET current_step = 'completed', status = 'completed', lease_token = NULL, lease_expires_at = NULL WHERE id = ? AND lease_token = ?",
-          [jobId, leaseToken]
-        );
+        await withResultFence(shipment,step,async(conn,updateJob,parent)=>{
+          if(JSON.stringify(parent)!==JSON.stringify(freshOrd))throw new Error('Parent changed during manifest generation');
+          if(mf) await conn.execute("UPDATE fulfillment_shipments SET manifest_url=?,shipment_status='MANIFEST_GENERATED' WHERE id=? AND store_id=?",[mf.manifest_url,shipment.id,sId]);
+          await updateJob("UPDATE fulfillment_jobs SET current_step='completed',status='completed',lease_token=NULL,lease_expires_at=NULL WHERE id=? AND lease_token=?",[jobId,leaseToken]);
+        });
       }
     }
 

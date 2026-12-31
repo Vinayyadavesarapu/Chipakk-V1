@@ -466,6 +466,9 @@ const checkServiceabilityAndRate = async ({
   dimensionsCm = null,
   declaredValueRupees = 0,
   pickupLocation = null,
+  pickupPincode = null,
+  includeCourierCandidates = false,
+  forceRefresh = false,
   cod = false,
   timeoutMs = 2500
 } = {}) => {
@@ -504,7 +507,12 @@ const checkServiceabilityAndRate = async ({
     };
   }
 
-  const weightKg = Math.max(0.5, Number(((Math.max(Number(weightGrams) || 500, 100)) / 1000).toFixed(2)));
+  if (pickupPincode != null && (!/^\d{6}$/.test(String(pickupPincode)) || String(pickupPincode) !== String(cfg.pickupPincode))) {
+    return { available: false, serviceable: false, reason: 'PICKUP_PINCODE_CONFLICT' };
+  }
+  const weightKg = includeCourierCandidates
+    ? Math.max(0.5, Math.ceil(Number(weightGrams) / 10) / 100)
+    : Math.max(0.5, Number(((Math.max(Number(weightGrams) || 500, 100)) / 1000).toFixed(2)));
   const isCodFlag = cod ? 1 : 0;
   const resolvedPickupLoc = String(pickupLocation || cfg.pickupLocation || 'Primary').trim();
   const hasDims = Boolean(
@@ -523,7 +531,7 @@ const checkServiceabilityAndRate = async ({
 
   const cacheKey = `${sId}|${cfg.pickupPincode}|${resolvedPickupLoc}|${cleanPin}|${weightKg}|${dimsKey}|${declaredInt}|${isCodFlag}`;
   const cached = quoteCache.get(cacheKey);
-  if (cached && cached.expiresAt > Date.now()) {
+  if (!forceRefresh && !includeCourierCandidates && cached && cached.expiresAt > Date.now()) {
     return cached.value;
   }
 
@@ -578,10 +586,11 @@ const checkServiceabilityAndRate = async ({
     weight_kg: weightKg,
     dimensions_cm: hasDims ? { length: normL, breadth: normB, height: normH } : null,
     declared_value_rupees: declaredInt,
-    ...normalized
+    ...normalized,
+    ...(includeCourierCandidates ? { couriers: Array.isArray(res.data?.data?.available_courier_companies) ? res.data.data.available_courier_companies : [] } : {})
   };
 
-  quoteCache.set(cacheKey, { expiresAt: Date.now() + QUOTE_CACHE_TTL_MS, value: result });
+  if (!includeCourierCandidates) quoteCache.set(cacheKey, { expiresAt: Date.now() + QUOTE_CACHE_TTL_MS, value: result });
   return result;
 };
 
@@ -1739,12 +1748,19 @@ const verifyChannelOwnership = async ({
   }
 
   // Strict canonical CUSTOM / Manual channel type check (supports GET /v1/external/channels `base_channel_code` / `base_channel` / `type`)
-  const chTypeRaw = String(ch.base_channel_code || ch.base_channel || ch.channel_type || ch.type || '').trim().toLowerCase();
-  const disallowedTypes = ['shopify', 'woocommerce', 'amazon', 'flipkart', 'magento', 'opencart', 'wix'];
+  const base = ch.base_channel && typeof ch.base_channel === 'object' ? ch.base_channel : null;
+  const flat = [ch.base_channel_code, typeof ch.base_channel === 'string' ? ch.base_channel : null, ch.channel_type, ch.type]
+    .filter(v => v !== undefined && v !== null && String(v).trim() !== '').map(v => String(v).trim().toLowerCase());
+  const canonical = new Set(['custom', 'manual']);
+  const corroboratedCs = String(ch.base_channel_code || '').toLowerCase() === 'cs' &&
+    base && Number(base.id) === 4 && String(base.code || '').toLowerCase() === 'cs' &&
+    String(base.name || '').trim().toLowerCase() === 'manual' &&
+    String(base.description || '').trim().toLowerCase() === 'manual channel' &&
+    String(base.type || '').trim().toLowerCase() === 'carts';
+  const chTypeRaw = flat.join('/');
   const isCanonicalCustom = Boolean(
-    chTypeRaw &&
-    !disallowedTypes.some((d) => chTypeRaw.includes(d)) &&
-    (chTypeRaw.includes('custom') || chTypeRaw === 'manual')
+    flat.length && flat.every(v => canonical.has(v) || (v === 'cs' && corroboratedCs)) &&
+    (!base || corroboratedCs)
   );
   if (!chTypeRaw || !isCanonicalCustom) {
     return {
@@ -1812,7 +1828,7 @@ const verifyChannelOwnership = async ({
     channelId: Number(targetChannelId),
     channelName: String(ch.brand_name || ch.name || cfg.brandName || '').trim() || null,
     brandName: String(ch.brand_name || ch.name || cfg.brandName || '').trim() || null,
-    channelType: ch.base_channel_code || ch.base_channel || ch.channel_type || ch.type || 'CUSTOM',
+    channelType: 'CUSTOM',
     sellerCompanyId: authenticatedSellerId,
     channel: ch,
     reason: null

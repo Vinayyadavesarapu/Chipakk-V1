@@ -285,8 +285,15 @@ async function run() {
 
       assert.strictEqual(rtsRes.approved, true);
       assert.strictEqual(rtsRes.parcel_count, 2);
+      assert.deepStrictEqual(createdChannelIds, [], 'Unapproved auto worker must make no provider writes');
+      assert.ok(rtsRes.execution_results.every(r => r.code === 'EXPLICIT_COURIER_APPROVAL_REQUIRED'));
+      const rejected = await fulfillmentService.processFulfillmentJob({storeId:2,jobId:rtsRes.jobs[0].id,approvedCourierId:42,approvedMaxChargePaise:1});
+      assert.equal(rejected.code,'COURIER_QUOTE_EXCEEDS_APPROVAL'); assert.equal(createdChannelIds.length,0);
+      for (const j of rtsRes.jobs) {
+        const run = await fulfillmentService.processFulfillmentJob({storeId:2,jobId:j.id,approvedCourierId:42,approvedMaxChargePaise:7400});
+        assert.equal(run.completed,true,JSON.stringify(run));
+      }
       assert.deepStrictEqual(createdChannelIds, ['MRSH-B2-HIST-1', 'MRSH-B2-HIST-1-P2']);
-      assert.strictEqual(rtsRes.execution_results.filter((r) => r.completed).length, 2);
 
       // Re-submitting approveReadyToShip MUST NEVER create duplicate shipments
       const rtsDup = await fulfillmentService.approveReadyToShip({
@@ -484,6 +491,9 @@ async function run() {
       });
       assert.strictEqual(rtsS1.approved, true);
       assert.strictEqual(rtsS1.carrier_provider, 'shiprocket');
+      assert.strictEqual(capturedSubtotal, null);
+      const approvedS1 = await fulfillmentService.processFulfillmentJob({storeId:1,jobId:rtsS1.jobs[0].id,approvedCourierId:11,approvedMaxChargePaise:4500});
+      assert.equal(approvedS1.completed,true,JSON.stringify(approvedS1));
       assert.strictEqual(capturedSubtotal, 499, 'Store 1 whole-rupee subtotal must remain 499 (NOT divided by 100)');
 
       // Public / guest tracking rejects cross-store & phone-only unauthorized lookup, and serves token-verified Store 1 tracking
@@ -578,8 +588,8 @@ async function run() {
       });
       process.env.MARSHANS_SHIPROCKET_AUTO_FULFILL_ON_RTS = 'true';
       const tickRes = await fulfillmentService.runFulfillmentWorkerTick({ workerOwner: 'test-auto-tick', limit: 10 });
-      assert.ok(tickRes.processed[2] >= 1, 'Background worker tick must automatically process queued job');
-      assert.strictEqual(autoTickCalls, 1);
+      assert.strictEqual(tickRes.processed[2] || 0, 0, 'Background worker must not dispatch without approval');
+      assert.strictEqual(autoTickCalls, 0);
 
       // Mid-pipeline cancellation aborts BEFORE calling Shiprocket
       const [c2Ord] = await pool.execute(

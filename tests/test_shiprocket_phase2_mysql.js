@@ -368,7 +368,7 @@ async function runSuite() {
         if (u.includes('/courier/serviceability/')) return { ok: true, status: 200, json: async () => ({ data: { available_courier_companies: [{ courier_company_id: 42, courier_name: 'Delhivery Air', freight_charge: 80, cod_charges: 0 }] } }) };
         if (u.includes('/orders/create/adhoc')) {
           createPayloads.push(JSON.parse(opts.body));
-          return { ok: true, status: 200, json: async () => ({ order_id: 71000 + createPayloads.length, shipment_id: 81000 + createPayloads.length, awb_code: `AWB-P2-${createPayloads.length}` }) };
+          return { ok: true, status: 200, json: async () => ({ order_id: 71000 + createPayloads.length, shipment_id: 81000 + createPayloads.length, awb_code: `AWB-P2-${createPayloads.length}`, courier_company_id:42 }) };
         }
         if (u.includes('/courier/assign/awb')) {
           assignAwbCalls++;
@@ -443,6 +443,9 @@ async function runSuite() {
         measurementSource: 'verified_physical', adminUser: { uid: 'adm_p2', email: 'ops@themarshans.shop' }
       });
       assert.strictEqual(rtsWorker.approved, true);
+      assert.strictEqual(createPayloads.length, 0);
+      const controlledRun = await fulfillmentService.processFulfillmentJob({storeId:2,jobId:rtsWorker.jobs[0].id,approvedCourierId:42,approvedMaxChargePaise:8000});
+      assert.equal(controlledRun.completed,true,JSON.stringify(controlledRun));
       assert.strictEqual(createPayloads.length, 1);
       assert.strictEqual(createPayloads[0].channel_id, 13491252);
       assert.strictEqual(createPayloads[0].pickup_location, 'Primary');
@@ -1385,6 +1388,112 @@ async function runSuite() {
         assert.strictEqual(resNeut.out.statusCode, 422, `Neutral unknown webhook delivery #${attempt} MUST return HTTP 422`);
         assert.strictEqual(resNeut.out.body.code, 'UNKNOWN_WEBHOOK_OWNERSHIP');
       }
+    });
+
+    // Controlled manual shipment regression checks, each on its own unique disposable fixture.
+    resetStoreEnv();
+    process.env.MARSHANS_SHIPROCKET_API_ONLY_PICKUP_ALLOWED = 'true';
+    process.env.MARSHANS_SHIPROCKET_AUTO_FULFILL_ON_RTS = 'false';
+    await fulfillmentService.updateStoreLogisticsSettings(2, {
+      pickup_location_name:'Primary',pickup_location_id:178820728,pickup_address:APPROVED_ADDRESS_FULL,pickup_pincode:'500090',
+      api_only_pickup_allowed:true,shiprocket_company_id:12694584,shiprocket_channel_id:13491252,brand_name:'THE MARSHANS'
+    }, {email:'ops@example.invalid'});
+    let paidWrites=0, quoteMode='valid', mismatch=false, onQuote=null, onCreate=null;
+    shiprocketService.setShiprocketTransportForTest(async (url, opts) => {
+      const u=String(url);
+      const reply = data => ({ok:true,status:200,json:async()=>data});
+      if(u.includes('/auth/login')) return reply({token:'mockcontrolled',company_id:12694584});
+      if(u.includes('/settings/company/pickup')) return reply({data:{shipping_address:[makePickupRow()]}});
+      if(u.includes('/external/channels')) return reply({data:[
+        {id:13491252,name:'THE MARSHANS',status:'Active',base_channel_code:'CS',base_channel:{id:4,name:'MANUAL',code:'CS',description:'Manual channel',type:'Carts'}},
+        {id:13491261,name:'CHIPAKK',status:'Active',base_channel_code:'CUSTOM'}
+      ]});
+      if(u.includes('/courier/serviceability')) {
+        if(onQuote) await onQuote();
+        return reply({data:{available_courier_companies:quoteMode==='invalid'?[]:[{courier_company_id:42,courier_name:'Mock courier',freight_charge:80,cod:1,cod_charges:50}]}});
+      }
+      if(u.includes('/orders/create/adhoc')) {
+        paidWrites++;
+        if(onCreate) await onCreate();
+        return reply({order_id:91999+paidWrites,shipment_id:92999+paidWrites,awb_code:'AWB-MISMATCH-CONTROLLED-'+paidWrites,courier_id:mismatch?43:42});
+      }
+      if(opts?.method==='POST') paidWrites++;
+      throw new Error('Unexpected mock carrier mutation');
+    });
+    let seq=0;
+    const newControlledJob=async()=>{
+      const key='MRSH-CONTROLLED-TEST-'+(++seq);
+      const address=JSON.stringify({name:'Mock Customer',phone:'9876543210',address_line1:'Test only 1',address_line2:'',city:'Hyderabad',state:'Telangana',country:'India',pincode:'500033'});
+      const [r]=await pool.execute(`INSERT INTO orders (store_id,customer_id,order_number,customer_email,customer_name,customer_phone,shipping_address,payment_method,payment_status,fulfillment_status,subtotal,shipping_charge,total_price)
+        VALUES (2,1,?,'test@example.invalid','Mock Customer','9876543210',?,'RAZORPAY','paid','processing',199900,8000,207900)`,[key,address]);
+      const rts=await fulfillmentService.approveReadyToShip({storeId:2,orderId:r.insertId,qcPassed:true,physicallyPacked:true,weightGrams:1001,lengthCm:20,breadthCm:15,heightCm:15,measurementSource:'verified_physical',adminUser:{uid:'mock'}});
+      return rts.jobs[0].id;
+    };
+    const runControlled=(jobId, approvedCourierId, approvedMaxChargePaise)=>fulfillmentService.processFulfillmentJob({storeId:2,jobId,approvedCourierId,approvedMaxChargePaise});
+    await check('8. Missing explicit courier approval cannot invoke any carrier mutation',async()=>{
+      const id=await newControlledJob();
+      const r=await runControlled(id);
+      assert.equal(r.code,'EXPLICIT_COURIER_APPROVAL_REQUIRED');
+      assert.equal(paidWrites,0);
+    });
+    await check('9. Failed/overbudget serviceability quote blocks external order creation',async()=>{
+      const id=await newControlledJob();
+      quoteMode='invalid';
+      assert.equal((await runControlled(id,42,8000)).code,'COURIER_QUOTE_UNAVAILABLE');
+      quoteMode='valid';
+      assert.equal((await runControlled(id,42,7999)).code,'COURIER_QUOTE_EXCEEDS_APPROVAL');
+      assert.equal(paidWrites,0);
+    });
+    await check('10. Lost quote fence and write failure never call carrier mutation',async()=>{
+      const origExec=pool.execute.bind(pool);
+      for(const failMode of ['lease','sql']){
+        const id=await newControlledJob();
+        pool.execute=async(sql,params)=>{
+          if(String(sql).includes('UPDATE fulfillment_shipments fs JOIN fulfillment_jobs fj')){
+            if(failMode==='sql')throw new Error('Injected quote persistence SQL failure');
+            await origExec("UPDATE fulfillment_jobs SET lease_token = 'fence-lost', lease_expires_at = NOW() WHERE id = ?",[id]);
+          }
+          return origExec(sql,params);
+        };
+        try {
+          await assert.rejects(() => runControlled(id,42,8000), failMode === 'sql' ? /Injected quote persistence SQL failure/ : /Could not persist approved quote under held lease/);
+          assert.equal(paidWrites,0);
+          const [[result]]=await origExec('SELECT s.courier_id,s.freight_charge_paise,s.shiprocket_order_id FROM fulfillment_shipments s JOIN fulfillment_jobs j ON j.shipment_id=s.id WHERE j.id=?',[id]);
+          assert.equal(result.courier_id,null);
+          assert.equal(Number(result.freight_charge_paise),0);
+          assert.equal(result.shiprocket_order_id,null);
+        } finally {pool.execute=origExec;}
+      }
+    });
+    await check('11. Provider auto-assignment with different courier stays quarantined through reconciliation',async()=>{
+      const id=await newControlledJob();
+      mismatch=true;
+      const r=await runControlled(id,42,8000);
+      assert.equal(r.code,'UNVERIFIED_AUTO_ASSIGNED_COURIER');
+      assert.equal(paidWrites,1,'Only initial provider create permitted; no further external mutation');
+      assert.equal((await fulfillmentService.reconcileUncertainJob({storeId:2,jobId:id,confirmRetryIfAbsent:true})).code,'UNVERIFIED_AUTO_ASSIGNED_COURIER');
+      const [[row]]=await pool.execute('SELECT status,current_step FROM fulfillment_jobs WHERE id=?',[id]);
+      assert.equal(row.status,'uncertain'); assert.equal(paidWrites,1);
+    });
+
+    await check('12. Address change during quote rejects stale snapshot before any paid write',async()=>{
+      const id=await newControlledJob(), priorWrites=paidWrites;
+      onQuote=async()=>{
+        const [[j]]=await pool.execute('SELECT order_id FROM fulfillment_jobs WHERE id=?',[id]);
+        await pool.execute("UPDATE orders SET shipping_address=JSON_SET(shipping_address,'$.pincode','560001') WHERE id=?",[j.order_id]);
+      };
+      try{await assert.rejects(()=>runControlled(id,42,8000),/snapshot or lease changed/);assert.equal(paidWrites,priorWrites);}
+      finally{onQuote=null;}
+    });
+    await check('13. Lost lease after remote create cannot persist result, parent or quarantine over new owner',async()=>{
+      const id=await newControlledJob(), priorWrites=paidWrites;
+      onCreate=async()=>{await pool.execute("UPDATE fulfillment_jobs SET lease_token='new-owner-lease',lease_expires_at=NOW() WHERE id=?",[id]);};
+      try{
+        await assert.rejects(()=>runControlled(id,42,8000),/Remote result not persisted/);
+        assert.equal(paidWrites,priorWrites+1);
+        const [[row]]=await pool.execute('SELECT j.lease_token,s.shiprocket_order_id AS remote_id,o.shiprocket_order_id AS parent_remote_id FROM fulfillment_jobs j JOIN fulfillment_shipments s ON s.id=j.shipment_id JOIN orders o ON o.id=j.order_id WHERE j.id=?',[id]);
+        assert.equal(row.lease_token,'new-owner-lease');assert.equal(row.remote_id,null);assert.equal(row.parent_remote_id,null);
+      }finally{onCreate=null;}
     });
   } finally {
     shiprocketService.setShiprocketTransportForTest(null);

@@ -173,7 +173,9 @@ const runFulfillmentJobHandler = async (req, res, next) => {
     const result = await fulfillmentService.processFulfillmentJob({
       storeId,
       jobId,
-      workerOwner: `admin:${req.user?.email || req.user?.uid || 'manual'}`
+      workerOwner: `admin:${req.user?.email || req.user?.uid || 'manual'}`,
+      approvedCourierId: req.body?.approved_courier_id,
+      approvedMaxChargePaise: req.body?.approved_max_charge_paise
     });
     return sendSuccess(res, result, 'Fulfillment job step processed');
   } catch (err) {

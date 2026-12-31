@@ -9333,7 +9333,7 @@ async function refreshLogisticsWorkspaceFromAPI() {
                         ${j.status === 'uncertain'
                             ? `<button type="button" class="retro-btn log-reconcile-job-btn" data-id="${escapeHtml(j.id)}" style="padding:3px 8px;font-size:0.72rem;background:#b45309;color:#fff;">🔍 Reconcile Remote</button>`
                             : (j.status === 'queued' || j.status === 'retry_wait'
-                                ? `<button type="button" class="retro-btn log-run-job-btn" data-id="${escapeHtml(j.id)}" style="padding:3px 8px;font-size:0.72rem;">▶ Run Step</button>`
+                                ? `<button type="button" class="retro-btn log-run-job-btn" data-id="${escapeHtml(j.id)}" data-step="${escapeHtml(j.current_step)}" style="padding:3px 8px;font-size:0.72rem;">▶ Run Step</button>`
                                 : '—')}
                     </td>
                 </tr>
@@ -9343,8 +9343,22 @@ async function refreshLogisticsWorkspaceFromAPI() {
                 btn.addEventListener('click', async () => {
                     btn.disabled = true;
                     try {
-                        await apiClient.post(`/admin/logistics/jobs/${btn.getAttribute('data-id')}/run`, {});
-                        showToast('Fulfillment job step processed');
+                        let approval = {};
+                        {
+                            const courier = window.prompt('Enter the exact approved Shiprocket courier ID from the current physical-dimensions quote:');
+                            if (courier === null) { btn.disabled = false; return; }
+                            const charge = window.prompt('Enter owner-approved maximum quoted freight + COD charge, in INR (e.g. 150.00). Actual provider adjustments are not capped by this check.');
+                            if (charge === null) { btn.disabled = false; return; }
+                            if (!/^[1-9]\d*$/.test(courier) || !Number.isSafeInteger(Number(courier)) || !/^\d+(?:\.\d{1,2})?$/.test(charge) || Math.round(Number(charge)*100) <= 0 || !Number.isSafeInteger(Math.round(Number(charge)*100))) {
+                                showToast('Invalid courier ID or approved amount', 'error'); btn.disabled = false; return;
+                            }
+                            if (!window.confirm('This may create a real shipment, assign an AWB, incur charges, and schedule pickup. Continue only for the explicitly authorized order and courier?')) { btn.disabled = false; return; }
+                            approval = { approved_courier_id: Number(courier), approved_max_charge_paise: Math.round(Number(charge)*100) };
+                        }
+                        const outcome = await apiClient.post(`/admin/logistics/jobs/${btn.getAttribute('data-id')}/run`, approval);
+                        const result = outcome?.data || outcome;
+                        if (!result?.processed) showToast(result?.reason || result?.error || result?.code || 'Fulfillment held; inspect job status', 'error');
+                        else showToast('Fulfillment job step processed');
                         refreshLogisticsWorkspaceFromAPI();
                     } catch (e) { showToast(e.message, 'error'); btn.disabled = false; }
                 });
